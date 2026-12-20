@@ -264,7 +264,7 @@ impl Owner {
         self.status.observation_id = None;
         self.last = None;
         self.client_observation = None;
-        self.shapes.clear();
+        self.canvas = None;
         let drained = self.drain_cancelled(true, cause).await;
         self.record_outcome(if state == Terminated {
             CommandOutcome::Stopped

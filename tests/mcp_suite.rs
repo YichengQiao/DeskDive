@@ -14,6 +14,200 @@ use deskdive::{
 use serde_json::{Value, json};
 use support::*;
 
+#[tokio::test]
+async fn guide_annotations_stay_on_their_captured_monitor() {
+    use deskdive::overlay::OverlayShape;
+    let left = Rect {
+        x: -1920,
+        y: 237,
+        width: 1920,
+        height: 1200,
+    };
+    let main = Rect {
+        x: 0,
+        y: 0,
+        width: 2560,
+        height: 1440,
+    };
+    let monitor = |id: &str, bounds, primary| MonitorInfo {
+        id: id.into(),
+        bounds,
+        scale_factor: 1.,
+        primary,
+        work_area: None,
+    };
+    let desktop = Arc::new(
+        FakeDesktop::with_monitors(vec![
+            monitor("left", left, false),
+            monitor("main", main, true),
+        ])
+        .unwrap(),
+    );
+    let io = Recorder::listening(false);
+    let control = io.start_with(desktop.clone(), io.io.clone()).await;
+    control
+        .set_execution_mode(ExecutionMode::Guide)
+        .await
+        .unwrap();
+    let pixels = || {
+        let (scene, _) = io.last();
+        scene
+            .shapes
+            .iter()
+            .map(|shape| {
+                let OverlayShape::Circle { center, .. } = shape else {
+                    panic!("unexpected shape")
+                };
+                center.to_pixel(scene.bounds).unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let observe = |id, monitor: &str| {
+        call(
+            id,
+            "desktop_observe",
+            json!({"monitor_id":monitor,"max_size":[64,48]}),
+        )
+    };
+    let mark = |id| {
+        call(
+            id,
+            "overlay_annotate",
+            json!({"shapes":[{"circle":{"center":{"x":0.5,"y":0.5},"radius_px":12.}}]}),
+        )
+    };
+    let replies = exchange(&control, &[observe(1, "left"), mark(2)]).await;
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["status"],
+        "executed"
+    );
+    let settled = pixels();
+    assert_eq!(io.last().0.pill, PillState::Listening);
+    let first = io
+        .io
+        .scenes
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|s| !s.shapes.is_empty())
+        .cloned()
+        .unwrap();
+    assert_eq!(first.bounds, left);
+    let next = exchange(&control, &[observe(3, "main")]).await;
+    for (reply, expected) in [(&replies[0], left), (&next[0], main)] {
+        let meta: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["bounds"], json!(expected));
+    }
+    // Force a HUD repaint without changing the annotations.
+    control.set_muted(true).await.unwrap();
+    assert_eq!(io.last().0.pill, PillState::Ready);
+    let repainted = pixels();
+    let more = exchange(&control, &[mark(4)]).await;
+    assert_eq!(more[0]["result"]["structuredContent"]["status"], "executed");
+    let appended = pixels();
+    let clear = exchange(
+        &control,
+        &[call(5, "overlay_annotate", json!({"shapes":[]}))],
+    )
+    .await;
+    assert_eq!(
+        clear[0]["result"]["structuredContent"]["status"],
+        "executed"
+    );
+    assert!(pixels().is_empty());
+    let fresh = exchange(&control, &[mark(6)]).await;
+    assert_eq!(
+        fresh[0]["result"]["structuredContent"]["status"],
+        "executed"
+    );
+    let restarted = pixels();
+    assert!(desktop.recorded().is_empty());
+    control.stop().await.unwrap();
+    println!(
+        "settled={settled:?} repainted={repainted:?} appended={appended:?} restarted={restarted:?}"
+    );
+    assert_eq!(settled, [(-960, 837)]);
+    assert_eq!(repainted, settled);
+    assert_eq!(appended, [(-960, 837), (1280, 720)]);
+    assert_eq!(restarted, [(1280, 720)]);
+}
+
+#[tokio::test]
+async fn guide_append_preserves_pixel_shapes_and_endpoints_on_mixed_dpi() {
+    use deskdive::overlay::OverlayShape::*;
+    let display = |id: &str, x, y, width, height, scale_factor| MonitorInfo {
+        id: id.to_owned(),
+        bounds: Rect {
+            x,
+            y,
+            width,
+            height,
+        },
+        primary: id == "main",
+        scale_factor,
+        work_area: None,
+    };
+    let a = display("upper", -83, -53, 83, 53, 1.5);
+    let b = display("main", 0, 0, 101, 71, 1.0);
+    let desk = Arc::new(FakeDesktop::with_monitors(vec![a.clone(), b.clone()]).unwrap());
+    let io = Arc::new(Recorder::default());
+    let control = io.start_with(desk.clone(), io.io.clone()).await;
+    control
+        .set_execution_mode(ExecutionMode::Guide)
+        .await
+        .unwrap();
+    let mark = json!({"shapes":[
+        {"arrow":{"from":{"x":0.0,"y":0.0},"to":{"x":1.0,"y":1.0}}},
+        {"label":{"at":{"x":0.5,"y":0.5},"text":"pin"}},
+        {"box":{"bounds":{"x":-80,"y":-51,"width":8,"height":9}}}
+    ]});
+    let mut expected = Vec::new();
+    for (i, monitor) in [&a, &b, &a, &b].into_iter().enumerate() {
+        let id = 2 * i as i64 + 1;
+        let out = exchange(
+            &control,
+            &[
+                call(id, "desktop_observe", json!({"monitor_id":monitor.id})),
+                call(id + 1, "overlay_annotate", mark.clone()),
+            ],
+        )
+        .await;
+        assert_eq!(
+            out[1]["result"]["structuredContent"]["status"], "executed",
+            "{out:?}"
+        );
+        expected.push(if monitor.primary {
+            [(0, 0), (100, 70), (50, 35)]
+        } else {
+            [(-83, -53), (-1, -1), (-42, -27)]
+        });
+        let (scene, _) = io.last();
+        assert_eq!(scene.shapes.len(), 3 * expected.len());
+        for (batch, want) in scene.shapes.as_chunks::<3>().0.iter().zip(&expected) {
+            let [Arrow { from, to }, Label { at, .. }, Box { bounds }] = batch else {
+                panic!("wrong shape batch")
+            };
+            assert_eq!(
+                [from, to, at].map(|p| p.to_pixel(scene.bounds).unwrap()),
+                *want
+            );
+            assert_eq!(
+                *bounds,
+                Rect {
+                    x: -80,
+                    y: -51,
+                    width: 8,
+                    height: 9
+                }
+            );
+        }
+    }
+    control.stop().await.unwrap();
+    assert!(io.last().0.shapes.is_empty());
+    assert!(desk.recorded().is_empty());
+}
+
 async fn exchange(control: &ControlHandle, requests: &[Value]) -> Vec<Value> {
     let mut bytes = Vec::new();
     for request in requests {

@@ -1,4 +1,51 @@
 use super::*;
+use crate::{desktop::CoordinateMapper, overlay::Scene};
+
+pub(super) struct Canvas {
+    pub bounds: Rect,
+    pub shapes: Vec<OverlayShape>,
+}
+
+pub(super) fn append(
+    scene: &mut Scene,
+    mut changes: Vec<OverlayShape>,
+    frame: &Observation,
+) -> Result<(), DesktopError> {
+    if scene.shapes.is_empty() {
+        scene.bounds = frame.bounds;
+    } else if scene.bounds != frame.bounds {
+        // The renderer uses one reference rectangle for every normalized point.
+        let desktop = CoordinateMapper::new(frame.monitors.clone())?.bounds(None)?;
+        rebase_points(&mut scene.shapes, scene.bounds, desktop)?;
+        rebase_points(&mut changes, frame.bounds, desktop)?;
+        scene.bounds = desktop;
+    }
+    scene.shapes.extend(changes);
+    Ok(())
+}
+
+fn rebase_points(shapes: &mut [OverlayShape], from: Rect, to: Rect) -> Result<(), DesktopError> {
+    if from == to {
+        return Ok(());
+    }
+    let convert = |p: &mut NormPoint| -> Result<(), DesktopError> {
+        let (x, y) = p.to_pixel(from)?;
+        *p = NormPoint::from_pixel(to, x, y)?;
+        Ok(())
+    };
+    for shape in shapes {
+        match shape {
+            OverlayShape::Circle { center, .. } => convert(center)?,
+            OverlayShape::Arrow { from, to } => {
+                convert(from)?;
+                convert(to)?;
+            }
+            OverlayShape::Label { at, .. } => convert(at)?,
+            OverlayShape::Box { .. } => {}
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn changes(update: &Update) -> Option<Vec<OverlayShape>> {
     Some(match update {

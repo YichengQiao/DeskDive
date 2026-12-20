@@ -53,7 +53,7 @@ enum Completion {
     Observed(Reply<Observation>, Result<Observation, ControlError>),
     Annotated(
         Destination,
-        Result<Vec<OverlayShape>, ControlError>,
+        Result<canvas::Canvas, ControlError>,
         Option<ResultMsg>,
     ),
 }
@@ -109,7 +109,7 @@ pub(super) struct Owner {
     overlay: Arc<dyn Overlay>,
     audio: Option<Arc<dyn AudioBackend>>,
     models: ModelBundle,
-    shapes: Vec<OverlayShape>,
+    canvas: Option<canvas::Canvas>,
     last_escape: Option<InputEvent>,
     takeover_until: Option<Instant>,
     progress: gate::ProgressGuard,
@@ -219,7 +219,7 @@ impl Owner {
             overlay,
             audio,
             models,
-            shapes: Vec::new(),
+            canvas: None,
             last_escape: None,
             takeover_until: None,
             progress: gate::ProgressGuard::default(),
@@ -851,17 +851,26 @@ impl Owner {
             Reviewing => PillState::Reviewing(self.pending.as_ref().unwrap().prompt.clone()),
             Terminated => PillState::Terminated,
         };
-        // The reference rectangle is only used by canvas shapes after a capture.
-        let bounds = self.last.as_ref().map(|o| o.bounds).unwrap_or(Rect {
-            x: 0,
-            y: 0,
-            width: 1,
-            height: 1,
-        });
+        // A newer observation may belong to a different monitor.
+        let bounds = self
+            .canvas
+            .as_ref()
+            .map(|c| c.bounds)
+            .or_else(|| self.last.as_ref().map(|o| o.bounds))
+            .unwrap_or(Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            });
         Scene {
             revision: self.status.scene_revision,
             bounds,
-            shapes: self.shapes.clone(),
+            shapes: self
+                .canvas
+                .as_ref()
+                .map(|c| c.shapes.clone())
+                .unwrap_or_default(),
             pill,
         }
     }
@@ -1025,8 +1034,8 @@ impl Owner {
                 let _ = reply.send(result);
             }
             Completion::Annotated(reply, result, receipt) => {
-                let result = result.map(|shapes| {
-                    self.shapes = shapes;
+                let result = result.map(|canvas| {
+                    self.canvas = (!canvas.shapes.is_empty()).then_some(canvas);
                     self.status.scene_revision += 1;
                     receipt.unwrap_or_else(|| self.ack())
                 });
@@ -1462,20 +1471,21 @@ impl Owner {
         let mut scene = self.scene();
         let context = self.hud_context();
         scene.revision += 1;
-        if changes.is_empty() {
-            scene.shapes.clear();
-        }
-        scene.shapes.extend(changes);
         let mut work = self.work_for(&reply);
         self.active_command = reply.active_tool();
         self.job = Some(Box::pin(async move {
             let result = async {
-                if !scene.shapes.is_empty() {
-                    scene.bounds = work.before().await?.bounds;
+                if changes.is_empty() {
+                    scene.shapes.clear();
+                } else {
+                    canvas::append(&mut scene, changes, &work.before().await?)?;
                 }
                 work.wait(work.overlay.present_hud(scene.clone(), context))
                     .await?;
-                Ok(scene.shapes)
+                Ok(canvas::Canvas {
+                    bounds: scene.bounds,
+                    shapes: scene.shapes,
+                })
             }
             .await;
             (work, Completion::Annotated(reply, result, receipt))
