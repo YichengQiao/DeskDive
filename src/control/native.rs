@@ -56,6 +56,11 @@ pub(super) fn verify_focused_window_id(observation: &Observation, expected_id: &
 }
 
 pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlError> {
+    #[cfg(test)]
+    if intent == "open_url" && target == crate::launch_probe::URL {
+        crate::launch_probe::launch();
+        return Ok(());
+    }
     #[cfg(target_os = "windows")]
     if intent == "launch_app" {
         return crate::desktop::win32::launch_app(target)

@@ -24,3 +24,12 @@ pub mod ui_copy;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/fixtures/xvfb.rs"]
 mod xvfb;
+
+#[cfg(test)]
+extern crate self as deskdive;
+#[cfg(test)]
+mod launch_probe;
+#[cfg(test)]
+#[path = "../tests/control_support.rs"]
+#[allow(dead_code)]
+mod support;
