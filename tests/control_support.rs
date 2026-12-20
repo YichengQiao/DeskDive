@@ -53,6 +53,7 @@ impl<T> Events<T> {
 pub struct Harness {
     pub preview_surface: FakeOverlay,
     pub input: Events<InputEvent>,
+    pub input_read: Arc<AtomicU64>,
     pub hud: Events<OverlayEvent>,
     pub tokens: Mutex<Vec<CancellationToken>>,
     pub actuator: tokio::sync::Mutex<()>,
@@ -243,7 +244,14 @@ impl DesktopBackend for Harness {
 
     fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
         self.log("monitor");
-        self.input.stream().map(Ok).boxed()
+        let read = self.input_read.clone();
+        self.input
+            .stream()
+            .inspect(move |_| {
+                read.fetch_add(1, Ordering::Relaxed);
+            })
+            .map(Ok)
+            .boxed()
     }
 
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {

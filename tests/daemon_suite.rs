@@ -1530,11 +1530,11 @@ async fn ipc_prompt_does_not_auto_resume_paused_or_terminated_sessions() {
 async fn acp_denies_without_a_surface_and_cancels_on_pause_and_escape() {
     use deskdive::{
         config::{UplinkConfig, UplinkKind},
-        desktop::InputKind,
+        desktop::{InputEvent, InputKind, InputSource},
         overlay::{NoopOverlay, Overlay},
     };
     use uplink_tests::wire::{ACP, agent};
-    for scenario in ["headless", "pause", "escape"] {
+    for scenario in ["headless", "pause", "escape", "default", "off", "on"] {
         let check = if scenario == "headless" {
             ""
         } else {
@@ -1553,6 +1553,17 @@ rpc(id=req["id"],result={{"stopReason":"cancelled"}})
         );
         let script = dir.path().join("stdio fixture.py");
         let mut app = AppConfig::default();
+        let isolated = matches!(scenario, "default" | "off" | "on");
+        if matches!(scenario, "off" | "on") {
+            app.control = toml::from_str(&format!(
+                "interrupt_on_external_input = {}",
+                scenario == "on"
+            ))
+            .unwrap();
+        }
+        // Only the job subscriber sees these events. Otherwise local takeover
+        // could hide a missing policy check in the independent ACP listener.
+        let monitor = Arc::new(support::Harness::default());
         app.uplinks.insert(
             "agent".into(),
             UplinkConfig {
@@ -1564,7 +1575,7 @@ rpc(id=req["id"],result={{"stopReason":"cancelled"}})
         );
         let desktop = Arc::new(deskdive::desktop::FakeDesktop::new());
         let control = deskdive::control::start_control(
-            support::config(),
+            deskdive::control::ControlConfig::from(&app),
             desktop.clone(),
             Arc::new(FakeOverlay::new()),
             None,
@@ -1586,7 +1597,11 @@ rpc(id=req["id"],result={{"stopReason":"cancelled"}})
             None,
             None,
             None,
-            Some(desktop.clone()),
+            Some(if isolated {
+                monitor.clone()
+            } else {
+                desktop.clone()
+            }),
         )
         .unwrap();
         let task = spawn_ipc_server(dir.path().join("run/a.sock"), server.clone()).unwrap();
@@ -1609,6 +1624,54 @@ rpc(id=req["id"],result={{"stopReason":"cancelled"}})
                         server.request(IpcRequest::Pause).await,
                         IpcResponse::Accepted
                     );
+                } else if isolated {
+                    use std::sync::atomic::Ordering;
+                    let escape = |source| {
+                        monitor.input.push(InputEvent {
+                            source,
+                            at: tokio::time::Instant::now(),
+                            server_time_ms: None,
+                            kind: InputKind::Key {
+                                key: "Escape".into(),
+                                pressed: true,
+                            },
+                        })
+                    };
+                    escape(InputSource::Synthetic);
+                    if scenario != "on" {
+                        escape(InputSource::Foreign);
+                    }
+                    // An ignored release acts as a fence. If any previous Escape
+                    // took over, the job listener would have exited the loop.
+                    monitor.input.push(InputEvent {
+                        source: InputSource::Physical,
+                        at: tokio::time::Instant::now(),
+                        server_time_ms: None,
+                        kind: InputKind::Key {
+                            key: "Escape".into(),
+                            pressed: false,
+                        },
+                    });
+                    let expected = if scenario == "on" { 2 } else { 3 };
+                    while monitor.input_read.load(Ordering::Relaxed) < expected {
+                        assert!(
+                            overlay.active_trusted().is_some(),
+                            "ACP cancelled before a permitted Escape ({scenario})"
+                        );
+                        tokio::task::yield_now().await;
+                    }
+                    assert!(overlay.active_trusted().is_some());
+                    let IpcResponse::Status(status) = server.request(IpcRequest::Status).await
+                    else {
+                        panic!()
+                    };
+                    assert!(status.permission_pending);
+                    assert_eq!(status.active_jobs, 1);
+                    escape(if scenario == "on" {
+                        InputSource::Foreign
+                    } else {
+                        InputSource::Physical
+                    });
                 } else {
                     desktop.inject_physical(InputKind::Key {
                         key: "Escape".into(),
@@ -1629,7 +1692,13 @@ rpc(id=req["id"],result={{"stopReason":"cancelled"}})
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("uplink did not cancel on {scenario}"));
+        .unwrap_or_else(|_| panic!("ACP cancellation timed out (scenario {scenario})"));
+        if isolated {
+            assert_eq!(
+                server.control().status().await.unwrap().state,
+                deskdive::control::SessionState::Paused
+            );
+        }
         assert!(script.with_extension("py.denied").exists(), "{scenario}");
         assert!(overlay.active_trusted().is_none());
         server.cancellation_token().cancel();
