@@ -2005,6 +2005,42 @@ async fn continuous_motor_supplies_fresh_frames_after_a_slow_reader_drains_the_q
 }
 
 #[tokio::test]
+async fn wheel_takeover_works_while_the_review_card_is_still_drawing() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    io.stall_prompt.store(true, Ordering::Relaxed);
+    let active = control.clone();
+    let proposal = tokio::spawn(async move { submit(&active, delete()).await });
+    until_logged(&io, "drawing").await;
+    assert_eq!(
+        control.status().await.unwrap().state,
+        SessionState::Reviewing
+    );
+
+    // The user cannot be scrolling a card that has not appeared yet.
+    io.physical(InputKind::Scroll { delta: -1 });
+    let status = until_state(&control, SessionState::Paused).await;
+    assert_eq!(status.review_id, None);
+    assert!(proposal.await.unwrap().is_err());
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn wheel_takeover_still_cancels_an_active_turn_outside_review() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    control.command("describe the screen".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    let token = io.brains.lock().unwrap()[0].0.cancellation_token.clone();
+
+    io.physical(InputKind::Scroll { delta: 1 });
+    until_state(&control, SessionState::Paused).await;
+    assert!(token.is_cancelled());
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn stop_takes_effect_even_if_the_review_window_never_finishes_drawing() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
