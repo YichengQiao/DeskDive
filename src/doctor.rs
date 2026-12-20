@@ -1,6 +1,6 @@
 //! Public checks send no credentials. Only --auth opens authenticated realtime sessions.
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     io::{self, Write},
     path::Path,
     process::Stdio,
@@ -611,7 +611,7 @@ pub(crate) async fn models(
 ) -> Result<(), ModelError> {
     let selected = selected_providers(config, all_routes)?;
     let audio = all_routes || config.routing.speech.provider() != "disabled";
-    let mut endpoints = BTreeSet::new();
+    let mut endpoints = BTreeMap::new();
     let mut dexter = all_routes;
     let mut vlx = all_routes;
     for (_, provider) in &selected {
@@ -661,7 +661,7 @@ pub(crate) async fn models(
         // Public probes intentionally exclude model query parameters.
         let mut url = url;
         url.set_query(None);
-        endpoints.insert(url);
+        *endpoints.entry(url).or_insert(false) |= profile.adapter == "ollama";
     }
     #[cfg(target_os = "linux")]
     if audio {
@@ -702,8 +702,12 @@ pub(crate) async fn models(
             "Check local worker GPU drivers",
         );
     }
-    let probes = endpoints.into_iter().map(|url| async move {
-        let result = probe(&url).await;
+    let probes = endpoints.into_iter().map(|(url, ollama)| async move {
+        let result = if ollama {
+            deskdive::diagnostics::probe_ollama(&url).await
+        } else {
+            probe(&url).await
+        };
         (url.origin().ascii_serialization(), result)
     });
     for (origin, result) in futures::future::join_all(probes).await {

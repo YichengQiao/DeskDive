@@ -177,9 +177,17 @@ pub enum ProbeFailure {
     WebSocketStatus(u16),
 }
 
+pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
+    probe_inner(url, false).await
+}
+
+pub async fn probe_ollama(url: &Url) -> Result<(), ProbeFailure> {
+    probe_inner(url, true).await
+}
+
 // Resolve once and pin a single address. Neither redirects nor the HTTP client's
 // protocol retries may turn a failed attempt into a successful diagnostic.
-pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
+async fn probe_inner(url: &Url, ollama: bool) -> Result<(), ProbeFailure> {
     use ProbeFailure::*;
     use tokio::net::{TcpStream, lookup_host};
     use tokio_tungstenite::tungstenite::Error as WsError;
@@ -259,9 +267,30 @@ pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
     {
         return Ok(());
     }
-    // Holo and VLX expose POST-only inference routes. Check liveness
-    // without submitting a synthetic inference or resending credentials.
+    let mut failure = Status(status.as_u16());
+    // Check liveness without submitting an inference or sending credentials.
     if matches!(status.as_u16(), 404 | 405) {
+        // A proxy may expose only the Ollama API, not its landing page.
+        if ollama {
+            let path = url.path().trim_end_matches('/');
+            let base = path
+                .strip_suffix("/api/chat")
+                .or_else(|| path.strip_suffix("/api"))
+                .unwrap_or(path);
+            let mut tags = url.clone();
+            tags.set_path(&format!("{base}/api/tags"));
+            // A public health page cannot establish access to a protected API.
+            // For other failures keep the existing models and health checks.
+            match client.get(tags).send().await {
+                Ok(response) => match response.status().as_u16() {
+                    200..=299 => return Ok(()),
+                    code @ (401 | 403) => return Err(Status(code)),
+                    404 | 405 => {}
+                    code => failure = Status(code),
+                },
+                Err(_) => failure = Http,
+            }
+        }
         let sibling = url
             .path_segments()
             .and_then(|segments| {
@@ -297,7 +326,7 @@ pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
             }
         }
     }
-    Err(Status(status.as_u16()))
+    Err(failure)
 }
 
 #[cfg(test)]

@@ -306,11 +306,16 @@ pub async fn dispatch_provider(path: &Path, action: ProviderCommand) -> Result<V
                 app.providers.get(&name).cloned()
             }
             .ok_or_else(|| ModelError::Config("Provider does not exist".into()))?;
-            let mut url = provider.profile().probe_url()?;
+            let profile = provider.profile();
+            let mut url = profile.probe_url()?;
             url.set_query(None);
             let ws = matches!(url.scheme(), "ws" | "wss");
             let start = std::time::Instant::now();
-            let outcome = diagnostics::probe(&url).await;
+            let outcome = if profile.adapter == "ollama" {
+                diagnostics::probe_ollama(&url).await
+            } else {
+                diagnostics::probe(&url).await
+            };
             let ms = start.elapsed().as_millis() as u64;
             let probe = match outcome {
                 Ok(()) => ProviderProbeResult {
