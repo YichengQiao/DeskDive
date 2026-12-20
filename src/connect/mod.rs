@@ -60,8 +60,16 @@ fn update(host: HostKind, binary: Option<&str>, path: Option<&Path>) -> io::Resu
         Some(p) => p.to_owned(),
         None => host.default_path()?,
     };
+    let mut prefix = "";
     let original = match fs::read_to_string(&path) {
-        Ok(s) => Some(s),
+        Ok(mut s) => {
+            // Windows PowerShell 5.1 writes a BOM with -Encoding UTF8.
+            if host != HostKind::Codex && s.starts_with('\u{feff}') {
+                s.remove(0);
+                prefix = "\u{feff}";
+            }
+            Some(s)
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
@@ -94,6 +102,7 @@ fn update(host: HostKind, binary: Option<&str>, path: Option<&Path>) -> io::Resu
         if original.is_some() {
             f.set_permissions(fs::metadata(&path)?.permissions())?;
         }
+        f.write_all(prefix.as_bytes())?;
         f.write_all(next.as_bytes())?;
         f.sync_all()?;
         drop(f);

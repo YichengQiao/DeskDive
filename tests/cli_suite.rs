@@ -2433,6 +2433,36 @@ mod terminal_contracts {
             assert_eq!(fs::read_to_string(&path).unwrap(), custom);
         }
     }
+    #[test]
+    fn json_registration_preserves_a_leading_utf8_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        let exe = std::env::current_exe().unwrap();
+        for host in [HostKind::ClaudeCode, HostKind::Cursor, HostKind::OpenCode] {
+            let change =
+                |add: bool| dispatch_connect(host, add.then_some(exe.as_path()), Some(&path));
+            let raw = "\u{feff}{\"label\":\"保留\"}";
+            fs::write(&path, raw).unwrap();
+            assert_eq!(change(true).unwrap(), Added);
+            let registered = fs::read_to_string(&path).unwrap();
+            assert!(registered.starts_with('\u{feff}'));
+            assert_eq!(change(true).unwrap(), AlreadyConnected);
+            assert_eq!(fs::read_to_string(&path).unwrap(), registered);
+            assert_eq!(change(false).unwrap(), Removed);
+            let restored = fs::read_to_string(&path).unwrap();
+            let json = restored.strip_prefix('\u{feff}').unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(json).unwrap(),
+                serde_json::json!({"label":"保留"})
+            );
+
+            for invalid in ["\u{feff}[", "\u{feff}\u{feff}{}"] {
+                fs::write(&path, invalid).unwrap();
+                assert!(change(true).is_err());
+                assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+            }
+        }
+    }
     #[derive(Default)]
     struct Recorder(Mutex<Vec<IpcRequest>>);
     impl DaemonIpc for Recorder {
