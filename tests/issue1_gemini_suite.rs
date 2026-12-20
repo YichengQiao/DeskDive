@@ -1400,6 +1400,99 @@ async fn routed_live() -> (TcpListener, Arc<support::Harness>, ControlHandle) {
 }
 
 #[tokio::test]
+async fn gemini_live_vision_detail_reaches_direct_and_routed_setup() {
+    use deskdive::{
+        config::{AppConfig, EnvFileStore},
+        models::routing::build_models_for_app,
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let store = EnvFileStore::new(home.path().join("env"));
+    for routed in [false, true] {
+        let mut baseline = None;
+        for (detail, resolution) in [
+            (None, None),
+            (Some("auto"), None),
+            (Some("low"), Some("MEDIA_RESOLUTION_LOW")),
+            (Some("high"), Some("MEDIA_RESOLUTION_HIGH")),
+            (Some("original"), None),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let setting = detail.map_or_else(String::new, |d| format!(r#"vision_detail = "{d}""#));
+            let app = AppConfig::from_toml_str(&format!(
+                r#"
+                version = 1
+                [routing]
+                speech = "disabled"
+                brain = "live"
+                motor = "direct"
+                [providers.live]
+                kind = "gemini-live"
+                model = "gemini-4-live"
+                endpoint = "ws://{}"
+                api_key_env = "CARGO_PKG_NAME"
+                {setting}
+                "#,
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
+            let brain = if routed {
+                build_models_for_app(&app, &store).unwrap().brain
+            } else {
+                let provider = &app.providers["live"];
+                brain::build_with_vision(
+                    &provider.profile(),
+                    Some("fixture"),
+                    brain::MotorMode::Direct,
+                    brain::Vision::from(provider),
+                )
+                .unwrap()
+            };
+            let mut ctx = live_context("vision-detail");
+            ctx.execution_mode = deskdive::control::ExecutionMode::Guide;
+            let (input, rx) = unbounded();
+            let mut events = brain.open(ctx, rx.boxed());
+            let ((mut socket, mut setup), event) =
+                tokio::join!(live_setup(&listener), events.next());
+            assert!(matches!(event, Some(Ok(BrainEvent::EpochStarted { .. }))));
+            let mut expected = json!({"responseModalities":["AUDIO"]});
+            if let Some(resolution) = resolution {
+                expected["mediaResolution"] = json!(resolution);
+            }
+            assert_eq!(
+                setup["generationConfig"], expected,
+                "routed={routed}, detail={detail:?}"
+            );
+            assert_eq!(setup["model"], "models/gemini-4-live");
+            assert_eq!(setup["inputAudioTranscription"], json!({}));
+            assert_eq!(setup["outputAudioTranscription"], json!({}));
+            assert!(setup["tools"][0]["functionDeclarations"].is_array());
+            assert!(setup["systemInstruction"]["parts"][0]["text"].is_string());
+            setup.as_object_mut().unwrap().remove("generationConfig");
+            assert_eq!(&setup, baseline.get_or_insert_with(|| setup.clone()));
+
+            if detail == Some("high") {
+                send(&mut socket, json!({
+                    "serverContent":{"inputTranscription":{"text":"fixture"},"turnComplete":true},
+                    "usageMetadata":{"promptTokenCount":96000}
+                })).await;
+                assert_eq!(events.next().await.unwrap().unwrap(), BrainEvent::Finished);
+                let BrainEvent::BarrierReady(rotation) = events.next().await.unwrap().unwrap()
+                else {
+                    panic!("expected epoch rotation");
+                };
+                input
+                    .unbounded_send(BrainInput::RotateEpoch(rotation))
+                    .unwrap();
+                let ((_next, second), event) = tokio::join!(live_setup(&listener), events.next());
+                assert!(matches!(event, Some(Ok(BrainEvent::EpochStarted { .. }))));
+                assert_eq!(second["generationConfig"], expected);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn gemini_prefix_keeps_fixed_instructions_stable_across_direct_and_routed_rotations() {
     use deskdive::models::routing::{RoutingConfig, build_models};
     for (routed, enabled) in [(false, true), (true, true), (true, false)] {
