@@ -790,3 +790,107 @@ async fn monitor_roi_ignores_outside_pixels_but_invalidates_on_pointer_or_scale_
     assert_eq!(host.jpeg_encodes(), 3);
     host.stop().await.unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn attached_cli_distinguishes_a_failed_recheck_from_user_cancellation() {
+    let cancelled = attached_review_detail(false).await;
+    let drift = attached_review_detail(true).await;
+    assert_ne!(
+        drift, cancelled,
+        "the CLI lost the reason for rejecting Enter"
+    );
+}
+
+#[cfg(target_os = "linux")]
+async fn attached_review_detail(change_pixel: bool) -> String {
+    use deskdive::{models::BrainEvent, overlay::PillState};
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join(".config/deskdive");
+    let _claim = DesktopClaim::try_acquire(&root.join("run")).unwrap();
+    let io = Arc::new(Harness::default());
+    let ctrl = io.start().await;
+    let server = DaemonServer::new(
+        ctrl.clone(),
+        Arc::new(FakeOverlay::new()),
+        root.join("deskdive.toml"),
+        &AppConfig::default(),
+        JsonlLedger::new(root.join("ledger")).unwrap(),
+    )
+    .unwrap();
+    let task = spawn_ipc_server(root.join("run/deskdive.sock"), server.clone()).unwrap();
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_deskdive"))
+        .args([
+            "--locale",
+            "en",
+            "--json",
+            "run",
+            "--headless",
+            "--text-only",
+            "--prompt",
+            "submit the draft",
+        ])
+        .env("HOME", dir.path())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DESKDIVE_SESSION")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(8), async {
+        while io.brain_inputs.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        let brain = io.brains.lock().unwrap().last().unwrap().1.clone();
+        let header = envelope(&ctrl.status().await.unwrap());
+        brain
+            .unbounded_send(BrainEvent::Update {
+                envelope: header,
+                update: Update::Ready(Action::Key {
+                    chord: vec!["Enter".into()],
+                }),
+            })
+            .unwrap();
+        while !io
+            .scenes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| matches!(s.pill, PillState::Reviewing(_)))
+        {
+            tokio::task::yield_now().await;
+        }
+        let id = io.last_review().review_id;
+        if change_pixel {
+            io.pixel.store(255, Ordering::Relaxed);
+            io.confirm(id);
+        } else {
+            ctrl.cancel_review(id).await.unwrap();
+        }
+        child.wait_with_output().await.unwrap()
+    })
+    .await
+    .unwrap();
+    let after_prompt = ctrl.status().await.unwrap().state;
+    server.cancellation_token().cancel();
+    task.await.unwrap().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["error"], "runtime");
+    let detail = json["detail"].as_str().unwrap();
+    assert!(!detail.trim().is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr)
+            .matches(detail)
+            .count(),
+        1
+    );
+    assert_eq!(after_prompt, SessionState::Paused);
+    assert!(io.applied.lock().unwrap().is_empty());
+    detail.to_owned()
+}
