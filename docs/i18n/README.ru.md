@@ -20,7 +20,8 @@
   <a href="README.ko.md">한국어</a> |
   <a href="README.es.md">Español</a> |
   <a href="README.pt-BR.md">Português</a> |
-  Русский
+  Русский |
+  <a href="README.tr.md">Türkçe</a>
 </p>
 
 <p>
@@ -154,5 +155,5 @@ DeskDive разделен на четыре слоя: точки входа (`ui
 ## Документация и сообщество
 
 - **Руководства**: [Архитектура](../../docs/architecture.md) · [Конфигурация (`v1` и миграция с `v0.3`)](../../docs/configuration.md) · [CLI, TUI и ACP](../../docs/cli-and-tui.md) · [Бенчмарки и заметки](../../docs/benchmarks.md) · [macOS](../../docs/macos.md) · [Wayland и X11](../../docs/wayland.md)
-- **Сайт и индекс для ИИ**: [Сайт (ru)](https://lymvista.github.io/DeskDive/ru/) · [Заметка об архитектуре v0.4.0 (7 языков)](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ru/) · [`llms.txt`](https://lymvista.github.io/DeskDive/llms.txt) · [`SKILL.md`](../../skills/deskdive/SKILL.md)
+- **Сайт и индекс для ИИ**: [Сайт (ru)](https://lymvista.github.io/DeskDive/ru/) · [Заметка об архитектуре v0.4.0 (8 языков)](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ru/) · [`llms.txt`](https://lymvista.github.io/DeskDive/llms.txt) · [`SKILL.md`](../../skills/deskdive/SKILL.md)
 - **Сообщество и правила**: [Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [GOVERNANCE.md](../../GOVERNANCE.md) · [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) · [SECURITY.md](../../SECURITY.md) · [Code signing policy](../../SECURITY.md#code-signing-policy) · [NOTICE](../../NOTICE) · [`MIT`](../../LICENSE-MIT) OR [`Apache-2.0`](../../LICENSE-APACHE)

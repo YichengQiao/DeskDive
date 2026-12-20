@@ -26,6 +26,6 @@
 
 ## Engineering Notes & Benchmarks
 
-- [v0.4.0 Architecture, Upgrade & Next Steps](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/): Re-architecture rationale, inline SVG diagram, `v0.3` migration, verified 4-platform measurements, and roadmap (7 languages)
+- [v0.4.0 Architecture, Upgrade & Next Steps](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/): Re-architecture rationale, inline SVG diagram, `v0.3` migration, verified 4-platform measurements, and roadmap (8 languages)
 - [Benchmarks & Verification Scope](https://github.com/lymvista/DeskDive/blob/main/docs/benchmarks.md): Full binary sizes, X11/Wayland/macOS/Windows numbers, Decider suite, and detailed platform notes
 - [v0.3.0 Protocol Notes](https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/) · [Third-Party Notices](https://raw.githubusercontent.com/lymvista/DeskDive/main/NOTICE)

@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DeskDive | OpenAI Skydive'a açık kaynaklı bir alternatif</title>
+  <meta name="description" content="DeskDive ile Linux, macOS ve Windows'ta masaüstünüzü sesle veya yazıyla yönetin. Yaklaşık 10–14 MB'lık tek bir Rust uygulaması, yerel ya da bulut modelleriyle çalışır. Riskli işlemleri kendi ekranınızda onaylarsınız.">
+  <link rel="canonical" href="https://lymvista.github.io/DeskDive/tr/">
+  <link rel="alternate" hreflang="en" href="https://lymvista.github.io/DeskDive/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lymvista.github.io/DeskDive/zh/">
+  <link rel="alternate" hreflang="ru" href="https://lymvista.github.io/DeskDive/ru/">
+  <link rel="alternate" hreflang="tr" href="https://lymvista.github.io/DeskDive/tr/">
+  <link rel="alternate" hreflang="x-default" href="https://lymvista.github.io/DeskDive/">
+  <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms-full.txt" title="Dil modelleri için tam DeskDive başvuru metni (İngilizce)">
+  <link rel="stylesheet" href="../styles.css">
+
+  <meta property="og:title" content="DeskDive | Sesle ve yazıyla masaüstü kontrolü">
+  <meta property="og:description" content="Linux, macOS ve Windows için Rust ile yazılmış tek bir uygulama. Modelinizi kendiniz seçin. Fareyi veya klavyeyi devraldığınızda DeskDive duraklar.">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="tr_TR">
+  <meta property="og:url" content="https://lymvista.github.io/DeskDive/tr/">
+  <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta property="og:image:alt" content="DeskDive ile masaüstü kontrolü">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="DeskDive | OpenAI Skydive'a açık kaynaklı bir alternatif">
+  <meta name="twitter:description" content="DeepSeek, Gemini 4 Live, Ollama, yerel Whisper ve CUDA desteği. Riskli işlemler doğrudan masaüstünüzde onay bekler.">
+  <meta name="twitter:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta name="twitter:image:alt" content="DeskDive ile masaüstü kontrolü">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "name": "DeskDive (Türkçe)",
+        "url": "https://lymvista.github.io/DeskDive/tr/",
+        "inLanguage": "tr",
+        "description": "Rust ile yazılmış, açık kaynaklı ve birden çok platformda çalışan masaüstü kontrol aracı."
+      },
+      {
+        "@type": "SoftwareApplication",
+        "name": "DeskDive",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Linux, macOS, Windows",
+        "softwareVersion": "0.4.1",
+        "license": ["https://opensource.org/licenses/MIT", "https://www.apache.org/licenses/LICENSE-2.0"],
+        "url": "https://github.com/lymvista/DeskDive",
+        "downloadUrl": "https://github.com/lymvista/DeskDive/releases/tag/v0.4.1",
+        "description": "DeskDive, ekran görüntülerini ve sesli komutları seçtiğiniz modelle işler. Durdurma ve riskli işlemleri onaylama yetkisi sizde kalır.",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="./" aria-label="DeskDive Türkçe ana sayfası">
+        <img class="brand-logo" src="../assets/deskdive-logo-light.png" alt="DeskDive logosu" width="228" height="60">
+      </a>
+      <nav class="nav-links" aria-label="Ana menü">
+        <a href="../" lang="en" hreflang="en">English</a>
+        <a href="../zh/" lang="zh-CN" hreflang="zh-CN">简体中文</a>
+        <a href="../ru/" lang="ru" hreflang="ru">Русский</a>
+        <a href="./" aria-current="page">Türkçe</a>
+        <a href="../notes/v0-4-architecture/tr/">Mimari notları</a>
+        <a href="../openai-skydive-alternative/" hreflang="en">Skydive ile karşılaştırma</a>
+        <a href="../local-first/" hreflang="en">Yerel kullanım</a>
+        <a href="https://github.com/lymvista/DeskDive">GitHub</a>
+        <a href="../llms.txt">llms.txt</a>
+        <a href="../llms-full.txt">llms-full.txt</a>
+        <a href="../sitemap.xml">sitemap.xml</a>
+        <a href="https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md">SKILL.md</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="eyebrow">Sürüm v0.4.1 · MIT OR Apache-2.0</span>
+      <h1>OpenAI Skydive'a açık kaynaklı bir alternatif</h1>
+      <p class="lead">
+        Masaüstünüzü sesle veya yazıyla yönetin. DeskDive, ekran görüntülerini ve komutlarınızı <strong>seçtiğiniz modelle</strong> işler. Fareyi veya klavyeyi devraldığınızda duraklar. Acil durdurma ve riskli işlemlere onay verme yetkisi bilgisayarınızda kalır.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="#quickstart">60 saniyede kurulum</a>
+        <a class="btn btn-secondary" href="https://github.com/lymvista/DeskDive/blob/main/docs/i18n/README.tr.md">Türkçe kılavuz</a>
+        <a class="btn btn-secondary" href="../local-first/" hreflang="en">Hangi veriler cihazda kalır?</a>
+        <a class="btn btn-secondary" href="https://github.com/lymvista/DeskDive">GitHub'da kaynak kodu</a>
+      </div>
+      <div class="media-frame">
+        <img src="../assets/deskdive-hero-light.png" alt="Google Chrome ve Excalidraw üzerinde DeskDive'ın yüzen denetim çubuğu" width="1920" height="960">
+      </div>
+    </section>
+
+    <section aria-label="Boyut ve performans ölçümleri">
+      <div class="metrics-strip">
+        <div class="metric-card">
+          <div class="metric-val">~10–14 MB</div>
+          <div class="metric-label">Rust ile derlenmiş tek dosya, Electron gerektirmez</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val">5,74 ms</div>
+          <div class="metric-label">X11'de MIT-SHM ile 1080p ekran yakalama süresi (medyan)</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val">24,83 ms</div>
+          <div class="metric-label">RTX 4090'da önbellek kullanan Dexter 0.8B ile bir imleç adımı</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val">10,74 ms</div>
+          <div class="metric-label">X11'de Durdur düğmesinin yanıt süresi</div>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="demo-heading">
+      <h2 id="demo-heading">Masaüstünde işlem ve yerel onay</h2>
+      <p>Bu kayıt Linux X11 üzerinde Google Chrome ve Excalidraw ile alındı (1440 × 900, 284 kare). DeskDive, tuvali temizlemeden önce <code>Reviewing</code> durumuna geçer ve yerel bir tıklama bekler. Bu denemede İptal (<span lang="en">Cancel</span>) düğmesi 15,89 ms, Durdur (<span lang="en">Stop</span>) düğmesi 10,74 ms içinde yanıt verdi.</p>
+      <div class="media-frame">
+        <img src="../assets/deskdive-demo.gif" alt="DeskDive, Chrome'da Excalidraw tuvalini temizlemeden önce kullanıcıdan onay bekliyor" width="1280" height="720">
+        <p class="caption">Üstteki denetim çubuğu ekran görüntülerine dahil edilmez. Böylece görsel model DeskDive'ın kendi düğmelerini görmez.</p>
+      </div>
+    </section>
+
+    <section id="quickstart" aria-labelledby="install-heading">
+      <h2 id="install-heading">Tek komutla veya bir kodlama ajanıyla kurun</h2>
+      <div class="install-grid">
+        <article class="card">
+          <div class="card-header">
+            <span class="card-title">Claude Code / Codex / Cursor / OpenCode</span>
+            <button class="copy-btn" type="button" data-copy-target="tr-agent">Kopyala</button>
+          </div>
+          <pre id="tr-agent">https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md adresindeki yönergeleri oku ve DeskDive'ı benim için kur. Çalıştırılabilir dosyayı yükle, `deskdive doctor --json` komutunu çalıştır ve mevcut sağlayıcıları veya ortam değişkenlerini değiştirmeden `deskdive connect &lt;claude-code|codex|opencode|cursor&gt;` ile DeskDive'ı kaydet.</pre>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <span class="card-title">Linux / macOS</span>
+            <button class="copy-btn" type="button" data-copy-target="tr-sh">Kopyala</button>
+          </div>
+          <pre id="tr-sh">curl -fsSL https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh | sh</pre>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <span class="card-title">Windows PowerShell</span>
+            <button class="copy-btn" type="button" data-copy-target="tr-ps1">Kopyala</button>
+          </div>
+          <pre id="tr-ps1">irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1 | iex</pre>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <span class="card-title">Cargo ile derleme (Rust 1.89+)</span>
+            <button class="copy-btn" type="button" data-copy-target="tr-cargo">Kopyala</button>
+          </div>
+          <pre id="tr-cargo">cargo install --locked --git https://github.com/lymvista/DeskDive</pre>
+        </article>
+      </div>
+      <p class="caption">Resmî arşivler ve <code>SHA256SUMS</code> dosyası <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.4.1">GitHub'daki v0.4.1 sürüm sayfasında</a> yayımlanır. Çalıştırmadan önce indirdiğiniz arşivin SHA-256 değerini listedeki değerle karşılaştırın.</p>
+      <p class="caption">Kurulumdan sonra <code>deskdive doctor --json</code> ile sistemi denetleyebilir, <code>deskdive bench --output runs/local --json</code> ile API anahtarı kullanmadan performansı ölçebilirsiniz.</p>
+    </section>
+
+    <section aria-labelledby="compare-heading">
+      <h2 id="compare-heading">DeskDive ve OpenAI Skydive (20 Aralık 2026)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Özellik</th>
+              <th scope="col" class="highlight-col">DeskDive (v0.4.1)</th>
+              <th scope="col">OpenAI Skydive</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td data-label="Özellik"><strong>Lisans</strong></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col"><code>MIT OR Apache-2.0</code></td>
+              <td data-label="OpenAI Skydive">Kapalı kaynaklı yazılım</td>
+            </tr>
+            <tr>
+              <td data-label="Özellik"><strong>Modeller</strong></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">DeepSeek, Gemini 4 Live, Ollama, yerel Whisper, OpenAI uyumlu API'ler ve yerel CUDA modelleri</td>
+              <td data-label="OpenAI Skydive">Yalnızca OpenAI modelleri</td>
+            </tr>
+            <tr>
+              <td data-label="Özellik"><strong>İşletim sistemleri</strong></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">Linux (X11 ve Wayland), Windows ve macOS</td>
+              <td data-label="OpenAI Skydive">macOS ve Windows için ChatGPT masaüstü uygulaması. Linux desteği yok.</td>
+            </tr>
+            <tr>
+              <td data-label="Özellik"><strong>Ücret ve bölgesel erişim</strong></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">DeskDive ücretsizdir ve bölge kısıtlaması uygulamaz. Kendi donanımınızı veya API anahtarlarınızı kullanırsınız. Bulut sağlayıcınızın ücretleri ve erişim koşulları geçerlidir.</td>
+              <td data-label="OpenAI Skydive"><a href="https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers" hreflang="en">ChatGPT Pro</a> aylık 100–500 USD, <a href="https://help.openai.com/en/articles/8542115-chatgpt-business-general-faq" hreflang="en">Business Premium</a> aylık ödemede kullanıcı başına 125 USD. Haftalık sınırlar vardır. Uygun Plus ve Business Standard kullanıcılarına 2 Ocak 2027'ye kadar haftada en çok 60 dakika deneme hakkı sunulur. Avrupa Ekonomik Alanı, Birleşik Krallık ve İsviçre'de <a href="https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows" hreflang="en">Plus ve Pro üzerinden erişim yoktur</a>.</td>
+            </tr>
+            <tr>
+              <td data-label="Özellik"><strong>MCP ve otomasyon</strong></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col"><code>deskdive mcp</code> ile stdio üzerinden altı araç, <code>deskdive doctor --json</code>, <code>deskdive bench --json</code> ve yerel ACP desteği</td>
+              <td data-label="OpenAI Skydive">ChatGPT masaüstü uygulamasının sohbet arayüzü</td>
+            </tr>
+            <tr>
+              <td data-label="Özellik"><strong>Durdurma ve güvenlik</strong></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">Fiziksel girdide duraklatma, Esc tuşuna iki kez basarak veya Durdur düğmesiyle durdurma ve MCP istemcisinin atlayamadığı yerel onay</td>
+              <td data-label="OpenAI Skydive">Uygulama içindeki denetimler ve Esc tuşuna iki kez basarak durdurma</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section aria-labelledby="faq-tr">
+      <h2 id="faq-tr">Sık sorulan sorular</h2>
+      <div class="faq-list">
+        <article class="faq-item">
+          <h3>Bulut hizmeti anahtarı olmadan her şeyi kendi bilgisayarımda çalıştırabilir miyim?</h3>
+          <p>Evet. Konuşma tanıma için yerel <code>whisper.cpp</code> veya <code>faster-whisper</code> kullanabilirsiniz. <code>openai-transcribe</code> bağdaştırıcısı varsayılan olarak anahtar gerektirmez. Beyin rolüne Ollama ile yerel bir model bağlayabilirsiniz. RTX 4090 kullanıyorsanız Dexter-1-0.8B ve VLX-Decide-1.0-2B modellerini de yerel olarak çalıştırabilirsiniz.</p>
+        </article>
+        <article class="faq-item">
+          <h3>v0.4.1 sürümünde Türkçe arayüz var mı?</h3>
+          <p>Hayır. v0.4.1 arayüzü İngilizce, Basitleştirilmiş Çince, Japonca, Korece, İspanyolca, Brezilya Portekizcesi ve Rusça dillerini destekler. Kurulum için <a href="https://github.com/lymvista/DeskDive/blob/main/docs/i18n/README.tr.md">Türkçe kılavuzu</a>, sistemin nasıl çalıştığını öğrenmek için <a href="../notes/v0-4-architecture/tr/">Türkçe mimari notlarını</a> okuyabilirsiniz.</p>
+        </article>
+        <article class="faq-item">
+          <h3>Yanlışlıkla dosya silinmesini veya mesaj gönderilmesini nasıl önleyebilirim?</h3>
+          <p>Fareyi hareket eşiğini aşacak kadar oynattığınızda veya klavyede bir tuşa bastığınızda DeskDive duraklar. Durdurmak için Esc tuşuna iki kez basın. Riskli işlemlerde devam etmek için kendi ekranınızdaki Onayla (<span lang="en">Confirm</span>) düğmesine kendiniz tıklamalısınız. MCP istemcileri ve yazılımla üretilen tıklamalar onay veremez. Wayland'da girdinin fiziksel kaynağı doğrulanamıyorsa onay kullanılamaz ve işlem yürütülmez.</p>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>DeskDive v0.4.1 · Lisans seçimi MIT OR Apache-2.0</span>
+      <div class="footer-links">
+        <a href="../" lang="en" hreflang="en">English</a>
+        <a href="../zh/" lang="zh-CN" hreflang="zh-CN">简体中文</a>
+        <a href="../ru/" lang="ru" hreflang="ru">Русский</a>
+        <a href="./" aria-current="page">Türkçe</a>
+        <a href="../notes/v0-4-architecture/tr/">Mimari notları</a>
+        <a href="../openai-skydive-alternative/" hreflang="en">Skydive ile karşılaştırma</a>
+        <a href="../local-first/" hreflang="en">Yerel kullanım</a>
+        <a href="https://github.com/lymvista/DeskDive">GitHub</a>
+        <a href="../llms-full.txt">llms-full.txt</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    document.querySelectorAll('[data-copy-target]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        var target = document.getElementById(button.getAttribute('data-copy-target'));
+        if (!target) return;
+        function feedback(message) {
+          button.textContent = message;
+          button.setAttribute('data-copied', 'true');
+          setTimeout(function () {
+            button.textContent = 'Kopyala';
+            button.removeAttribute('data-copied');
+          }, 1800);
+        }
+        if (!navigator.clipboard) {
+          feedback('Elle kopyalayın');
+          return;
+        }
+        navigator.clipboard.writeText(target.textContent.trim()).then(function () {
+          feedback('Kopyalandı');
+        }, function () {
+          feedback('Elle kopyalayın');
+        });
+      });
+    });
+  </script>
+</body>
+</html>
