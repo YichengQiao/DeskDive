@@ -11,7 +11,7 @@ use std::{
 use deskdive::desktop::DesktopBackend;
 use deskdive::{
     config::{AppConfig, CredentialsStore, EnvFileStore},
-    desktop::CaptureRequest,
+    desktop::{CaptureRequest, DesktopError},
     i18n::{I18nCatalog, Locale, MsgKey, MsgKey::*},
     models::ModelError,
     overlay::{self, PillState, Scene},
@@ -299,9 +299,10 @@ async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result
             return Ok(());
         }
     };
-    let obs = match desktop.observe(request).await {
+    let obs = match desktop.observe(request.clone()).await {
         Ok(obs) => obs,
         Err(e) => {
+            let fix = missing_monitor_fix(&e, request.monitor_id.as_deref()).unwrap_or(fix);
             report.check("Wayland capture", false, e.to_string(), fix);
             return Ok(());
         }
@@ -725,6 +726,16 @@ pub(crate) async fn models(
     Ok(())
 }
 
+fn missing_monitor_fix(error: &DesktopError, monitor_id: Option<&str>) -> Option<&'static str> {
+    let DesktopError::InvalidInput(reason) = error else {
+        return None;
+    };
+    // CoordinateMapper also reports invalid display geometry as InvalidInput.
+    (reason.strip_prefix("monitor ")? == monitor_id?).then_some(
+        "Reconnect the configured display or update monitor_id in [control], then rerun deskdive doctor",
+    )
+}
+
 fn desktop_error_fix(message: &str) -> &'static str {
     if message.contains("GNOME XWayland") || message.contains("--session wayland") {
         "deskdive doctor --session wayland (or sign in on Xorg with --session x11)"
@@ -749,7 +760,10 @@ pub async fn run_with_options(
     };
     if let Err(e) = display(&mut report, hud, request).await {
         let message = e.to_string();
-        let fix = desktop_error_fix(&message);
+        let fix = e
+            .downcast_ref()
+            .and_then(|error| missing_monitor_fix(error, config.control.monitor_id.as_deref()))
+            .unwrap_or_else(|| desktop_error_fix(&message));
         report.check(DoctorCheckDesktop, false, message, fix);
     }
     models(&mut report, config, store, all_routes).await?;
@@ -849,5 +863,25 @@ mod tests {
         assert!(!masked.contains("xvfb-run"));
         assert!(masked.contains("--session wayland"));
         assert_eq!(desktop_error_fix("display vanished"), DISPLAY_FIX);
+    }
+
+    #[tokio::test]
+    async fn only_a_missing_configured_monitor_suggests_updating_monitor_id() {
+        use deskdive::desktop::{CaptureRequest, DesktopBackend, DesktopError, FakeDesktop};
+
+        let error = FakeDesktop::new()
+            .observe(CaptureRequest {
+                monitor_id: Some("missing-screen".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        let id = Some("missing-screen");
+        let fix = super::missing_monitor_fix(&error, id).unwrap();
+        assert!(fix.contains("monitor_id") && fix.contains("[control]"));
+        assert_eq!(super::missing_monitor_fix(&error, None), None);
+        assert_eq!(super::missing_monitor_fix(&error, Some("other")), None);
+        let backend = DesktopError::Backend("monitor missing-screen".into());
+        assert_eq!(super::missing_monitor_fix(&backend, id), None);
     }
 }

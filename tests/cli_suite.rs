@@ -585,6 +585,14 @@ fn doctor_reports_the_configured_missing_monitor() {
             .unwrap()
             .contains("monitor missing-screen")
     );
+    let fix = desktop["fix"].as_str().unwrap();
+    assert!(fix.contains("monitor_id") && fix.contains("[control]"));
+    assert!(
+        report["next_steps"]
+            .as_array()
+            .unwrap()
+            .contains(&desktop["fix"])
+    );
 }
 
 #[cfg(target_os = "linux")]
