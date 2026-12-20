@@ -16,10 +16,11 @@ pub enum Locale {
     Es,
     PtBr,
     Ru,
+    Tr,
 }
 
 impl Locale {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::En,
         Self::ZhCn,
         Self::Ja,
@@ -27,6 +28,7 @@ impl Locale {
         Self::Es,
         Self::PtBr,
         Self::Ru,
+        Self::Tr,
     ];
 
     pub fn tag(self) -> &'static str {
@@ -38,6 +40,7 @@ impl Locale {
             Self::Es => "es",
             Self::PtBr => "pt-BR",
             Self::Ru => "ru",
+            Self::Tr => "tr",
         }
     }
 
@@ -50,6 +53,7 @@ impl Locale {
             Self::Es => "Español",
             Self::PtBr => "Português (BR)",
             Self::Ru => "Русский",
+            Self::Tr => "Türkçe",
         }
     }
 
@@ -62,6 +66,7 @@ impl Locale {
             Self::Es => "Spanish",
             Self::PtBr => "Portuguese (BR)",
             Self::Ru => "Russian",
+            Self::Tr => "Turkish",
         }
     }
 
@@ -75,6 +80,7 @@ impl Locale {
             "es" => Some(Self::Es),
             "pt" => Some(Self::PtBr),
             "ru" => Some(Self::Ru),
+            "tr" => Some(Self::Tr),
             _ => None,
         }
     }

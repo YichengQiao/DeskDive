@@ -1734,40 +1734,44 @@ async fn ipc_v2_rejects_v1_mutations_and_keeps_status_compatible() {
     let dir = tempfile::tempdir().unwrap();
     let endpoint = dir.path().join("run/daemon.sock");
     let server = resident(dir.path()).await;
-    assert!(
-        matches!(server.panel_action(PanelAction::SetLocale(Locale::Ru)).await,
-        IpcResponse::Settings(s) if s.locale == Locale::Ru)
-    );
     let task = spawn_ipc_server(&endpoint, server.clone()).unwrap();
+    for locale in [Locale::Ru, Locale::Tr] {
+        assert!(
+            matches!(server.panel_action(PanelAction::SetLocale(locale)).await,
+        IpcResponse::Settings(s) if s.locale == locale)
+        );
 
-    // Baseline 69842ca also speaks v2 but cannot deserialize "ru".
-    for bytes in [
-        rmp_serde::to_vec_named(&IpcRequest::Status).unwrap(),
-        rmp_serde::to_vec_named(&IpcWireRequest {
-            protocol_version: 1,
-            request: IpcRequest::Status,
-        })
-        .unwrap(),
-        rmp_serde::to_vec_named(&IpcWireRequest {
-            protocol_version: 2,
-            request: IpcRequest::Status,
-        })
-        .unwrap(),
-    ] {
-        let mut stream = tokio::net::UnixStream::connect(&endpoint).await.unwrap();
-        stream.write_u32(bytes.len() as u32).await.unwrap();
-        stream.write_all(&bytes).await.unwrap();
-        let mut buf = vec![0; stream.read_u32().await.unwrap() as usize];
-        stream.read_exact(&mut buf).await.unwrap();
-        let status_resp: IpcResponse = rmp_serde::from_slice(&buf).unwrap();
-        assert!(matches!(status_resp, IpcResponse::Status(s) if s.settings.locale == Locale::En));
-    }
-    let client = LocalIpcClient::new(&endpoint);
-    assert!(matches!(client.status().await.unwrap(),
-        IpcResponse::Status(s) if s.settings.locale == Locale::Ru));
-    for request in [IpcRequest::Status, IpcRequest::StatusCurrent] {
-        assert!(matches!(server.request(request).await,
-            IpcResponse::Status(s) if s.settings.locale == Locale::Ru));
+        // Baseline 69842ca also speaks v2 but cannot deserialize these locales.
+        for bytes in [
+            rmp_serde::to_vec_named(&IpcRequest::Status).unwrap(),
+            rmp_serde::to_vec_named(&IpcWireRequest {
+                protocol_version: 1,
+                request: IpcRequest::Status,
+            })
+            .unwrap(),
+            rmp_serde::to_vec_named(&IpcWireRequest {
+                protocol_version: 2,
+                request: IpcRequest::Status,
+            })
+            .unwrap(),
+        ] {
+            let mut stream = tokio::net::UnixStream::connect(&endpoint).await.unwrap();
+            stream.write_u32(bytes.len() as u32).await.unwrap();
+            stream.write_all(&bytes).await.unwrap();
+            let mut buf = vec![0; stream.read_u32().await.unwrap() as usize];
+            stream.read_exact(&mut buf).await.unwrap();
+            let status_resp: IpcResponse = rmp_serde::from_slice(&buf).unwrap();
+            assert!(
+                matches!(status_resp, IpcResponse::Status(s) if s.settings.locale == Locale::En)
+            );
+        }
+        let client = LocalIpcClient::new(&endpoint);
+        assert!(matches!(client.status().await.unwrap(),
+        IpcResponse::Status(s) if s.settings.locale == locale));
+        for request in [IpcRequest::Status, IpcRequest::StatusCurrent] {
+            assert!(matches!(server.request(request).await,
+            IpcResponse::Status(s) if s.settings.locale == locale));
+        }
     }
 
     // Unversioned v1 IpcRequest::Pause mutation is cleanly rejected with protocol_mismatch.

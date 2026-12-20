@@ -367,13 +367,16 @@ async fn serve(
             Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
         },
     };
-    // The original v2 Status predates Russian locale support.
+    // The original v2 Status predates Russian and Turkish locale support.
     let legacy_status_client = matches!(request, IpcRequest::Status);
     let shutdown = matches!(request, IpcRequest::Shutdown);
     let mut response = server.request(request).await;
     if legacy_status_client
         && let IpcResponse::Status(status) = &mut response
-        && status.settings.locale == crate::i18n::Locale::Ru
+        && matches!(
+            status.settings.locale,
+            crate::i18n::Locale::Ru | crate::i18n::Locale::Tr
+        )
     {
         status.settings.locale = crate::i18n::Locale::En;
     }

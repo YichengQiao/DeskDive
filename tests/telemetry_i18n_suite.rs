@@ -23,6 +23,8 @@ fn os_tags_and_catalog_cover_all_locales() {
         ("es-ES", Locale::Es, "Listo"),
         ("pt_BR", Locale::PtBr, "Pronto"),
         ("ru_RU", Locale::Ru, "Готово"),
+        ("tr_TR.UTF-8", Locale::Tr, "Hazır"),
+        ("TR-tr", Locale::Tr, "Hazır"),
     ] {
         let catalog = I18nCatalog::from_tag(tag);
         assert_eq!(catalog.locale, locale);

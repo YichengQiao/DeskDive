@@ -256,7 +256,7 @@ fn terminal_matrix() {
             }
         }
     }
-    assert_eq!(counts, [84; 3]);
+    assert_eq!(counts, [Locale::ALL.len() * Tab::ALL.len() * 3; 3]);
 }
 
 #[test]
@@ -1028,12 +1028,16 @@ fn wizard_title_fits_60x24_across_all_locales() {
                 if ascii {
                     assert!(screen(&term).is_ascii())
                 }
-                if step == Step::Language && locale == Locale::Ru {
-                    assert!(screen(&term).contains(if ascii {
-                        "Russian"
+                if step == Step::Language {
+                    let language = if ascii {
+                        locale.ascii_name()
                     } else {
-                        "Русский"
-                    }));
+                        locale.native_name()
+                    };
+                    assert!(
+                        screen(&term).contains(language),
+                        "{locale:?} missing from wizard"
+                    );
                 }
             }
         }
