@@ -1086,3 +1086,85 @@ async fn pointer_actions_map_a_point_in_the_observed_monitor_frame() {
     assert_eq!(after_click, (100, 50), "click maps on monitor A");
     assert_eq!(after_move, after_click, "move and click map the same point");
 }
+
+mod hud_routing {
+    use super::*;
+    use deskdive::{
+        control::start_control,
+        desktop::WindowInfo,
+        models::{RoutingConfig, routing::build_models},
+        overlay::OverlayEvent,
+    };
+
+    async fn check(text: &str, app: &str) -> Vec<Primitive> {
+        let hud = Arc::new(Recorder::default());
+        let desktop = Arc::new(FakeDesktop::new());
+        desktop.set_active_window(Some(WindowInfo {
+            id: "1".into(),
+            title: "Inbox".into(),
+            app: Some(app.into()),
+            bounds: None,
+            editable: None,
+        }));
+        let models = build_models(&RoutingConfig::default()).unwrap();
+        let control = start_control(config(), desktop.clone(), hud.clone(), None, models)
+            .await
+            .unwrap();
+        control.begin_edit().await.unwrap();
+        assert_eq!(control.status().await.unwrap().state, SessionState::Editing);
+        hud.io.hud.push(OverlayEvent::SubmitCommand(text.into()));
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while matches!(
+                control.status().await.unwrap().state,
+                SessionState::Editing | SessionState::Running
+            ) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("HUD command did not settle");
+
+        let replies = exchange(
+            &control,
+            &[
+                call(1, "session_status", json!({})),
+                call(2, "desktop_observe", json!({"max_size":[32,24]})),
+            ],
+        )
+        .await;
+        control.stop().await.unwrap();
+        let actions = desktop.recorded();
+        assert_eq!(
+            replies[0]["result"]["structuredContent"]["state"], "ready",
+            "{text:?} over {app}: actions={actions:?}, observe error={}",
+            replies[1]["error"]
+        );
+        assert_eq!(replies[1]["result"]["isError"], false);
+        assert_eq!(replies[1]["result"]["content"][1]["type"], "image");
+        actions
+    }
+
+    #[tokio::test]
+    async fn free_text_keeps_mcp_available_without_a_brain() {
+        assert!(
+            check("summarize the visible document", "Editor")
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn tab_shortcut_outside_a_browser_neither_injects_nor_pauses() {
+        assert!(check("next tab", "Editor").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_commands_still_work_without_a_brain() {
+        assert!(matches!(
+            check("scroll down", "Editor").await.as_slice(),
+            [Primitive::Scroll { delta: -3, .. }]
+        ));
+        assert!(matches!(check("next tab","Firefox").await.as_slice(),
+            [Primitive::Key { chord }] if chord == &["Ctrl","Tab"]));
+    }
+}
