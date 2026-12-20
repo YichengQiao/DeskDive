@@ -859,12 +859,30 @@ async fn reviewed_continuous_action_aborts_if_refreshed_frame_drifts() {
     assert!(matches!(submitted, ResultMsg::Nack { .. }));
     let review_id = control.status().await.unwrap().review_id.unwrap();
     let mut outcomes = control.review_outcomes();
+    let mut events = control.events().await.unwrap();
     io.confirm(review_id);
     let (attempt, result) = outcomes.recv().await.unwrap();
     assert_eq!(attempt, review_id);
     let result = result.unwrap();
     assert_eq!(result, ResultMsg::Failed(ERR_DRIFT_CANCELLED.into()));
     assert!(io.applied.lock().unwrap().is_empty());
+    let status = control.status().await.unwrap();
+    let mut trace = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        trace.push(format!("{event:?}"));
+    }
+    eprintln!(
+        "execution drift: state={:?} review={:?} events={trace:?} captures={} applied=0",
+        status.state,
+        status.review_id,
+        io.captures.load(Ordering::Relaxed)
+    );
+    assert_eq!(status.review_id, None);
+    assert_eq!(io.captures.load(Ordering::Relaxed), 3);
+    let drift = format!("Error({ERR_DRIFT_CANCELLED:?})");
+    assert_eq!(trace.iter().filter(|event| **event == drift).count(), 1);
+    assert!(trace.ends_with(&[drift, "State(Paused)".into()]));
+    assert_eq!(status.state, SessionState::Paused);
 }
 
 #[tokio::test(start_paused = true)]

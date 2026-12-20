@@ -6964,3 +6964,161 @@ async fn slow_capture_and_card_presentation_leave_the_full_physical_review_windo
     assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
     assert!(io.applied.lock().unwrap().is_empty());
 }
+
+#[path = "../src/interactive.rs"]
+#[allow(dead_code)]
+mod interactive;
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+#[tokio::test]
+async fn review_cli_149() {
+    use std::process::{Command, Stdio};
+    const KEY: &str = "DESKDIVE_TEST_REVIEW_149";
+    let Ok(case) = std::env::var(KEY) else {
+        // The actual CLI must see a closed pipe even if cargo was started in a terminal.
+        let mut failures = Vec::new();
+        for case in ["window", "pixel", "timeout", "cancel"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "review_cli_149", "--nocapture"])
+                .stdin(Stdio::null())
+                .env(KEY, case)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            eprintln!("case={case} {stderr}");
+            assert!(output.status.success(), "child test failed: {stderr}");
+            assert!(stderr.contains("review-observed=true"));
+            if matches!(case, "window" | "pixel") && !stderr.contains("cli-reported-drift=true") {
+                failures.push(case);
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "missing CLI drift reasons: {failures:?}"
+        );
+        return;
+    };
+    let io = Arc::new(Harness::default());
+    let mut cfg = config();
+    if case == "timeout" {
+        cfg.review_timeout = Duration::from_millis(500);
+    }
+    let control = io.start_with_config(cfg).await;
+    let mut events = control.events().await.unwrap();
+    let cli = interactive::run(&control, Some("submit the draft".into()));
+    let user = async {
+        let id = enter_review_149(&io, &control).await;
+        eprintln!("review-observed=true");
+        match case.as_str() {
+            "window" | "pixel" => {
+                if case == "window" {
+                    io.window.store(2, Ordering::Relaxed);
+                } else {
+                    io.pixel.store(255, Ordering::Relaxed);
+                }
+                let outcome = click_confirm(&io, &control, id).await.unwrap();
+                assert_eq!(outcome, ResultMsg::Failed(ERR_DRIFT_CANCELLED.into()));
+                eprintln!("outcome={outcome:?}");
+            }
+            "cancel" => control.cancel_review(id).await.unwrap(),
+            "timeout" => (),
+            _ => panic!("unexpected case"),
+        }
+        until_state(&control, SessionState::Paused).await;
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async { tokio::join!(cli, user) })
+        .await
+        .unwrap();
+    let status = control.status().await.unwrap();
+    assert_eq!(status.state, SessionState::Paused);
+    assert_eq!(status.review_id, None);
+    assert!(io.applied.lock().unwrap().is_empty());
+    let mut trace = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        trace.push(format!("{event:?}"));
+    }
+    eprintln!("events={trace:?} applied=0 cli={result:?}");
+    let reason = result.err().map(|e| e.to_string());
+    if matches!(case.as_str(), "window" | "pixel") && reason.is_some() {
+        let drift = format!("Error({ERR_DRIFT_CANCELLED:?})");
+        assert_eq!(trace.iter().filter(|event| **event == drift).count(), 1);
+        assert!(trace.ends_with(&[drift, "State(Paused)".into()]));
+    }
+    eprintln!(
+        "cli-reported-drift={}",
+        reason.as_deref() == Some(ERR_DRIFT_CANCELLED)
+    );
+    match case.as_str() {
+        "timeout" => assert_eq!(
+            reason.as_deref(),
+            Some("Confirmation expired. The action was cancelled.")
+        ),
+        "cancel" => assert_eq!(reason, None),
+        _ => (),
+    }
+}
+
+async fn enter_review_149(io: &Harness, control: &ControlHandle) -> u64 {
+    until_inputs(io, 2).await;
+    queue_brain_update(
+        io,
+        control,
+        Update::Ready(Action::Key {
+            chord: vec!["Enter".into()],
+        }),
+    )
+    .await;
+    until_state(control, SessionState::Reviewing).await;
+    timeout(Duration::from_secs(2), async {
+        while !io
+            .scenes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| matches!(s.pill, PillState::Reviewing(_)))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    io.last_review().review_id
+}
+
+#[tokio::test]
+async fn review_terminal_149() {
+    let mut outcomes = Vec::new();
+    for drift in [false, true] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        let handle = control.clone();
+        let command = tokio::spawn(async move {
+            handle
+                .command_with_origin(CommandOrigin::Cli, "submit the draft".into())
+                .await
+        });
+        let id = enter_review_149(&io, &control).await;
+        if drift {
+            io.window.store(2, Ordering::Relaxed);
+            let outcome = click_confirm(&io, &control, id).await.unwrap();
+            assert_eq!(outcome, ResultMsg::Failed(ERR_DRIFT_CANCELLED.into()));
+        } else {
+            control.cancel_review(id).await.unwrap();
+        }
+        let outcome = timeout(Duration::from_secs(2), command)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let paused = control.status().await.unwrap();
+        assert_eq!(paused.state, SessionState::Paused);
+        assert_eq!(paused.review_id, None);
+        assert!(io.applied.lock().unwrap().is_empty());
+        eprintln!("terminal drift={drift} outcome={outcome:?} applied=0");
+        outcomes.push(outcome);
+    }
+    assert_eq!(
+        outcomes,
+        [CommandOutcome::Cancelled, CommandOutcome::Failed]
+    );
+}
