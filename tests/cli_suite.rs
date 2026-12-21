@@ -1471,7 +1471,8 @@ fn headless_mcp_can_observe_without_creating_hud_windows() {
     let Some((display, mut command)) = isolated_display() else {
         return;
     };
-    command.args(["mcp", "--headless"]);
+    let home = tempfile::tempdir().unwrap();
+    command.env("HOME", home.path()).args(["mcp", "--headless"]);
     let requests = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"max_size":[80,48]}}}
@@ -1497,7 +1498,9 @@ fn mcp_binary_reserves_every_stdout_line_for_json_rpc() {
     let Some((_display, mut bin)) = isolated_display() else {
         return;
     };
+    let home = tempfile::tempdir().unwrap();
     let mut child = bin
+        .env("HOME", home.path())
         .arg("mcp")
         .env("RUST_LOG", "trace")
         .stdin(Stdio::piped())
@@ -1809,7 +1812,9 @@ fn invalid_config_is_rejected_before_initialization_on_every_command() {
 #[test]
 fn mcp_without_a_display_allows_discovery_and_refuses_desktop_actions() {
     use std::{io::Write, process::Stdio};
+    let home = tempfile::tempdir().unwrap();
     let mut child = Command::new(BIN)
+        .env("HOME", home.path())
         .arg("mcp")
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
