@@ -671,6 +671,14 @@ impl Renderer {
                 OverlayShape::Arrow { from, to } => arrow(pos(*from)?, pos(*to)?, 1.),
                 OverlayShape::Label { at, text } => {
                     let (x, y) = pos(*at)?;
+                    // Only clamp the label box if its anchor is still on screen.
+                    if x < 0.
+                        || y < 0.
+                        || x >= workspace.width as f32
+                        || y >= workspace.height as f32
+                    {
+                        continue;
+                    }
                     let anchor = (workspace.x + x as i32, workspace.y + y as i32);
                     let scale = self.scale_at(anchor, scale);
                     let area = self.area(workspace, anchor);

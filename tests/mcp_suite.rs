@@ -212,6 +212,107 @@ async fn attached_mcp_keeps_the_grant_through_local_review_and_execution_after_d
 }
 
 #[tokio::test]
+async fn guide_annotations_keep_their_capture_coordinates_across_repaints() {
+    use deskdive::overlay::OverlayShape::{Arrow, Box, Circle, Label};
+    let monitor = |id: &str, x, y, scale_factor| MonitorInfo {
+        id: id.into(),
+        bounds: Rect {
+            x,
+            y,
+            width: 101,
+            height: 81,
+        },
+        primary: x == 0,
+        scale_factor,
+        work_area: None,
+    };
+    let left = monitor("left", -101, 17, 1.5);
+    let main = monitor("main", 0, 0, 1.);
+    let desktop = Arc::new(FakeDesktop::with_monitors(vec![left, main.clone()]).unwrap());
+    let io = Arc::new(Recorder::default());
+    let control = io.start_with(desktop.clone(), io.io.clone()).await;
+    control
+        .set_execution_mode(ExecutionMode::Guide)
+        .await
+        .unwrap();
+
+    let observe = |id, name: &str| call(id, "desktop_observe", json!({"monitor_id":name}));
+    let mark = |id, shapes| call(id, "overlay_annotate", json!({"shapes":shapes}));
+    let circle = json!({"circle":{"center":{"x":0.5,"y":0.5},"radius_px":8.}});
+    let first = exchange(&control, &[observe(1, "left"), mark(2, json!([circle]))]).await;
+    assert_eq!(
+        first[1]["result"]["structuredContent"]["status"],
+        "executed"
+    );
+    let left_circle = || {
+        let scene = io.last().0;
+        let Circle { center, .. } = &scene.shapes[0] else {
+            panic!()
+        };
+        center.to_pixel(scene.bounds).unwrap()
+    };
+    assert_eq!(left_circle(), (-51, 57));
+
+    exchange(&control, &[observe(3, "main")]).await;
+    control.set_muted(true).await.unwrap();
+    assert_eq!(left_circle(), (-51, 57));
+
+    let bounds = Rect {
+        x: 20,
+        y: 30,
+        width: 12,
+        height: 14,
+    };
+    let more = exchange(
+        &control,
+        &[mark(
+            4,
+            json!([
+                {"arrow":{"from":{"x":0.0,"y":0.0},"to":{"x":1.0,"y":1.0}}},
+                {"label":{"at":{"x":0.5,"y":0.5},"text":"pin"}},
+                {"box":{"bounds":bounds}}
+            ]),
+        )],
+    )
+    .await;
+    assert_eq!(more[0]["result"]["structuredContent"]["status"], "executed");
+    assert_eq!(left_circle(), (-51, 57));
+    let scene = io.last().0;
+    let [
+        Circle { .. },
+        Arrow { from, to },
+        Label { at, .. },
+        Box { bounds: rect },
+    ] = scene.shapes.as_slice()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        [from, to, at].map(|p| p.to_pixel(scene.bounds).unwrap()),
+        [(0, 0), (100, 80), (50, 40)]
+    );
+    assert_eq!(*rect, bounds);
+
+    // A mark on a disconnected display must not block drawing on the remaining one.
+    desktop.set_monitors(vec![main.clone()]).unwrap();
+    let next = exchange(&control, &[observe(5, "main"), mark(6, json!([circle]))]).await;
+    assert_eq!(next[1]["result"]["structuredContent"]["status"], "executed");
+    let scene = io.last().0;
+    let Circle { center, .. } = scene.shapes.last().unwrap() else {
+        panic!()
+    };
+    assert_eq!(center.to_pixel(scene.bounds).unwrap(), (50, 40));
+
+    exchange(&control, &[mark(7, json!([]))]).await;
+    assert!(io.last().0.shapes.is_empty());
+    exchange(&control, &[mark(8, json!([circle]))]).await;
+    assert_eq!(io.last().0.bounds, main.bounds);
+    control.stop().await.unwrap();
+    assert!(io.last().0.shapes.is_empty());
+    assert!(desktop.recorded().is_empty());
+}
+
+#[tokio::test]
 async fn implicit_mcp_actions_use_the_client_capture_during_model_dialogue() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;

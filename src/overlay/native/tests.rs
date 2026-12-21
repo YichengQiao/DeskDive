@@ -1151,6 +1151,22 @@ async fn finished_instant_shortcut_survives_only_until_its_original_deadline() {
 }
 
 #[test]
+fn a_label_on_a_disconnected_display_does_not_move_to_the_workspace_edge() {
+    let mut hud = live_hud();
+    let mut s = scene(PillState::Ready);
+    s.bounds.width *= 2;
+    for (x, visible) in [(0.75, false), (0.25, true)] {
+        s.shapes = vec![OverlayShape::Label {
+            at: NormPoint { x, y: 0.5 },
+            text: "Result".into(),
+        }];
+        hud.request(Command::Present(s.clone(), Some(HudContext::default())))
+            .unwrap();
+        assert_eq!(has_marks(hud.windows.canvas.as_ref().unwrap()), visible);
+    }
+}
+
+#[test]
 fn physical_annotation_targets_stay_fixed_as_labels_scale() {
     let mut hud = live_hud();
     let mut s = scene(PillState::Ready);
