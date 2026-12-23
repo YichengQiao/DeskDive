@@ -39,11 +39,48 @@ pub enum McpError {
 
 /// All desktop requests go through the owner. Stdout is reserved for JSON-RPC.
 pub async fn serve_stdio(host: &LocalHost) -> Result<(), McpError> {
-    serve_loop(host, BufReader::new(io::stdin()), io::stdout()).await
+    serve_standalone(host, BufReader::new(io::stdin()), io::stdout()).await
+}
+
+async fn serve_standalone(
+    host: &LocalHost,
+    reader: impl AsyncBufRead + Unpin,
+    writer: impl AsyncWrite + Unpin,
+) -> Result<(), McpError> {
+    use control::SessionEvent;
+    use tokio::sync::broadcast::error::RecvError;
+
+    // Subscribe before taking the snapshot so a HUD Stop cannot fall between them.
+    let control = host.control();
+    let mut events = control.events().await?;
+    if control.status().await?.state == SessionState::Terminated {
+        return Ok(());
+    }
+    let stopped = async {
+        loop {
+            match events.recv().await {
+                Ok(SessionEvent::State(SessionState::Terminated)) => return Ok(()),
+                Ok(_) => {}
+                Err(RecvError::Lagged(_)) => {
+                    if control.status().await?.state == SessionState::Terminated {
+                        return Ok(());
+                    }
+                }
+                Err(RecvError::Closed) => return Err(ControlError::Unavailable.into()),
+            }
+        }
+    };
+    serve_loop(host, reader, writer, stopped).await
 }
 
 pub async fn serve_stdio_over_ipc(host: &IpcHost) -> Result<(), McpError> {
-    serve_loop(host, BufReader::new(io::stdin()), io::stdout()).await
+    serve_loop(
+        host,
+        BufReader::new(io::stdin()),
+        io::stdout(),
+        std::future::pending(),
+    )
+    .await
 }
 
 enum Packet {
@@ -64,7 +101,13 @@ pub async fn serve_rw(
     reader: impl AsyncBufRead + Unpin,
     writer: impl AsyncWrite + Unpin,
 ) -> Result<(), McpError> {
-    serve_loop(&LocalHost::new(control), reader, writer).await
+    serve_loop(
+        &LocalHost::new(control),
+        reader,
+        writer,
+        std::future::pending(),
+    )
+    .await
 }
 
 pub use serve_rw as serve_rw_attached;
@@ -74,14 +117,25 @@ pub async fn serve_rw_over_ipc(
     reader: impl AsyncBufRead + Unpin,
     writer: impl AsyncWrite + Unpin,
 ) -> Result<(), McpError> {
-    serve_loop(&IpcHost::new(ipc), reader, writer).await
+    serve_loop(&IpcHost::new(ipc), reader, writer, std::future::pending()).await
 }
 
 async fn serve_loop(
     host: &dyn Host,
     mut reader: impl AsyncBufRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
+    stopped: impl Future<Output = Result<(), McpError>>,
 ) -> Result<(), McpError> {
+    // Treat Stop as input EOF, never as cancellation of a frame or a flush.
+    // Already accepted packets still drain in their original order.
+    tokio::pin!(stopped);
+    let mut read = async |line: &mut Vec<u8>| {
+        tokio::select! {
+            biased;
+            result = &mut stopped => result.map(|()| 0),
+            n = reader.read_until(b'\n', line) => n.map_err(McpError::Io),
+        }
+    };
     let mut line = Vec::new();
     let mut last_view = None;
     let mut queued = VecDeque::<Packet>::new();
@@ -91,7 +145,7 @@ async fn serve_loop(
             Some(packet) => packet,
             None if eof => break,
             None => {
-                if reader.read_until(b'\n', &mut line).await? == 0 {
+                if read(&mut line).await? == 0 {
                     break;
                 }
                 decode(&mut line)
@@ -105,7 +159,7 @@ async fn serve_loop(
             tokio::select! {
                 biased;
                 response = &mut active => break response,
-                read = reader.read_until(b'\n', &mut line), if !eof && queued.len() < 32 => {
+                read = read(&mut line), if !eof && queued.len() < 32 => {
                     if read? == 0 { eof = true; continue; }
                     let mut next = decode(&mut line);
                     if next.calls("session_stop") {
@@ -739,5 +793,75 @@ mod tests {
             matches!(args.update, Some(Update::SemanticAction { target, .. }) if target == "Notes")
         );
         assert!(params::<Act>(json!({"update":update, "confirm":true})).is_err());
+    }
+
+    async fn standalone() -> (LocalHost, Arc<crate::overlay::FakeOverlay>) {
+        let overlay = Arc::new(crate::overlay::FakeOverlay::new());
+        let control = control::start_control(
+            Default::default(),
+            Arc::new(crate::desktop::FakeDesktop::new()),
+            overlay.clone(),
+            None,
+            crate::models::routing::build_models(&Default::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+        (LocalHost::new(control), overlay)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn standalone_hud_stop_interrupts_an_idle_read_without_eof() {
+        let (host, overlay) = standalone().await;
+        let (mut client, server) = io::duplex(1024);
+        let (rx, tx) = io::split(server);
+        let task =
+            tokio::spawn(async move { serve_standalone(&host, BufReader::new(rx), tx).await });
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(client).lines();
+        let first = lines.next_line().await.unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&first).unwrap()["id"], 1);
+        overlay.emit(crate::overlay::OverlayEvent::StopClicked);
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(lines.next_line().await.unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn standalone_stop_flushes_accepted_replies_in_order() {
+        let (host, _overlay) = standalone().await;
+        let (mut client, server) = io::duplex(4096);
+        let (rx, tx) = io::split(server);
+        let task =
+            tokio::spawn(async move { serve_standalone(&host, BufReader::new(rx), tx).await });
+        client.write_all(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_act","arguments":{"action":{"wait":{"secs":60,"nanos":0}}}}}
+{"jsonrpc":"2.0","id":2,"method":"ping"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"session_stop"}}
+"#).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let mut lines = BufReader::new(client).lines();
+        let mut replies = Vec::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            replies.push(serde_json::from_str::<Value>(&line).unwrap());
+        }
+        assert_eq!(
+            replies.iter().map(|r| &r["id"]).collect::<Vec<_>>(),
+            [&json!(1), &json!(2), &json!(3)]
+        );
+        assert_eq!(replies[0]["error"]["data"]["state"], "terminated");
+        assert_eq!(replies[1]["result"], json!({}));
+        assert_eq!(
+            replies[2]["result"]["structuredContent"]["state"],
+            "terminated"
+        );
     }
 }
