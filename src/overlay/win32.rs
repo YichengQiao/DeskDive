@@ -79,16 +79,11 @@ impl Pending {
 
     fn finish_confirm(&mut self, x: i32, y: i32, release: Option<Instant>) {
         if let Some((px, py, at)) = self.pressed_confirm.take()
-            && release.is_some_and(|up| up >= at)
+            && let Some(up) = release.filter(|&up| up >= at)
             && self.confirm.is_some_and(|r| r.contains(x, y))
         {
             // Retain the down timestamp for the native stale-card and settle checks.
-            self.inputs.push(UiInput::Click(
-                px,
-                py,
-                crate::desktop::InputSource::Physical,
-                at,
-            ));
+            self.inputs.push(UiInput::ConfirmRelease(px, py, at, up));
         }
     }
 
@@ -1000,7 +995,7 @@ mod tests {
         state.finish_confirm(32, 31, Some(at + Duration::from_millis(80)));
         state.finish_confirm(32, 31, Some(at));
         assert!(matches!(state.inputs.as_slice(),
-            [UiInput::Click(20, 30, crate::desktop::InputSource::Physical, down)] if *down == at));
+            [UiInput::ConfirmRelease(20, 30, down, up)] if *down == at && *up == at + Duration::from_millis(80)));
     }
 
     #[test]

@@ -56,6 +56,7 @@ pub struct Harness {
     pub probes: Mutex<Vec<Option<(i32, i32)>>>,
     pub preview_surface: FakeOverlay,
     pub retain_card: AtomicBool,
+    pub review_click: Mutex<Option<std::ops::Range<Instant>>>,
     pub input: Events<InputEvent>,
     pub review_scroll: AtomicU64,
     pub hud: Events<OverlayEvent>,
@@ -309,6 +310,10 @@ impl DesktopBackend for Harness {
 }
 
 impl Overlay for Harness {
+    fn review_click(&self, _: &ReviewPrompt) -> Option<std::ops::Range<Instant>> {
+        self.review_click.lock().unwrap().clone()
+    }
+
     fn active_trusted(&self) -> Option<TrustedPresentation> {
         self.retain_card
             .load(Ordering::Relaxed)

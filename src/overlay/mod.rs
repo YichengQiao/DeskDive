@@ -603,10 +603,9 @@ pub trait Overlay: Send + Sync {
         None
     }
 
-    /// Native surfaces can also identify input queued before the card closed.
-    fn review_visible_at(&self, review: &ReviewPrompt, _at: Instant) -> bool {
-        matches!(self.active_trusted(), Some(TrustedPresentation::DesktopReview { prompt, .. })
-            if prompt.review_id == review.review_id && prompt.presentation_id == review.presentation_id)
+    /// Only a matching physical press and release can identify queued Confirm motion.
+    fn review_click(&self, _review: &ReviewPrompt) -> Option<std::ops::Range<Instant>> {
+        None
     }
 
     /// Queued surfaces carry the ticket to the thread that performs the draw.

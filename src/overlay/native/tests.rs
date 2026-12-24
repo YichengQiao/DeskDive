@@ -971,27 +971,61 @@ fn review_state() -> PillState {
 }
 
 #[tokio::test(start_paused = true)]
-async fn queued_review_motion_uses_the_original_card_interval() {
+async fn confirm_motion_uses_only_the_first_settled_physical_click() {
+    let mut hud = live_on(1920, 96);
+    let mut events = hud.events.stream();
     let PillState::Reviewing(mut prompt) = review_state() else {
         unreachable!()
     };
-    let mut slot = TrustedSlot::default();
-    let card = TrustedPresentation::DesktopReview {
-        prompt: prompt.clone(),
-        preview: None,
+    let review = scene(PillState::Reviewing(prompt.clone()));
+    let context = HudContext {
+        generation_id: 7,
+        presentation: HudPresentation::Trusted(TrustedPresentation::DesktopReview {
+            prompt: prompt.clone(),
+            preview: None,
+        }),
+        ..Default::default()
     };
-    slot.set(Some(card.clone()));
-    let during = Instant::now();
-    tokio::time::advance(Duration::from_millis(1)).await;
-    slot.set(Some(card));
+    hud.present_context(review, Some(context)).unwrap();
+    let (x, y) = center(hud.layout.as_ref().unwrap().confirm.unwrap());
+    let early = Instant::now();
+    tokio::time::advance(LAYOUT_SETTLE).await;
+    let down = Instant::now();
+    hud.windows
+        .inputs
+        .push(UiInput::ConfirmRelease(x, y, early, down));
+    hud.poll().unwrap();
+    assert!(events.next().now_or_never().is_none());
+    assert!(
+        hud.shared
+            .trusted
+            .lock()
+            .unwrap()
+            .review_click(&prompt)
+            .is_none()
+    );
+
+    tokio::time::advance(Duration::from_millis(60)).await;
+    let up = Instant::now();
+    hud.windows
+        .inputs
+        .push(UiInput::ConfirmRelease(x, y, down, up));
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        confirmation(32, 132)
+    );
+    tokio::time::advance(Duration::from_millis(50)).await;
+    hud.windows
+        .inputs
+        .push(UiInput::ConfirmRelease(x, y, up, Instant::now()));
+    hud.poll().unwrap();
+    let mut slot = hud.shared.trusted.lock().unwrap();
+    assert_eq!(slot.review_click(&prompt), Some(down..up));
     slot.set(None);
-    let after = Instant::now();
-    tokio::time::advance(Duration::from_millis(1)).await;
-    slot.set(None);
-    assert!(slot.review_visible_at(&prompt, during));
-    assert!(!slot.review_visible_at(&prompt, after));
+    assert_eq!(slot.review_click(&prompt), Some(down..up));
     prompt.presentation_id += 1;
-    assert!(!slot.review_visible_at(&prompt, during));
+    assert!(slot.review_click(&prompt).is_none());
 }
 
 #[test]

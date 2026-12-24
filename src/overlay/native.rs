@@ -58,6 +58,7 @@ pub(super) struct ImeEdit {
 #[allow(dead_code)] // Each backend produces a subset of the portable input events.
 pub(super) enum UiInput {
     Click(i32, i32, InputSource, Instant),
+    ConfirmRelease(i32, i32, Instant, Instant),
     RootClick {
         source: InputSource,
         local: (i32, i32),
@@ -166,45 +167,31 @@ struct Shared {
 #[derive(Default)]
 struct TrustedSlot {
     active: Option<TrustedPresentation>,
-    // Keep the last interval for hook events delivered after dismissal.
-    review: Option<ReviewInterval>,
-}
-
-struct ReviewInterval {
-    id: (u64, u64),
-    opened: Instant,
-    closed: Option<Instant>,
+    click: Option<(ReviewActivation, std::ops::Range<Instant>)>,
 }
 
 impl TrustedSlot {
     fn set(&mut self, card: Option<TrustedPresentation>) {
-        let now = Instant::now();
-        if let Some(TrustedPresentation::DesktopReview { prompt, .. }) = &card {
-            let id = (prompt.review_id, prompt.presentation_id);
-            if !self
-                .review
-                .as_ref()
-                .is_some_and(|r| r.id == id && r.closed.is_none())
-            {
-                self.review = Some(ReviewInterval {
-                    id,
-                    opened: now,
-                    closed: None,
-                });
-            }
-        } else if let Some(review) = &mut self.review {
-            review.closed.get_or_insert(now);
+        if let Some(TrustedPresentation::DesktopReview { prompt, .. }) = &card
+            && self.review_click(prompt).is_none()
+        {
+            self.click = None;
         }
         self.active = card;
     }
 
-    fn review_visible_at(&self, prompt: &ReviewPrompt, at: Instant) -> bool {
-        self.review.as_ref().is_some_and(|r| {
-            r.id == (prompt.review_id, prompt.presentation_id)
-                && at >= r.opened
-                && r.closed.is_none_or(|end| at < end)
-        })
+    fn review_click(&self, prompt: &ReviewPrompt) -> Option<std::ops::Range<Instant>> {
+        let (activation, interval) = self.click.as_ref()?;
+        (activation.review_id == prompt.review_id
+            && activation.presentation_id == prompt.presentation_id)
+            .then(|| interval.clone())
     }
+}
+
+enum ClickTime {
+    Local(Instant),
+    Server(u32, bool),
+    Confirm(Instant, Instant),
 }
 
 impl Shared {
@@ -479,12 +466,8 @@ impl Overlay for NativeOverlay {
         self.shared.trusted.lock().unwrap().active.clone()
     }
 
-    fn review_visible_at(&self, review: &ReviewPrompt, at: Instant) -> bool {
-        self.shared
-            .trusted
-            .lock()
-            .unwrap()
-            .review_visible_at(review, at)
+    fn review_click(&self, review: &ReviewPrompt) -> Option<std::ops::Range<Instant>> {
+        self.shared.trusted.lock().unwrap().review_click(review)
     }
 
     fn clear_trusted(&self, presentation_id: u64) -> BoxFuture<'_, ResultOf<()>> {
@@ -1848,14 +1831,18 @@ impl<S: Surfaces> Hud<S> {
         state: &PillState,
         local: (i32, i32),
         root: Option<(i32, i32)>,
-        server: Option<(u32, bool)>,
-        (source, captured_at, press): (InputSource, Instant, Option<(i32, i32)>),
+        timing: ClickTime,
+        (source, press): (InputSource, Option<(i32, i32)>),
         active: bool,
     ) -> ResultOf<()> {
         let Some(layout) = &self.layout else {
             return Ok(());
         };
         let now = Instant::now();
+        let (captured_at, server) = match timing {
+            ClickTime::Local(at) | ClickTime::Confirm(at, _) => (at, None),
+            ClickTime::Server(time, predates) => (now, Some((time, predates))),
+        };
         let time = server.map(|(time, _)| time);
         let queued_before_marker = server.is_some_and(|(_, before)| before);
         let delta_ms = time
@@ -1926,6 +1913,19 @@ impl<S: Surfaces> Hud<S> {
             return Ok(());
         }
         if let Some(event) = event {
+            if let (OverlayEvent::ConfirmClicked(activation), ClickTime::Confirm(down, up)) =
+                (&event, timing)
+                && activation.verified_origin
+            {
+                // Record only a settled, current Confirm hit, before waking the owner.
+                let mut slot = self.shared.trusted.lock().unwrap();
+                if let Some(TrustedPresentation::DesktopReview { prompt, .. }) = &slot.active
+                    && prompt.review_id == activation.review_id
+                    && prompt.presentation_id == activation.presentation_id
+                {
+                    slot.click.get_or_insert((*activation, down..up));
+                }
+            }
             self.emit(event)?;
         } else if source == InputSource::Physical
             && Chrome::allows_panel(state, &self.context.presentation)
@@ -1998,13 +1998,23 @@ impl<S: Surfaces> Hud<S> {
                     self.chrome.cancel_drag();
                     redraw = true;
                 }
+                UiInput::ConfirmRelease(x, y, down, up) => {
+                    self.click(
+                        &state,
+                        (x, y),
+                        None,
+                        ClickTime::Confirm(down, up),
+                        (InputSource::Physical, None),
+                        active,
+                    )?;
+                }
                 UiInput::Click(x, y, source, captured_at) => {
                     self.click(
                         &state,
                         (x, y),
                         None,
-                        None,
-                        (source, captured_at, press),
+                        ClickTime::Local(captured_at),
+                        (source, press),
                         active,
                     )?;
                 }
@@ -2019,8 +2029,8 @@ impl<S: Surfaces> Hud<S> {
                         &state,
                         local,
                         Some(root),
-                        Some((time, predates)),
-                        (source, now, press),
+                        ClickTime::Server(time, predates),
+                        (source, press),
                         active,
                     )?;
                 }
@@ -2033,8 +2043,8 @@ impl<S: Surfaces> Hud<S> {
                         &state,
                         local,
                         Some((x, y)),
-                        None,
-                        (InputSource::Physical, now, Some((x, y))),
+                        ClickTime::Local(now),
+                        (InputSource::Physical, Some((x, y))),
                         active,
                     )?;
                 }

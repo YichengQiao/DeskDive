@@ -55,17 +55,18 @@ pub(super) struct Pending {
     options: SubmitOptions,
     pub(super) withdrawn: bool,
     /// Reserved for the interval between physical acceptance and dispatch.
-    accepted_by: Option<ReviewOrigin>,
+    rechecking: bool,
+    click: Option<std::ops::Range<Instant>>,
 }
 
 impl Pending {
     pub(super) fn rechecking(&self) -> bool {
-        self.accepted_by.is_some()
+        self.rechecking
     }
 
-    pub(super) fn hud_click(&self) -> bool {
-        self.accepted_by == Some(ReviewOrigin::PhysicalHud)
-            && !self.withdrawn
+    pub(super) fn click_motion(&self, at: Instant) -> bool {
+        !self.withdrawn
+            && self.click.as_ref().is_some_and(|click| click.contains(&at))
             && Instant::now() < self.prompt.deadline
     }
 
@@ -220,7 +221,8 @@ impl Owner {
             grant: reply.grant.take(),
             options: reply.options,
             withdrawn: false,
-            accepted_by: None,
+            rechecking: false,
+            click: None,
         });
         let mut scene = self.scene();
         let context = self.hud_context();
@@ -371,7 +373,17 @@ impl Owner {
         scene.pill = PillState::Running;
         let context = self.hud_context();
         self.motion.clear();
-        self.pending.as_mut().unwrap().accepted_by = Some(origin);
+        let pending = self.pending.as_mut().unwrap();
+        pending.rechecking = true;
+        // Snapshot the first accepted click. Repaints and further clicks must not extend it.
+        if origin == ReviewOrigin::PhysicalHud
+            && self.config.execution_mode == ExecutionMode::StepConfirm
+        {
+            pending.click = self
+                .overlay
+                .review_click(&pending.prompt)
+                .filter(|click| !click.is_empty() && click.end <= Instant::now());
+        }
         self.job = Some(Box::pin(async move {
             let result = async {
                 let Some(before) = work
