@@ -732,6 +732,9 @@ mod tests {
             }
             let entry = provider.focused_entry().await.unwrap();
             assert_eq!(entry.sample.state, EntryState::Protected);
+            // The real D-Bus round trips are complete. Let Tokio reach the
+            // traversal deadline without scheduling past the outer budget.
+            tokio::time::pause();
             let sample = snapshot.await.unwrap();
             assert_eq!(sample.nodes.len(), 4);
             assert!(sample.truncated);
