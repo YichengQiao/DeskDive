@@ -199,6 +199,7 @@ async fn executable(command: &mut Command) -> bool {
 }
 
 const PYTHON_VERSION_MISMATCH: i32 = 42;
+const PYTHON_PACKAGES_MISSING: i32 = 43;
 
 fn worker_python(directory: &str, windows: bool) -> PathBuf {
     // Installed binaries must never probe paths on the build machine.
@@ -222,7 +223,7 @@ async fn worker(report: &mut Report, name: &str, minor: u8, modules: &str) {
     let check = format!(
         "import sys, importlib.util as u\n\
          if sys.version_info[:2] != (3,{minor}): sys.exit({PYTHON_VERSION_MISMATCH})\n\
-         sys.exit(0 if all(u.find_spec(m) for m in '{modules}'.split()) else 1)"
+         sys.exit(0 if all(u.find_spec(m) for m in '{modules}'.split()) else {PYTHON_PACKAGES_MISSING})"
     );
     let code = exit_code(Command::new(&python).args(["-I", "-c", &check])).await;
     worker_result(report, name, minor, &python, code);
@@ -230,32 +231,43 @@ async fn worker(report: &mut Report, name: &str, minor: u8, modules: &str) {
 
 fn worker_result(report: &mut Report, name: &str, minor: u8, python: &Path, code: Option<i32>) {
     let directory = format!("engine/{name}/.venv");
-    let mismatch = code == Some(PYTHON_VERSION_MISMATCH);
     let install = format!(
         "{} -m pip install -r engine/{name}/requirements.txt",
         python.display()
     );
-    let fix = if !mismatch && python.exists() {
-        install
-    } else if cfg!(windows) {
-        // Let cmd handle && even when pasted into Windows PowerShell 5.1.
-        format!(r#"cmd.exe /d /c "py -3.{minor} -m venv {directory} && {install}""#)
-    } else {
-        format!("python3.{minor} -m venv {directory} && {install}")
+    let create = || {
+        if cfg!(windows) {
+            // Let cmd handle && even when pasted into Windows PowerShell 5.1.
+            format!(r#"cmd.exe /d /c "py -3.{minor} -m venv {directory} && {install}""#)
+        } else {
+            format!("python3.{minor} -m venv {directory} && {install}")
+        }
     };
     let mut detail = format!("(optional Python 3.{minor} worker)");
-    let fix = if mismatch {
-        detail.push_str(" Python version mismatch");
-        format!("Move {directory} aside, then run {fix}")
-    } else {
-        fix
+    let mut context = format!("Python 3.{minor}");
+    let fix = match code {
+        Some(0 | PYTHON_PACKAGES_MISSING) => install,
+        Some(PYTHON_VERSION_MISMATCH) => {
+            detail.push_str(" Python version mismatch");
+            context = format!("Python != 3.{minor}");
+            format!("Move {directory} aside, then run {}", create())
+        }
+        None if python
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            create()
+        }
+        // A timeout, broken link or startup error does not mean pip can run.
+        _ => {
+            detail.push_str(" Python probe failed");
+            format!(
+                "Check that {} -I --version runs and reports Python 3.{minor}.",
+                python.display()
+            )
+        }
     };
     let ok = code == Some(0);
-    let context = if mismatch {
-        format!("Python != 3.{minor}")
-    } else {
-        format!("Python 3.{minor}")
-    };
     report.check(
         directory,
         ok,
@@ -1041,7 +1053,11 @@ mod tests {
     fn wrong_worker_python_needs_a_fresh_environment_not_just_pip() {
         let python = tempfile::NamedTempFile::new().unwrap();
         let mut report = super::Report::default();
-        for code in [super::PYTHON_VERSION_MISMATCH, 1, 0] {
+        for code in [
+            super::PYTHON_VERSION_MISMATCH,
+            super::PYTHON_PACKAGES_MISSING,
+            0,
+        ] {
             super::worker_result(&mut report, "vlx", 12, python.path(), Some(code));
         }
         let mismatch = &report.0[0];
@@ -1063,6 +1079,21 @@ mod tests {
             )
         );
         assert!(report.0[2].ok && report.0[2].fix.is_none());
+    }
+
+    #[test]
+    fn failed_worker_probe_does_not_prescribe_pip() {
+        let python = tempfile::NamedTempFile::new().unwrap();
+        for code in [None, Some(1), Some(2)] {
+            let mut report = super::Report::default();
+            super::worker_result(&mut report, "vlx", 12, python.path(), code);
+            let check = &report.0[0];
+            assert!(!check.ok);
+            let fix = check.fix.as_deref().unwrap();
+            assert!(!fix.contains("pip install"), "{fix}");
+            assert!(fix.contains(&format!("{} -I --version", python.path().display())));
+            assert!(check.detail.english.contains("probe failed"));
+        }
     }
 
     #[test]
