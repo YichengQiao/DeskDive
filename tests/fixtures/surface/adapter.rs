@@ -720,6 +720,31 @@ impl Worker {
     }
 }
 
+// A supervisor can close stdin while the helper is starting. EOF alone
+// must not satisfy a gate waiting for the evaluator to enter its request.
+fn enter_helper(dir: &Path, mut input: impl io::BufRead) -> bool {
+    let mut request = String::new();
+    input.read_line(&mut request).unwrap();
+    if !request.ends_with('\n') || request.trim().is_empty() {
+        return false;
+    }
+    log(dir, "helper_entered", 0, None);
+    true
+}
+
+#[test]
+fn helper_entered_requires_a_complete_request() {
+    let dir = tempfile::tempdir().unwrap();
+    for input in ["", "{}", " \t\n"] {
+        assert!(!enter_helper(dir.path(), input.as_bytes()));
+        assert!(entries(dir.path()).is_empty());
+    }
+    assert!(enter_helper(dir.path(), &b"{}\n"[..]));
+    let events = entries(dir.path());
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event, "helper_entered");
+}
+
 /// Private subprocess entrypoint, selected explicitly by worker_command.
 #[test]
 #[ignore = "fixture subprocess entrypoint; launched by the acceptance gates"]
@@ -740,9 +765,9 @@ fn wire_worker() {
     } else {
         // Stateless policy/semantic helper modes exercise OsSupervisor's LF
         // framing and its teardown independently of an actual desktop.
-        let mut request = String::new();
-        std::io::BufRead::read_line(&mut io::stdin().lock(), &mut request).unwrap();
-        log(&dir, "helper_entered", 0, None);
+        if !enter_helper(&dir, io::stdin().lock()) {
+            return;
+        }
         match case.as_str() {
             "pass" | "require_review" | "deny" => {
                 writeln!(io::stderr(), "{{\"verdict\":\"{case}\"}}").unwrap();
