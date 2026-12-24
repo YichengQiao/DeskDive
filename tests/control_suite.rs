@@ -8495,6 +8495,56 @@ mod m1 {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn step_confirm_counts_fresh_motion_after_release_even_with_the_card_visible() {
+        let io = Arc::new(Harness::default());
+        let control = io
+            .start_with_config(ControlConfig {
+                execution_mode: ExecutionMode::StepConfirm,
+                ..settings()
+            })
+            .await;
+        let id = review(&control, click(1)).await;
+        let mut outcomes = control.review_outcomes();
+        io.retain_card.store(true, Ordering::Relaxed);
+        io.stall_capture.store(true, Ordering::Relaxed);
+        let button = |pressed| {
+            io.physical(InputKind::Button {
+                button: MouseButton::Left,
+                pressed,
+                on_overlay: true,
+            })
+        };
+        let motion = |dx| io.physical(InputKind::Motion { dx, dy: 0. });
+
+        // Queue the full gesture before giving the owner a chance to poll either stream.
+        button(true);
+        motion(7.);
+        button(false);
+        io.confirm(id);
+        until_logged(&io, "capturing").await;
+
+        // A slow recheck can outlive the click. Only the new displacement should count.
+        tokio::time::advance(Duration::from_millis(100)).await;
+        motion(6.);
+        assert_eq!(
+            control.status().await.unwrap().state,
+            SessionState::Reviewing
+        );
+        motion(1.);
+        io.stall_capture.store(false, Ordering::Relaxed);
+        io.resume_capture.notify_one();
+        let (review_id, _) = timeout(Duration::from_secs(4), outcomes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(review_id, id);
+        assert!(io.applied.lock().unwrap().is_empty());
+        let status = control.status().await.unwrap();
+        assert_eq!(status.state, SessionState::Paused);
+        assert_eq!(status.pause_cause, Some(PauseCause::PhysicalTakeover));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn motion_restarts_at_review_acceptance_even_with_the_card_visible() {
         let io = Arc::new(Harness::default());
         let c = io.start_with_config(settings()).await;
