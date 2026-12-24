@@ -24,6 +24,8 @@ pub(super) mod external;
 mod feedback;
 mod intervention;
 mod ledger;
+#[cfg(all(windows, debug_assertions))]
+mod review_timing;
 use super::execution::{Attempt, Policy};
 use crate::session_events::{LocalSessionEvents, ReviewDisposition, SessionFact};
 use intervention::InputUse;
@@ -132,6 +134,8 @@ pub(super) struct Owner {
     annotations: Option<Arc<AnnotationLayer>>,
     last_escape: Option<InputEvent>,
     motion: intervention::MotionWindow,
+    #[cfg(all(windows, debug_assertions))]
+    review_timing: Option<review_timing::Timing>,
     takeover_until: Option<Instant>,
     progress: gate::ProgressGuard,
     verify_budget: work::VerifyBudget,
@@ -325,6 +329,10 @@ impl Owner {
             annotations: None,
             last_escape: None,
             motion: Default::default(),
+            #[cfg(all(windows, debug_assertions))]
+            review_timing: (std::env::var_os("DESKDIVE_REVIEW_TIMING").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+            .then(Default::default),
             takeover_until: None,
             progress: gate::ProgressGuard::default(),
             verify_budget: work::VerifyBudget::default(),

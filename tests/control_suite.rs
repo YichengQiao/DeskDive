@@ -8495,6 +8495,67 @@ mod m1 {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn review_motion_receipt_and_processing_299() {
+        for (case, delta) in [("held", 7.), ("released", 7.), ("queued", 7.), ("edge", 6.)] {
+            let io = Arc::new(Harness::default());
+            let c = io.start_with_config(settings()).await;
+            let status = c.status().await.unwrap();
+            c.submit_with_owner(GrantOwner::Mcp, envelope(&status), delete())
+                .await
+                .unwrap();
+            let review = until_state(&c, SessionState::Reviewing).await;
+            io.retain_card.store(true, Ordering::Relaxed);
+            io.stall_capture.store(true, Ordering::Relaxed);
+            let button = |pressed| {
+                io.physical(InputKind::Button {
+                    button: MouseButton::Left,
+                    pressed,
+                    on_overlay: true,
+                })
+            };
+            println!("fixture299 {case}");
+            button(true);
+            assert_eq!(c.status().await.unwrap().state, SessionState::Reviewing);
+            tokio::time::advance(Duration::from_millis(10)).await;
+            let queued = Instant::now();
+            tokio::time::advance(Duration::from_millis(5)).await;
+            io.confirm(review.review_id.unwrap());
+            until_logged(&io, "capturing").await;
+            tokio::time::advance(Duration::from_millis(5)).await;
+            if case == "released" {
+                button(false);
+                assert_eq!(c.status().await.unwrap().state, SessionState::Reviewing);
+            }
+            tokio::time::advance(Duration::from_millis(5)).await;
+            io.input.push(deskdive::desktop::InputEvent {
+                source: deskdive::desktop::InputSource::Physical,
+                at: if case == "queued" {
+                    queued
+                } else {
+                    Instant::now()
+                },
+                server_time_ms: None,
+                kind: InputKind::Motion { dx: delta, dy: 0. },
+            });
+            if case == "edge" {
+                assert_eq!(c.status().await.unwrap().state, SessionState::Reviewing);
+                io.physical(InputKind::Motion { dx: 1., dy: 0. });
+            }
+            assert_eq!(
+                until_state(&c, SessionState::Paused).await.pause_cause,
+                Some(PauseCause::PhysicalTakeover)
+            );
+            if case != "released" {
+                tokio::time::advance(Duration::from_millis(5)).await;
+                button(false);
+                assert_eq!(c.status().await.unwrap().state, SessionState::Paused);
+            }
+            assert!(io.applied.lock().unwrap().is_empty());
+            io.resume_capture.notify_one();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn motion_restarts_at_review_acceptance_even_with_the_card_visible() {
         let io = Arc::new(Harness::default());
         let c = io.start_with_config(settings()).await;

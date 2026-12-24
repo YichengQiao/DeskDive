@@ -366,6 +366,8 @@ impl Owner {
         let context = self.hud_context();
         self.motion.clear();
         self.pending.as_mut().unwrap().rechecking = true;
+        #[cfg(all(windows, debug_assertions))]
+        self.time_review_activation(approval.presentation_id, origin);
         self.job = Some(Box::pin(async move {
             let result = async {
                 let Some(before) = work

@@ -401,6 +401,10 @@ impl Owner {
         };
         // Physical events can queue while a local speech interruption drains.
         let running = self.active_automated_control(event.at);
+        #[cfg(all(windows, debug_assertions))]
+        self.time_review_button(&event);
+        #[cfg(all(windows, debug_assertions))]
+        let sampled = event.at;
         let key_down = matches!(event.kind, InputKind::Key { pressed: true, .. });
         let source = event.source;
         let input_class = match event.kind {
@@ -485,8 +489,20 @@ impl Owner {
             && !self.remote.active()
             && self.config.execution_mode != ExecutionMode::Guide;
         if takeover && (running || key_takeover || self.status.state == Reviewing) {
+            #[cfg(all(windows, debug_assertions))]
+            let report = if physical && input_class == "motion" {
+                self.review_motion_report(sampled)
+            } else {
+                None
+            };
             self.begin_takeover(source, input_class, running);
             let _ = self.pause_for(cause).await;
+            #[cfg(all(windows, debug_assertions))]
+            if let Some(report) = report
+                && !self.protected_input
+            {
+                report.print();
+            }
         }
     }
 }
