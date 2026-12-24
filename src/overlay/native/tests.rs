@@ -3569,3 +3569,60 @@ async fn a_long_request_scrolls_without_moving_actions_or_the_uplink_name() {
     let bottom = before.height() as usize;
     assert!(rows(&before, bottom - 50, bottom) == rows(after, bottom - 50, bottom));
 }
+
+// Win32 pairs a local click with a screen-space press. ReleaseCapture then
+// delivers CancelDrag after Release. Both batches can reach the HUD late.
+#[tokio::test(start_paused = true)]
+async fn confirm_settle_uses_the_down_timestamp_across_a_held_click() {
+    for batched in [false, true] {
+        for early in [true, false] {
+            let mut hud = live_on(1920, 120);
+            hud.windows.dock.as_mut().unwrap().height = 1080;
+            let mut events = hud.events.stream();
+            show(&mut hud, review_state());
+            let layout = hud.layout.as_ref().unwrap();
+            let button = layout.confirm.unwrap();
+            let (x, y) = center(button);
+            let (sx, sy) = (x + layout.bounds.x, y + layout.bounds.y);
+            assert!(button.contains(x + 7, y));
+            let tick = Duration::from_millis(1);
+            tokio::time::advance(if early {
+                LAYOUT_SETTLE - tick
+            } else {
+                LAYOUT_SETTLE
+            })
+            .await;
+            let down = Instant::now();
+            hud.windows.inputs = vec![
+                UiInput::Click(x, y, InputSource::Physical, down),
+                UiInput::Press(sx, sy),
+            ];
+            if !batched {
+                hud.poll().unwrap();
+            }
+            let before = events
+                .next()
+                .now_or_never()
+                .map(|event| event.unwrap().unwrap());
+            tokio::time::advance(Duration::from_millis(20)).await;
+            hud.windows.inputs.extend([
+                UiInput::Motion(sx + 7, sy),
+                UiInput::Release(sx + 7, sy),
+                UiInput::CancelDrag,
+            ]);
+            hud.poll().unwrap();
+            let after = events
+                .next()
+                .now_or_never()
+                .map(|event| event.unwrap().unwrap());
+            println!(
+                "HUD299 batched={batched} early={early} before={} after={}",
+                before.is_some(),
+                after.is_some()
+            );
+            assert!(before.is_none() || after.is_none());
+            assert_eq!(before.or(after), (!early).then(|| confirmation(32, 132)));
+            assert!(events.next().now_or_never().is_none());
+        }
+    }
+}
