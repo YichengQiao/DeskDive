@@ -978,6 +978,171 @@ data: {"type":"message_stop"}
     server.await.unwrap();
 }
 
+// Exercise the provider adapter and owner together. Only the HTTP peer and
+// desktop are synthetic. Record IDs at the boundary, without changing events.
+async fn ollama_recovery_case(read: &str, args: Value, retry: bool) {
+    use deskdive::{
+        control::start_control,
+        models::{Input, ModelBundle, NoopDecider, Output},
+    };
+    use std::sync::{Mutex, atomic::Ordering};
+
+    struct Tap(Arc<dyn Brain>, Arc<Mutex<Vec<Option<u64>>>>);
+    impl Brain for Tap {
+        fn supports_pointing(&self) -> bool {
+            self.0.supports_pointing()
+        }
+        fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
+            let ids = self.1.clone();
+            self.0
+                .open(ctx, input)
+                .inspect_ok(move |e| {
+                    if let BrainEvent::Update { envelope, .. } = e {
+                        ids.lock().unwrap().push(envelope.observation_id);
+                    }
+                })
+                .boxed()
+        }
+    }
+
+    async fn tool(request: Request, name: &str, args: Value) {
+        let call = json!({"message":{"role":"assistant","tool_calls":[{"function":{"name":name,"arguments":args}}]},"done":false});
+        let end = json!({"message":{"role":"assistant","content":""},"done":true});
+        request
+            .respond("application/x-ndjson", &format!("{call}\n{end}\n"))
+            .await;
+    }
+    async fn response(listener: &TcpListener, name: &str) -> (Request, Value, Option<String>) {
+        let request = Request::read(listener).await;
+        assert!(request.head.starts_with("POST /api/chat "));
+        let body = request.json();
+        let messages = body["messages"].as_array().unwrap();
+        let last = messages.last().unwrap();
+        // A live-context user message can follow the tool receipt in v0.5.
+        // The image belongs only to the last message in the request.
+        let receipt = if last["role"] == "user" {
+            assert!(
+                last["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Current objective:")
+            );
+            &messages[messages.len() - 2]
+        } else {
+            last
+        };
+        assert_eq!(receipt["role"], "tool");
+        assert_eq!(receipt["tool_name"], name);
+        assert!(
+            messages[..messages.len() - 1]
+                .iter()
+                .all(|m| m.get("images").is_none())
+        );
+        let result: Value = serde_json::from_str(receipt["content"].as_str().unwrap()).unwrap();
+        let image = last["images"][0].as_str().map(str::to_owned);
+        println!(
+            "tool={name} status={} reason={} image={}",
+            result["status"],
+            result["reason"],
+            image.is_some()
+        );
+        (request, result, image)
+    }
+
+    let listener = bind().await;
+    let mut p = profile(&listener, "ollama");
+    p.endpoint = Some(format!("http://{}", listener.local_addr().unwrap()));
+    let ids = Arc::new(Mutex::new(Vec::new()));
+    let io = Arc::new(support::Harness::default());
+    let models = ModelBundle {
+        decider: Arc::new(NoopDecider),
+        brain: Arc::new(Tap(brain::build(&p, None).unwrap(), ids.clone())),
+        speech: io.clone(),
+        motor: io.clone(),
+        verify: io.clone(),
+        capabilities: io.capabilities,
+    };
+    let handle = start_control(support::config(), io.clone(), io.clone(), None, models)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        handle.command("test recovery".into()).await.unwrap();
+        let first = Request::read(&listener).await;
+        assert!(first.head.starts_with("POST /api/chat "));
+        let original = first.json()["messages"][0]["images"][0].as_str().unwrap().to_owned();
+        let old = handle.status().await.unwrap().observation_id.unwrap();
+        io.fail_capture.store(true, Ordering::Relaxed);
+        tool(first, "text", json!({"text":"once"})).await;
+        let (second, result, image) = response(&listener, "text").await;
+        assert_eq!(result["status"], "applied_unverified");
+        assert!(image.is_none());
+        assert_eq!(handle.status().await.unwrap().observation_id, None);
+        let point = json!({"target":{"point":{"x":0.5,"y":0.5}}});
+        tool(second, "click", point.clone()).await;
+        let (third, rejected, image) = response(&listener, "click").await;
+        assert_eq!(rejected["reason"], "Stale observation");
+        assert!(image.is_none());
+        assert_eq!(io.applied.lock().unwrap().len(), 1);
+        let third = if retry {
+            tool(third, read, args.clone()).await;
+            let (next, failure, image) = response(&listener, read).await;
+            assert!(image.is_none());
+            assert_eq!(handle.status().await.unwrap().observation_id, None);
+            assert_eq!(io.applied.lock().unwrap().len(), 1);
+            assert!(matches!(failure["status"].as_str(), Some("failed" | "applied_unverified")), "{failure}");
+            next
+        } else { third };
+        io.fail_capture.store(false, Ordering::Relaxed);
+        let BrainInput::Observation { observation, .. } = frame(2, 80, 60) else { unreachable!() };
+        io.observations.lock().unwrap().push_back(observation);
+        tool(third, read, args).await;
+        let (fourth, recovered, image) = response(&listener, read).await;
+        let before = ids.lock().unwrap().clone();
+        println!("recovery={read} observed_ids={before:?}");
+        assert_eq!(before, vec![Some(old); 3 + usize::from(retry)]);
+        assert_eq!(recovered["status"], "executed", "{recovered}");
+        let fresh = handle.status().await.unwrap().observation_id.unwrap();
+        assert_ne!(old, fresh);
+        let image = image.unwrap();
+        assert_ne!(image, original);
+        let jpeg = image::load_from_memory(&STANDARD.decode(image).unwrap()).unwrap();
+        assert_eq!((jpeg.width(), jpeg.height()), (80, 60));
+        tool(fourth, "move", point).await;
+        while io.applied.lock().unwrap().len() < 2 { tokio::task::yield_now().await; }
+        let sent = ids.lock().unwrap().clone();
+        let mut expected = before;
+        expected.push(Some(fresh));
+        assert_eq!(sent, expected);
+        let actions = io.applied.lock().unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!((actions[0].0, actions[1].0), (old, fresh));
+        assert!(matches!(&actions[0].1, deskdive::desktop::Primitive::Text(s) if s == "once"));
+        assert!(matches!(actions[1].1, deskdive::desktop::Primitive::Move { .. }));
+        println!("retry={retry} receipt={} recovery={read} fresh={fresh} dimensions=80x60 actions=2 observed_ids={sent:?}",recovered["observation_id"]);
+    }).await.unwrap();
+    handle.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn ollama_recovers_over_http_with_inspect() {
+    ollama_recovery_case("inspect", json!({}), false).await;
+}
+
+#[tokio::test]
+async fn ollama_recovers_over_http_with_wait() {
+    ollama_recovery_case("wait", json!({"ms":1}), false).await;
+}
+
+#[tokio::test]
+async fn ollama_recovers_over_http_after_another_inspect_capture_failure() {
+    ollama_recovery_case("inspect", json!({}), true).await;
+}
+
+#[tokio::test]
+async fn ollama_recovers_over_http_after_another_wait_capture_failure() {
+    ollama_recovery_case("wait", json!({"ms":1}), true).await;
+}
+
 #[tokio::test]
 async fn ollama_streams_ndjson_and_round_trips_named_tool_results_without_cloud_auth() {
     let listener = bind().await;

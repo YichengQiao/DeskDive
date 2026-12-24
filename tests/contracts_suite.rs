@@ -1415,6 +1415,120 @@ async fn unchanged_frame_only_preserves_the_upload_id_for_its_model_stream() {
     control.stop().await.unwrap();
 }
 
+// A failed post-input capture leaves no frame to send. The HTTP adapter can
+// still attach the previous ID to a read-only recovery call (issue #258).
+async fn recover_missing_frame(recovery: Action) {
+    use deskdive::{control::ResultMsg, frame::FrameDelivery, models::BrainInput};
+    use std::sync::atomic::Ordering;
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    control.command("recover".into()).await.unwrap();
+    wait_for_inputs(&io, 2).await;
+    let (_, brain) = io.brains.lock().unwrap()[0].clone();
+    let epoch = start_epoch(&brain, 1, 1);
+    let initial = envelope(&control.status().await.unwrap());
+    let old = initial.observation_id.unwrap();
+    let sent = |id| {
+        brain
+            .unbounded_send(BrainEvent::FrameDelivery {
+                epoch,
+                delivery: FrameDelivery::Sent(id),
+            })
+            .unwrap()
+    };
+    sent(old);
+    let send = async |mut header: deskdive::control::Envelope, update| {
+        let offset = io.brain_inputs.lock().unwrap().len();
+        header.command_id = format!("recover-{offset}");
+        brain
+            .unbounded_send(BrainEvent::Update {
+                envelope: header,
+                update,
+            })
+            .unwrap();
+        wait_for_inputs(&io, offset + 1).await;
+        let inputs = io.brain_inputs.lock().unwrap();
+        let BrainInput::ToolResult { result, command_id } = &inputs[offset] else {
+            panic!("missing tool result")
+        };
+        assert_eq!(command_id, &format!("recover-{offset}"));
+        result.clone()
+    };
+    io.fail_capture.store(true, Ordering::Relaxed);
+    let first = send(initial, Update::Ready(Action::Text("once".into()))).await;
+    assert!(
+        matches!(first, ResultMsg::AppliedUnverified { .. }),
+        "{first:?}"
+    );
+    io.fail_capture.store(false, Ordering::Relaxed);
+    let mut header = envelope(&control.status().await.unwrap());
+    assert_eq!(header.observation_id, None);
+    header.observation_id = Some(old);
+    let stale = |result| {
+        assert!(
+            matches!(result, ResultMsg::Nack { ref reason, .. } if reason == "Stale observation"),
+            "{result:?}"
+        )
+    };
+    let read = Update::Ready(recovery);
+    stale(control.submit(header.clone(), read.clone()).await.unwrap());
+    for request in [
+        point_move(),
+        Update::Ready(Action::Click {
+            target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
+            button: MouseButton::Left,
+            count: 1,
+        }),
+        Update::Ready(Action::Inspect {
+            target: Some(Target::Query("private target".into())),
+        }),
+        Update::Ready(Action::Text("never replay".into())),
+        Update::Ready(Action::Key {
+            chord: vec!["Enter".into()],
+        }),
+        Update::SemanticAction {
+            intent: "click".into(),
+            target: "private target".into(),
+            expected_effect: "opened".into(),
+        },
+    ] {
+        stale(send(header.clone(), request).await);
+    }
+    assert_eq!(control.status().await.unwrap().observation_id, None);
+    assert!(io.goals.lock().unwrap().is_empty());
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+    let offset = io.brain_inputs.lock().unwrap().len();
+    let result = send(header.clone(), read.clone()).await;
+    assert!(matches!(result, ResultMsg::Executed { .. }), "{result:?}");
+    wait_for_inputs(&io, offset + 2).await;
+    assert!(matches!(
+        &io.brain_inputs.lock().unwrap()[offset + 1],
+        BrainInput::Observation { .. }
+    ));
+    let current = envelope(&control.status().await.unwrap());
+    let new = current.observation_id.unwrap();
+    assert_ne!(new, old);
+    // A local capture alone does not give the model authority to use coordinates.
+    stale(frame_update(&io, &brain, current.clone(), point_move()).await);
+    sent(new);
+    stale(frame_update(&io, &brain, header, read).await);
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+    let result = frame_update(&io, &brain, current, point_move()).await;
+    assert!(matches!(result, ResultMsg::Executed { .. }), "{result:?}");
+    assert_eq!(io.applied.lock().unwrap().len(), 2);
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn bare_inspect_recovers_missing_frame_after_unverified_input() {
+    recover_missing_frame(Action::Inspect { target: None }).await;
+}
+
+#[tokio::test]
+async fn wait_recovers_missing_frame_after_unverified_input() {
+    recover_missing_frame(Action::Wait(std::time::Duration::from_millis(1))).await;
+}
+
 #[tokio::test]
 async fn model_coordinates_need_an_explicit_visible_frame_but_queries_can_start_cold() {
     use deskdive::{control::ResultMsg, frame::FrameDelivery};
