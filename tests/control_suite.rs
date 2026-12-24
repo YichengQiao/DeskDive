@@ -9887,3 +9887,51 @@ mod m1 {
         assert!(d.recorded().is_empty());
     }
 }
+
+// Test-only characterization of #149. The two rasters are constructed independently.
+#[tokio::test(start_paused = true)]
+async fn review_caret_height_in_frame_pixels_149() {
+    for capture in [2, 3] {
+        for height in [
+            32_u32, 45, 46, 47, 48, 49, 50, 51, 52, 56, 62, 64, 65, 74, 76, 98,
+        ] {
+            for divisor in [1, 2] {
+                let stroke = height.div_ceil(divisor);
+                for variant in ["blink", "extra_pixel", "focus_change"] {
+                    let mut frames = review_frames();
+                    for frame in &mut frames {
+                        frame.monitors[0].scale_factor = 1.;
+                        frame.active_window.as_mut().unwrap().editable = Some(true);
+                        if divisor == 2 {
+                            frame.frame = Arc::new(image::RgbaImage::from_pixel(
+                                160,
+                                60,
+                                image::Rgba([0, 0, 0, 255]),
+                            ));
+                        }
+                    }
+                    let changed = &mut frames[capture as usize - 1];
+                    let (x, y) = (30 / divisor, 12 / divisor);
+                    paint(changed, x, y, 1, stroke);
+                    let reason = match variant {
+                        "focus_change" => {
+                            changed.active_window.as_mut().unwrap().id = "43".into();
+                            Some(ReviewRejection::FocusChanged)
+                        }
+                        "extra_pixel" => {
+                            paint(changed, x + 12, y + 7, 1, 1);
+                            Some(ReviewRejection::TargetChanged)
+                        }
+                        _ => (stroke > 48).then_some(ReviewRejection::TargetChanged),
+                    };
+                    let action = Action::Key {
+                        chord: vec!["Enter".into()],
+                    };
+                    let outcome = format!("{reason:?}");
+                    reviewed_action(action, &[], frames, reason.map(|r| (capture, r))).await;
+                    println!("CARET149 {capture} {height} {divisor} {stroke} {variant} {outcome}");
+                }
+            }
+        }
+    }
+}
