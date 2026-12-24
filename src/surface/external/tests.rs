@@ -433,6 +433,34 @@ async fn dropped_capture_skips_its_frame_even_after_heartbeat_echoes() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn late_heartbeat_does_not_skip_the_next_challenge() {
+    let (adapter, mut output, input) = transport();
+    let start = Instant::now();
+    tokio::task::yield_now().await;
+    // Wake one millisecond late. A fixed 50 ms tick is now too early for
+    // the second challenge, but waiting until 75 ms would miss a whole slot.
+    let late = HEARTBEAT_INTERVAL + Duration::from_millis(1);
+    tokio::time::advance(late).await;
+    echo_heartbeat(&mut output, &input).await;
+    assert_eq!(start.elapsed(), late);
+    let first = Instant::now();
+    let Some(RuntimeMessage::HealthChallenge(second)) = output.recv().await else {
+        panic!("missing second heartbeat");
+    };
+    assert_eq!(second.nonce, 2);
+    assert_eq!(first.elapsed(), HEARTBEAT_INTERVAL);
+
+    // Without another echo, sending more challenges cannot extend control.
+    assert!(matches!(
+        output.recv().await,
+        Some(RuntimeMessage::HealthChallenge(_))
+    ));
+    assert!(output.recv().await.is_none());
+    assert_eq!(first.elapsed(), CONTROL_LOSS_TIMEOUT);
+    assert!(!adapter.capabilities().capture);
+}
+
 async fn echo_heartbeat(
     output: &mut mpsc::Receiver<RuntimeMessage>,
     input: &mpsc::UnboundedSender<Vec<u8>>,

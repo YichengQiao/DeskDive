@@ -35,6 +35,10 @@ impl ControlWatchdog {
         }
     }
 
+    pub(super) fn next_challenge(&self) -> Instant {
+        self.last_sent + HEARTBEAT_INTERVAL
+    }
+
     pub(super) fn deadline(&self) -> Instant {
         self.last_contact + CONTROL_LOSS_TIMEOUT
     }

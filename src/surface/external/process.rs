@@ -477,13 +477,14 @@ async fn run(
 ) -> Result<(), RefusalCode> {
     let (health, mut replies) = mpsc::channel(4);
     let monitor = async {
-        let mut tick = tokio::time::interval(HEARTBEAT_INTERVAL);
         loop {
             let deadline = watchdog.deadline();
             tokio::select! { biased;
                 _ = tokio::time::sleep_until(deadline) => return Err(SurfaceRevoked),
                 Some(reply) = replies.recv() => watchdog.respond(reply, Instant::now())?,
-                _ = tick.tick() => {
+                // A late wake shifts the minimum send time. Schedule from the
+                // last challenge, independently of the last valid response.
+                _ = tokio::time::sleep_until(watchdog.next_challenge()) => {
                     if let Some(challenge) = watchdog.poll(Instant::now())? {
                         tokio::time::timeout_at(deadline, send(helper,RuntimeMessage::HealthChallenge(challenge)))
                             .await.map_err(|_|SurfaceRevoked)??;
