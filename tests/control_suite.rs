@@ -1201,13 +1201,20 @@ async fn reviewed_action(
     rejection: Option<(u64, ReviewRejection)>,
 ) {
     let [original, approval, refresh] = frames;
+    // Text admission checks the proposed input before the review pin is captured.
+    let preflight = u64::from(matches!(action, Action::Text(_)));
+    let mut observations =
+        std::collections::VecDeque::from([original, approval, refresh.clone(), refresh]);
+    if preflight != 0 {
+        observations.push_front(observations[0].clone());
+    }
     let io = Arc::new(Harness {
         capabilities: ModelCapabilities {
             continuous_motor: true,
             ..Default::default()
         },
         locations: Mutex::new(targets.iter().copied().collect()),
-        observations: Mutex::new([original, approval, refresh.clone(), refresh].into()),
+        observations: Mutex::new(observations),
         ..Default::default()
     });
     let control = io
@@ -1217,7 +1224,7 @@ async fn reviewed_action(
         })
         .await;
     let id = review(&control, Update::Ready(action)).await;
-    assert_eq!(io.captures.load(Ordering::Relaxed), 1);
+    assert_eq!(io.captures.load(Ordering::Relaxed), preflight + 1);
     let result = click_confirm(&io, &control, id).await.unwrap();
     let status = control.status().await.unwrap();
     assert_eq!(status.review_id, None);
@@ -1230,7 +1237,7 @@ async fn reviewed_action(
         );
         assert_eq!(status.state, SessionState::Paused);
         assert_eq!(status.pause_cause, Some(PauseCause::Review(reason)));
-        assert_eq!(io.captures.load(Ordering::Relaxed), capture);
+        assert_eq!(io.captures.load(Ordering::Relaxed), preflight + capture);
         assert!(io.applied.lock().unwrap().is_empty());
     } else {
         assert!(
@@ -1239,7 +1246,7 @@ async fn reviewed_action(
         );
         assert_eq!(status.state, SessionState::Ready);
         assert_eq!(status.pause_cause, None);
-        assert!(matches!(io.applied.lock().unwrap().as_slice(), [(3, _)]));
+        assert!(matches!(io.applied.lock().unwrap().as_slice(), [(id, _)] if *id == preflight + 3));
     }
 }
 
@@ -9885,5 +9892,65 @@ mod m1 {
             Some(PauseCause::PhysicalTakeover)
         );
         assert!(d.recorded().is_empty());
+    }
+}
+
+// Compact three-display layout. Keep the reported physical caret heights intact.
+#[tokio::test(start_paused = true)]
+async fn review_text_on_mixed_dpi_displays_checks_both_captures() {
+    for capture in [2, 3] {
+        for (height, extra, focus, window, target_changed) in [
+            (32, false, false, true, false),
+            (48, false, false, true, false),
+            (49, false, false, true, true),
+            (55, false, false, true, true),
+            (55, false, false, false, true),
+            (32, true, false, true, true),
+            (55, true, false, true, true),
+            (32, false, true, true, false),
+        ] {
+            let mut frames = review_frames();
+            for f in &mut frames {
+                f.bounds = rect(-160, 0, 480, 120);
+                f.frame = Arc::new(image::RgbaImage::from_pixel(
+                    480,
+                    120,
+                    image::Rgba([0, 0, 0, 255]),
+                ));
+                f.monitors = [(-160, 3.), (0, 2.), (160, 3.)]
+                    .into_iter()
+                    .map(|(x, scale_factor)| MonitorInfo {
+                        id: x.to_string(),
+                        bounds: rect(x, 0, 160, 120),
+                        primary: x == 0,
+                        work_area: None,
+                        scale_factor,
+                    })
+                    .collect();
+                let active = f.active_window.as_mut().unwrap();
+                active.bounds = window.then_some(rect(10, 10, 130, 100));
+                active.editable = Some(true);
+            }
+            let changed = &mut frames[capture as usize - 1];
+            paint(changed, 190, 20, 1, height);
+            if extra {
+                paint(changed, 202, 26, 1, 1);
+            }
+            if focus {
+                changed.active_window.as_mut().unwrap().id = "43".into();
+            }
+            let reason = if focus {
+                Some(ReviewRejection::FocusChanged)
+            } else {
+                target_changed.then_some(ReviewRejection::TargetChanged)
+            };
+            reviewed_action(
+                Action::Text("Ж".repeat(32)),
+                &[],
+                frames,
+                reason.map(|r| (capture, r)),
+            )
+            .await;
+        }
     }
 }

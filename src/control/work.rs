@@ -575,11 +575,12 @@ impl Work {
 
     pub(super) async fn refresh_review(
         &mut self,
+        stage: &'static str,
         before: &Observation,
         pin: &ResolvedAction,
     ) -> Result<Observation, ControlError> {
         let fresh = self.capture(self.capture_request.clone()).await?;
-        gate::recheck(before, &fresh, pin, |frame| {
+        gate::recheck(stage, before, &fresh, pin, |frame| {
             if !cfg!(windows) || self.binding.kind != SurfaceKind::Native {
                 return None;
             }

@@ -377,7 +377,7 @@ impl Owner {
                         ReviewRejection::EvidenceUnavailable,
                     ));
                 };
-                let after = work.refresh_review(&before, &pin).await?;
+                let after = work.refresh_review("approval", &before, &pin).await?;
                 if let Some(update) = nodes {
                     work.check_nodes(&update, &after).await.map_err(|code| {
                         work.attempt.as_ref().unwrap().refuse(code);
@@ -393,7 +393,7 @@ impl Owner {
                 work.wait(work.overlay.present_hud(scene, context)).await?;
                 // Keep the original evidence, withdrawal and deadline live
                 // through the last capture, before handing off to execution.
-                let fresh = work.refresh_review(&before, &pin).await?;
+                let fresh = work.refresh_review("pre_execution", &before, &pin).await?;
                 work.recheck_policy_target(&fresh).await?;
                 if let Some(a) = &work.attempt {
                     a.progress.lock().unwrap().evidence.rechecked =

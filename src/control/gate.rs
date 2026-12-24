@@ -646,17 +646,14 @@ fn display_scale(frame: &Observation, roi: Rect) -> Option<f64> {
         .map(|m| m.scale_factor)
 }
 
-// FrameGate identifies a single stroke but doesn't expose its extent. Keep
-// the two-pixel limit unless the whole stroke belongs to one native 2x display.
-fn caret_fits(before: &Observation, after: &Observation, roi: Rect, allow_retina: bool) -> bool {
-    let bounds = before.bounds;
-    let native = allow_retina && before.frame.dimensions() == (bounds.width, bounds.height);
-    if native && display_scale(before, roi) == Some(2.0) {
-        return true;
-    }
-    let Some((x, y, width, height)) = crate::frame::frame_roi(before, roi) else {
-        return false;
-    };
+// Return frame pixel coordinates and dimensions. The classifier may exit
+// early, so its partial bounding box cannot describe the full change.
+fn changed_extent(
+    before: &Observation,
+    after: &Observation,
+    roi: Rect,
+) -> Option<(u32, u32, u32, u32)> {
+    let (x, y, width, height) = crate::frame::frame_roi(before, roi)?;
     let (mut left, mut top, mut right, mut bottom) = (x + width, y + height, x, y);
     for row in y..y + height {
         for col in x..x + width {
@@ -670,7 +667,21 @@ fn caret_fits(before: &Observation, after: &Observation, roi: Rect, allow_retina
             }
         }
     }
-    if right - left < 2 {
+    (left < x + width).then(|| (left, top, right - left + 1, bottom - top + 1))
+}
+
+// FrameGate identifies a single stroke but doesn't expose its extent. Keep
+// the two-pixel limit unless the whole stroke belongs to one native 2x display.
+fn caret_fits(before: &Observation, after: &Observation, roi: Rect, allow_retina: bool) -> bool {
+    let bounds = before.bounds;
+    let native = allow_retina && before.frame.dimensions() == (bounds.width, bounds.height);
+    if native && display_scale(before, roi) == Some(2.0) {
+        return true;
+    }
+    let Some((left, top, width, height)) = changed_extent(before, after, roi) else {
+        return false;
+    };
+    if width <= 2 {
         return true;
     }
     let (Some(x), Some(y)) = (
@@ -685,8 +696,8 @@ fn caret_fits(before: &Observation, after: &Observation, roi: Rect, allow_retina
             Rect {
                 x,
                 y,
-                width: right - left + 1,
-                height: bottom - top + 1,
+                width,
+                height,
             },
         ) == Some(2.0)
 }
@@ -730,6 +741,7 @@ fn visible_enter_frame(
 
 // The human pointer can move independently of the target during confirmation.
 pub(super) fn recheck(
+    stage: &'static str,
     before: &Observation,
     after: &Observation,
     pin: &ResolvedAction,
@@ -764,6 +776,16 @@ pub(super) fn recheck(
     // A stroke over a pin could be a changed glyph. Check each endpoint
     // independently, even when its box coincides with the focused window.
     let frames = FrameGate::default();
+    let reject_change = |roi, scope: &'static str| {
+        // Never log coordinates, titles, text or image data. The extra scan
+        // only runs for a rejected comparison with debug logging enabled.
+        if tracing::enabled!(target: "deskdive::control", tracing::Level::DEBUG)
+            && let Some((_, _, changed_width, changed_height)) = changed_extent(before, after, roi)
+        {
+            tracing::debug!(target: "deskdive::control", stage, scope, changed_width, changed_height, "review_target_changed");
+        }
+        Err(ReviewRejection::TargetChanged)
+    };
     let check_target = |target: ResolvedTarget| {
         let roi = target
             .bounds
@@ -772,7 +794,7 @@ pub(super) fn recheck(
         match frames.compare_roi(before, after, roi) {
             RoiComparison::Unchanged => Ok(()),
             RoiComparison::Inconclusive => Err(ReviewRejection::EvidenceUnavailable),
-            _ => Err(ReviewRejection::TargetChanged),
+            _ => reject_change(roi, "pin"),
         }
     };
     let plain_enter = match &pin.step {
@@ -798,26 +820,27 @@ pub(super) fn recheck(
     };
     // Quartz projects a spanning window using one display's scale, which
     // can omit content on the far side. Use the full capture when uncertain.
-    let roi = before
+    let (roi, scope) = before
         .active_window
         .as_ref()
         .and_then(|w| w.bounds)
         .filter(|r| {
             display_scale(before, *r).is_some() && crate::frame::frame_roi(before, *r).is_some()
         })
+        .map(|r| (r, "window"))
         .or_else(|| {
             if plain_enter {
-                visible_enter_frame(before, after, evidence)
+                visible_enter_frame(before, after, evidence).map(|r| (r, "visible_frame"))
             } else {
                 None
             }
         })
-        .unwrap_or(before.bounds);
+        .unwrap_or((before.bounds, "capture"));
     match frames.compare_roi(before, after, roi) {
         RoiComparison::Unchanged => Ok(()),
         RoiComparison::CursorFlickerOnly if caret_fits(before, after, roi, allow_retina) => Ok(()),
         RoiComparison::Inconclusive => Err(ReviewRejection::EvidenceUnavailable),
-        _ => Err(ReviewRejection::TargetChanged),
+        _ => reject_change(roi, scope),
     }
 }
 
@@ -858,6 +881,34 @@ mod tests {
     }
 
     #[test]
+    fn changed_extent_includes_the_last_row_beyond_the_classifier_limit() {
+        let base = image::RgbaImage::from_pixel(80, 80, image::Rgba([0, 0, 0, 255]));
+        let before = obs_with(base.clone());
+        let roi = Rect {
+            x: 10,
+            y: 10,
+            width: 60,
+            height: 60,
+        };
+        let mut frame = base;
+        frame.put_pixel(4, 20, image::Rgba([255; 4])); // outside the window
+        frame.put_pixel(60, 12, image::Rgba([3, 0, 0, 0])); // rounding and alpha
+        assert_eq!(changed_extent(&before, &obs_with(frame.clone()), roi), None);
+        for y in 12..67 {
+            frame.put_pixel(20, y, image::Rgba([255; 4]));
+        }
+        assert_eq!(
+            changed_extent(&before, &obs_with(frame.clone()), roi),
+            Some((20, 12, 1, 55))
+        );
+        frame.put_pixel(32, 18, image::Rgba([255; 4]));
+        assert_eq!(
+            changed_extent(&before, &obs_with(frame), roi),
+            Some((20, 12, 13, 55))
+        );
+    }
+
+    #[test]
     fn recheck_ignores_isolated_vertical_caret_blink_but_blocks_other_edits() {
         let base = image::RgbaImage::from_pixel(64, 48, image::Rgba([10, 10, 10, 255]));
         let before = obs_with(base.clone());
@@ -871,12 +922,15 @@ mod tests {
         for y in 10..26 {
             caret.put_pixel(20, y, image::Rgba([240, 240, 240, 255]));
         }
-        assert_eq!(recheck(&before, &obs_with(caret), &pin, |_| None), Ok(()));
+        assert_eq!(
+            recheck("approval", &before, &obs_with(caret), &pin, |_| None),
+            Ok(())
+        );
 
         let mut dot = base.clone();
         dot.put_pixel(20, 10, image::Rgba([240, 240, 240, 255]));
         assert!(matches!(
-            recheck(&before, &obs_with(dot), &pin, |_| None),
+            recheck("approval", &before, &obs_with(dot), &pin, |_| None),
             Err(ReviewRejection::TargetChanged)
         ));
 
@@ -887,7 +941,7 @@ mod tests {
             }
         }
         assert!(matches!(
-            recheck(&before, &obs_with(wide), &pin, |_| None),
+            recheck("approval", &before, &obs_with(wide), &pin, |_| None),
             Err(ReviewRejection::TargetChanged)
         ));
     }
@@ -952,11 +1006,11 @@ mod tests {
     fn maximized_enter_checks_the_visible_frame_at_both_captures() {
         let (before, mut after, pin, geometry) = maximized();
         let evidence = |frame: &Observation| Some((foreground(frame), geometry));
-        assert_eq!(recheck(&before, &after, &pin, evidence), Ok(()));
+        assert_eq!(recheck("approval", &before, &after, &pin, evidence), Ok(()));
         after.observation_id = 3;
         Arc::make_mut(&mut after.frame).put_pixel(63, 55, image::Rgba([255; 4]));
         assert!(matches!(
-            recheck(&before, &after, &pin, evidence),
+            recheck("approval", &before, &after, &pin, evidence),
             Err(ReviewRejection::TargetChanged)
         ));
     }
@@ -972,7 +1026,7 @@ mod tests {
         let mut stale = original.clone();
         stale.1.outer_bounds.x += 1;
         for other in [None, Some(changed), Some(reused), Some(stale)] {
-            let result = recheck(&before, &after, &pin, |frame| {
+            let result = recheck("approval", &before, &after, &pin, |frame| {
                 if frame.observation_id == before.observation_id {
                     Some(original.clone())
                 } else {
@@ -989,7 +1043,9 @@ mod tests {
         let visible = geometry.visible_frame_bounds.unwrap();
         for width in [None, Some(0), Some(65)] {
             geometry.visible_frame_bounds = width.map(|width| Rect { width, ..visible });
-            let result = recheck(&before, &after, &pin, |f| Some((foreground(f), geometry)));
+            let result = recheck("approval", &before, &after, &pin, |f| {
+                Some((foreground(f), geometry))
+            });
             assert!(matches!(result, Err(ReviewRejection::TargetChanged)));
         }
     }
@@ -1000,7 +1056,9 @@ mod tests {
         before.bounds.x = 1;
         after.bounds = before.bounds;
         pin.bounds = before.bounds;
-        let result = recheck(&before, &after, &pin, |f| Some((foreground(f), geometry)));
+        let result = recheck("approval", &before, &after, &pin, |f| {
+            Some((foreground(f), geometry))
+        });
         assert!(matches!(result, Err(ReviewRejection::TargetChanged)));
     }
 
@@ -1014,7 +1072,9 @@ mod tests {
             ResolvedStep::Text("x".into()),
         ] {
             pin.step = step;
-            let result = recheck(&before, &after, &pin, |f| Some((foreground(f), geometry)));
+            let result = recheck("approval", &before, &after, &pin, |f| {
+                Some((foreground(f), geometry))
+            });
             assert!(matches!(result, Err(ReviewRejection::TargetChanged)));
         }
     }
