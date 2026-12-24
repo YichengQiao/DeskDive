@@ -61,6 +61,33 @@ async fn cancelled_and_expired_launch_skip_the_program() {
     ));
 }
 
+#[tokio::test]
+async fn cancellation_discards_a_queued_reply_without_waiting_for_grace() {
+    use futures::FutureExt;
+
+    // A fixed sleep after spawn proves neither that the reply is queued
+    // nor that cancellation wins over a reply that is already available.
+    let token = CancellationToken::new();
+    let (tx, rx) = mpsc::channel(1);
+    tx.try_send(b"late".to_vec()).unwrap();
+    let helper = OsHelper {
+        session: Arc::new(Session {
+            cancel: token.child_token(),
+            failure: OnceLock::new(),
+        }),
+        input: Arc::new(Mutex::new(None)),
+        replies: Mutex::new(rx),
+        adapter: false,
+        max_input: 64,
+        timeout: STATELESS_TIMEOUT,
+    };
+    token.cancel();
+    assert_eq!(
+        helper.receive().now_or_never(),
+        Some(Err(HelperError::Cancelled))
+    );
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -165,15 +192,18 @@ mod unix {
     }
 
     #[tokio::test]
-    async fn cancellation_discards_a_queued_reply_without_waiting_for_grace() {
+    async fn parent_cancellation_interrupts_a_live_helper() {
+        use futures::FutureExt;
+
         let token = CancellationToken::new();
         let helper = OsSupervisor
-            .spawn(shell("echo late"), token.clone())
+            .spawn(shell("exec cat"), token.clone())
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut reply = helper.receive();
+        assert!(reply.as_mut().now_or_never().is_none());
         token.cancel();
-        assert_eq!(helper.receive().await, Err(HelperError::Cancelled));
+        assert_eq!(reply.now_or_never(), Some(Err(HelperError::Cancelled)));
     }
 
     #[tokio::test]
