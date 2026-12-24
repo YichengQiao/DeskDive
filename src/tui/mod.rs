@@ -275,6 +275,12 @@ impl Editor {
             .find(|&i| i >= self.cursor)
             .unwrap_or(self.value.len());
     }
+    // A browse paste replaces the field on Enter. Keep blank clipboard
+    // contents from clearing it, while still allowing spaces inside an edit.
+    fn from_paste(text: &str) -> Option<Self> {
+        let line = single_line_paste(text)?;
+        (!line.trim().is_empty()).then(|| Self::new(line))
+    }
     fn paste(&mut self, text: &str) -> bool {
         let Some(cleaned) = single_line_paste(text) else {
             return false;

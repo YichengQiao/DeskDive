@@ -1663,3 +1663,101 @@ fn wizard_accepts_pasted_api_key_in_edit_and_browse_modes() {
         assert!(!fs::read_to_string(&path).unwrap().contains(expected));
     }
 }
+
+// Additional paste coverage using only ordinary model and timeout fields.
+#[test]
+fn paste284_timeout_browse_does_not_clear_on_blank_input() {
+    let mut changed = Vec::new();
+    for (label, raw) in [
+        ("empty", ""),
+        ("tab", "\t"),
+        ("crlf", "\r\n"),
+        ("spaces", "   "),
+        ("spaces-with-crlf", "   \r\n"),
+        ("nbsp", "\u{a0}"),
+        ("mixed", "\t \t"),
+        ("two-lines", "10\n20"),
+    ] {
+        let (_dir, path, mut app) = fixture(
+            "brain='studio'\n[providers.studio]\nkind='ollama'\nmodel='abc'\ntimeout_secs=42\n",
+        );
+        app.settings.locale = Locale::En;
+        keys(&mut app, &[Char('2'), Char('e'), End, Up, Up]);
+        let before = draw(&app, 80, 24);
+        app.paste(raw);
+        let editing = draw(&app, 80, 24) != before;
+        if editing {
+            keys(&mut app, &[Enter]);
+        }
+        keys(&mut app, &[End, Enter]);
+        let value = AppConfig::from_file(&path).unwrap().providers["studio"].timeout_secs;
+        println!("PASTE284 blank={label} opened={editing} saved={value:?}");
+        if editing || value != Some(42) {
+            changed.push(label);
+        }
+    }
+    assert!(changed.is_empty(), "unexpected changes: {changed:?}");
+}
+
+#[test]
+fn paste284_model_browse_cancel_and_cursor() {
+    for (label, raw, edit_first, cancel, expected) in [
+        ("cr", "omega\r", false, false, "omega"),
+        ("crlf", "omega\r\n", false, false, "omega"),
+        ("padded", " \t\n\tomega\t\r\n  ", false, false, "omega"),
+        ("cancel", "omega\r", false, true, "abc"),
+        ("insert", "Z\r\n", true, false, "abZc"),
+        ("unicode", "台e\u{301}\r", true, false, "ab台e\u{301}c"),
+        ("spaces", "  X Y  \r", true, false, "ab  X Y  c"),
+        ("space-only-edit", "   ", true, false, "ab   c"),
+        ("embedded-lf", "X\nY", true, false, "abc"),
+        ("embedded-cr", "X\rY", true, false, "abc"),
+    ] {
+        let (_dir, path, mut app) = fixture(
+            "brain='studio'\n[providers.studio]\nkind='ollama'\nmodel='abc'\ntimeout_secs=42\n",
+        );
+        app.settings.locale = Locale::En;
+        keys(&mut app, &[Char('2'), Char('e'), Home, Down, Down, Down]);
+        if edit_first {
+            keys(&mut app, &[Enter, KeyCode::Left]);
+        }
+        app.paste(raw);
+        assert_eq!(
+            AppConfig::from_file(&path).unwrap().providers["studio"]
+                .model
+                .as_deref(),
+            Some("abc")
+        );
+        keys(&mut app, &[if cancel { Esc } else { Enter }, End, Enter]);
+        let saved = AppConfig::from_file(&path).unwrap();
+        assert_eq!(
+            saved.providers["studio"].model.as_deref(),
+            Some(expected),
+            "{label}"
+        );
+        assert_eq!(saved.providers["studio"].timeout_secs, Some(42));
+        println!("PASTE284 model={label} ok");
+    }
+}
+
+#[test]
+fn paste284_override_replaces_only_the_selected_role() {
+    let (_dir, path, mut app) = fixture(
+        "brain={provider='studio',model='first'}\n[providers.studio]\nkind='sglang-omni'\nmodel='base'\n",
+    );
+    keys(&mut app, &[Char('2'), Home, Char('b'), Enter, End, Enter]);
+    let initial = draw(&app, 80, 24);
+    app.paste("   ");
+    assert_eq!(draw(&app, 80, 24), initial);
+    app.paste("second\r\n");
+    keys(&mut app, &[Enter, Enter]);
+    let cfg = AppConfig::from_file(&path).unwrap();
+    assert_eq!(
+        cfg.routing.brain,
+        RoleRoute::WithModel {
+            provider: "studio".into(),
+            model: "second".into()
+        }
+    );
+    assert_eq!(cfg.providers["studio"].model.as_deref(), Some("base"));
+}

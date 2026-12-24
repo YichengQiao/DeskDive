@@ -451,8 +451,7 @@ impl ProviderForm {
         match &mut self.input {
             Input::Edit(editor) => editor.paste(text),
             Input::Browse if editable => {
-                let mut editor = Editor::default();
-                if editor.paste(text) {
+                if let Some(editor) = Editor::from_paste(text) {
                     self.input = Input::Edit(editor);
                     return true;
                 }
@@ -746,8 +745,7 @@ impl Models {
             } => match input {
                 Input::Edit(editor) => editor.paste(text),
                 Input::Browse if *field == 1 && builtin(&choices[*selected]).is_none() => {
-                    let mut editor = Editor::default();
-                    if editor.paste(text) {
+                    if let Some(editor) = Editor::from_paste(text) {
                         *input = Input::Edit(editor);
                         return true;
                     }
@@ -764,8 +762,7 @@ impl Models {
                 if let Some(editor) = editor {
                     editor.paste(text)
                 } else if !*confirm && *selected == 0 {
-                    let mut draft = Editor::default();
-                    if draft.paste(text) {
+                    if let Some(draft) = Editor::from_paste(text) {
                         *editor = Some(draft);
                         return true;
                     }
