@@ -58,7 +58,10 @@ async fn legacy_and_uncertain_replies_never_replay() {
                 matches!(&sent[..], [IpcRequest::PromptWithReport { nonce, .. }] if *nonce == peer.nonce)
             );
         } else {
-            assert_eq!(result.unwrap(), (Some(CommandOutcome::Completed), None));
+            assert_eq!(
+                result.unwrap(),
+                (Some(CommandOutcome::Completed), None, None)
+            );
             assert!(matches!(&sent[..], [IpcRequest::Prompt { .. }]));
         }
     }
@@ -307,12 +310,15 @@ locale="en"
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n").await.unwrap();
         };
         let (result, ()) = tokio::join!(other.prompt("PRIVATE_FOLLOWUP".into()), reply);
-        assert_eq!(result.unwrap(), (Some(CommandOutcome::Completed), None));
+        assert_eq!(
+            result.unwrap(),
+            (Some(CommandOutcome::Completed), None, Some("done".into()))
+        );
         let (result, ()) = tokio::join!(
             other.prompt("PRIVATE_ACTION".into()),
             http_error_after_failed_recovery(&listener, &io)
         );
-        let (outcome, failure) = result.unwrap();
+        let (outcome, failure, _) = result.unwrap();
         assert_eq!(outcome, Some(CommandOutcome::AppliedUnverified));
         let detail = failure.unwrap();
         assert_eq!(detail.stage, control::FailureStage::Brain);

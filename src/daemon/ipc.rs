@@ -797,6 +797,17 @@ mod prompt_report_tests {
         ));
         let encoded = serde_json::to_string(&decoded).expect("encode prompt report");
         assert!(!encoded.contains("\"text\""));
+        let msgpack = rmp_serde::to_vec_named(&decoded).expect("encode msgpack prompt report");
+        let msgpack_decoded: IpcResponse =
+            rmp_serde::from_slice(&msgpack).expect("decode msgpack prompt report");
+        assert!(matches!(
+            msgpack_decoded,
+            IpcResponse::PromptReport {
+                outcome: CommandOutcome::Completed,
+                failure: None,
+                text: None,
+            }
+        ));
     }
 
     #[test]
@@ -811,6 +822,17 @@ mod prompt_report_tests {
         let decoded: IpcResponse = serde_json::from_str(&encoded).expect("decode reply");
         assert!(matches!(
             decoded,
+            IpcResponse::PromptReport {
+                outcome: CommandOutcome::Completed,
+                failure: None,
+                text: Some(ref t),
+            } if t == "Opened Calculator."
+        ));
+        let msgpack = rmp_serde::to_vec_named(&reply).expect("encode msgpack reply");
+        let msgpack_decoded: IpcResponse =
+            rmp_serde::from_slice(&msgpack).expect("decode msgpack reply");
+        assert!(matches!(
+            msgpack_decoded,
             IpcResponse::PromptReport {
                 outcome: CommandOutcome::Completed,
                 failure: None,
