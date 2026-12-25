@@ -31,7 +31,8 @@ impl Http {
             deepseek::Mode::new(profile).configure(&mut client.chat_options);
         } else {
             if transport::disable_thinking(profile) {
-                client.chat_options["chat_template_kwargs"] = json!({"enable_thinking":false});
+                client.chat_options["chat_template_kwargs"] =
+                    json!({"enable_thinking":false,"thinking":false});
             }
             if let Some(cache) = &profile.cache {
                 openai_compat::cache(&mut client.chat_options, cache);
@@ -172,16 +173,26 @@ impl Http {
 
 pub fn parse_json(text: &str) -> Result<Value, ModelError> {
     let text = text.trim();
-    let text = text
-        .strip_prefix("<think>")
-        .and_then(|body| body.split_once("</think>"))
-        .map_or(text, |(_, answer)| answer.trim_start());
-    let text = text
-        .strip_prefix("```json")
-        .or_else(|| text.strip_prefix("```"))
-        .and_then(|s| s.strip_suffix("```"))
-        .unwrap_or(text);
-    serde_json::from_str(text)
+    let parse = |text: &str| {
+        let text = text
+            .strip_prefix("```json")
+            .or_else(|| text.strip_prefix("```"))
+            .and_then(|s| s.strip_suffix("```"))
+            .unwrap_or(text);
+        serde_json::from_str(text)
+    };
+    // A chat template may open the thought block before generation starts.
+    // Try JSON first so a literal closing tag inside a JSON string remains data.
+    parse(text)
+        .or_else(|error| {
+            let body = text.strip_prefix("<think>").unwrap_or(text);
+            match body.split_once("</think>") {
+                Some((thought, answer)) if !thought.contains("<think>") => {
+                    parse(answer.trim_start())
+                }
+                _ => Err(error),
+            }
+        })
         .map_err(|_| ModelError::Protocol("Expected a JSON vision answer".into()))
 }
 

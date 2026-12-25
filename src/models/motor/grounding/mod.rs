@@ -16,6 +16,7 @@ pub(super) struct Client {
 }
 
 const MAX_EDGE: u32 = 1280;
+const DEFAULT_SPACE: Space = Space::Norm1000;
 type Location = (NormPoint, Option<Rect>);
 
 impl Space {
@@ -181,7 +182,7 @@ async fn request(
     let (url, size) = tokio::task::spawn_blocking(move || vision::png_url(&frame, edge))
         .await
         .map_err(|_| ModelError::Unavailable("Image encoder stopped".into()))??;
-    let (space, kind, x, y) = match client.space.unwrap_or(Space::Norm1000) {
+    let (space, kind, x, y) = match client.space.unwrap_or(DEFAULT_SPACE) {
         Space::Pixel => ("pixel", "int", size.0 - 1, size.1 - 1),
         Space::Normalized => ("normalized", "number", 1, 1),
         Space::Norm1000 => ("norm1000", "int", 1000, 1000),
@@ -279,18 +280,7 @@ fn parse(
             }
         })
         .transpose()?;
-    let space = coordinate_space(reply, default_space)?.unwrap_or_else(|| {
-        if point
-            .iter()
-            .flatten()
-            .chain(bounds.iter().flatten())
-            .any(|&n| n > 1.)
-        {
-            Space::Pixel
-        } else {
-            Space::Normalized
-        }
-    });
+    let space = coordinate_space(reply, default_space)?.unwrap_or(DEFAULT_SPACE);
     let normalize = |x, y| -> Result<NormPoint, ModelError> {
         Ok(NormPoint {
             x: space.normalize_axis(x, size.0, crop.0, screen.width)?,
@@ -537,6 +527,51 @@ mod tests {
             );
             assert!(prompt.contains(&format!(r#""space":"{space}""#)));
         }
+    }
+
+    #[tokio::test]
+    async fn omitted_units_follow_requested_norm1000_for_points_and_candidates() {
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        };
+        let (point, _) = parse(
+            &json!({"point":[500,500]}),
+            (1280, 720),
+            (1280, 720),
+            screen,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(point, NormPoint { x: 0.5, y: 0.5 });
+
+        let (event, prompt) = ground(None, json!({"x":500,"y":800})).await;
+        assert!(prompt.contains(r#""space":"norm1000""#));
+        assert_eq!(
+            event,
+            MotorEvent::Target {
+                observation_id: 7,
+                point: NormPoint { x: 0.5, y: 0.8 },
+                bounds: None,
+            }
+        );
+
+        let (event, _) = ground(
+            None,
+            json!({"candidates":[
+                {"label":"Save","point":[500,800]},
+                {"label":"Save as","point":[0.25,0.1],"space":"normalized"}
+            ]}),
+        )
+        .await;
+        let MotorEvent::Candidates { candidates, .. } = event else {
+            panic!("expected candidates, got {event:?}");
+        };
+        assert_eq!(candidates[0].point, NormPoint { x: 0.5, y: 0.8 });
+        assert_eq!(candidates[1].point, NormPoint { x: 0.25, y: 0.1 });
     }
 
     #[tokio::test]

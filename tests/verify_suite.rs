@@ -1102,9 +1102,9 @@ impl Brain for StreamingBrain {
 async fn bench_measures_real_grounder_error_systemone_usage_and_first_text_without_waiting_for_eof()
 {
     let (ground_url, grounding) = fixture::http(vec![
-        json!({"point":[0.25,0.2]}),
-        json!({"point":[0.5,0.5]}),
-        json!({"point":[0.25,0.8]}),
+        json!({"point":[0.25,0.2],"space":"normalized"}),
+        json!({"point":[0.5,0.5],"space":"normalized"}),
+        json!({"point":[0.25,0.8],"space":"normalized"}),
     ])
     .await;
     let (verify_url, verification) = fixture::http(vec![systemone(0.8, 0.1); 3]).await;
@@ -1245,8 +1245,10 @@ async fn vla_bench_separates_handshake_wire_step_and_server_cache_evidence() {
 
 #[tokio::test]
 async fn named_grounder_comparison_reuses_a_real_frame_and_keeps_results_separate() {
-    let (a_url, a_requests) = fixture::http(vec![json!({"point":[0.0,0.5]})]).await;
-    let (b_url, b_requests) = fixture::http(vec![json!({"point":[0.01,0.5]})]).await;
+    let (a_url, a_requests) =
+        fixture::http(vec![json!({"point":[0.0,0.5],"space":"normalized"})]).await;
+    let (b_url, b_requests) =
+        fixture::http(vec![json!({"point":[0.01,0.5],"space":"normalized"})]).await;
     let a = motor::build(&profile("openai-grounding", Some(a_url)), None).unwrap();
     let b = motor::build(&profile("openai-grounding", Some(b_url)), None).unwrap();
     let tmp = tempfile::tempdir().unwrap();
