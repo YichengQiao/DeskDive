@@ -396,6 +396,7 @@ impl FailureDetail {
 pub(crate) struct CommandReport {
     pub outcome: CommandOutcome,
     pub failure: Option<FailureDetail>,
+    pub text: Option<String>,
 }
 
 impl Default for CommandReport {
@@ -403,6 +404,7 @@ impl Default for CommandReport {
         Self {
             outcome: CommandOutcome::Completed,
             failure: None,
+            text: None,
         }
     }
 }

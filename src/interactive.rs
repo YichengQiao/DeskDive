@@ -530,7 +530,10 @@ pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Erro
                     }
                     continue;
                 }
-                let (outcome, failure) = host.prompt(line).await?;
+                let (outcome, failure, reply) = host.prompt(line).await?;
+                if let Some(text) = reply.filter(|t| !t.trim().is_empty()) {
+                    writeln!(io::stdout(), "{}", text.trim_end_matches('\n'))?;
+                }
                 // A later status failure must never overwrite a confirmed outcome.
                 let status = show_attached(host).await;
                 match outcome {

@@ -262,6 +262,8 @@ pub enum IpcResponse {
     PromptReport {
         outcome: crate::control::CommandOutcome,
         failure: Option<crate::control::FailureDetail>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     Submitted(crate::host::SubmissionOutcome),
     SubmitCapabilities {
@@ -774,4 +776,46 @@ async fn serve(
         server.cancellation_token().cancel();
     }
     result
+}
+
+#[cfg(test)]
+mod prompt_report_tests {
+    use super::*;
+    use crate::control::CommandOutcome;
+
+    #[test]
+    fn prompt_report_omits_none_text_and_deserializes_legacy_payload() {
+        let legacy = r#"{"prompt_report":{"outcome":"completed","failure":null}}"#;
+        let decoded: IpcResponse = serde_json::from_str(legacy).expect("legacy prompt report");
+        assert!(matches!(
+            decoded,
+            IpcResponse::PromptReport {
+                outcome: CommandOutcome::Completed,
+                failure: None,
+                text: None,
+            }
+        ));
+        let encoded = serde_json::to_string(&decoded).expect("encode prompt report");
+        assert!(!encoded.contains("\"text\""));
+    }
+
+    #[test]
+    fn prompt_report_round_trips_assistant_reply_text() {
+        let reply = IpcResponse::PromptReport {
+            outcome: CommandOutcome::Completed,
+            failure: None,
+            text: Some("Opened Calculator.".into()),
+        };
+        let encoded = serde_json::to_string(&reply).expect("encode reply");
+        assert!(encoded.contains("Opened Calculator."));
+        let decoded: IpcResponse = serde_json::from_str(&encoded).expect("decode reply");
+        assert!(matches!(
+            decoded,
+            IpcResponse::PromptReport {
+                outcome: CommandOutcome::Completed,
+                failure: None,
+                text: Some(ref t),
+            } if t == "Opened Calculator."
+        ));
+    }
 }

@@ -935,6 +935,9 @@ impl Owner {
                     .map(|o| o.text.clone())
                     .unwrap_or_default();
                 self.context.commit_turn(self.turn_id, &user, &t.answer);
+                if !t.answer.trim().is_empty() {
+                    self.report.text = Some(t.answer.clone());
+                }
                 if self.report.outcome.is_success() && !blocked(self.status.state) {
                     self.speak_final(&t.answer);
                 }
