@@ -47,6 +47,23 @@ try {
     if ([IO.File]::ReadAllText((Join-Path $project 'tools\bin\deskdive.exe')) -ne 'fixture') {
         throw 'Relative path installation failed.'
     }
+
+    # Provider-native names such as Env:\fixture are not filesystem destinations.
+    foreach ($path in 'Env:\fixture', '.\fixture') {
+        if ($path -eq '.\fixture') { Set-Location -LiteralPath 'Env:\' }
+        $env:DESKDIVE_INSTALL_DIR = $path
+        try {
+            $null = & $installer 3>$null
+            throw "Accepted a non-filesystem destination: $path"
+        } catch {
+            if ($_.Exception.Message -ne 'DESKDIVE_INSTALL_DIR must resolve to a FileSystem path.') { throw }
+        } finally {
+            Set-Location -LiteralPath $project
+        }
+        if (Test-Path -LiteralPath (Join-Path $fixtureDir 'fixture')) {
+            throw 'Created a directory under the process directory.'
+        }
+    }
 } finally {
     [Environment]::CurrentDirectory = $oldCwd
     Pop-Location

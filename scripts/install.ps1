@@ -15,7 +15,12 @@ $bin = if ($env:DESKDIVE_INSTALL_DIR) {
     Join-Path $env:LOCALAPPDATA 'DeskDive\bin'
 }
 $asset = 'deskdive-x86_64-pc-windows-msvc.zip'
-$bin = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($bin)
+$binProvider = $binDrive = $null
+$bin = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+    $bin, [ref]$binProvider, [ref]$binDrive)
+if ($binProvider.Name -ne 'FileSystem') {
+    throw 'DESKDIVE_INSTALL_DIR must resolve to a FileSystem path.'
+}
 $bin = [IO.Directory]::CreateDirectory($bin).FullName
 $stage = [IO.Directory]::CreateDirectory((Join-Path $bin ([IO.Path]::GetRandomFileName()))).FullName
 try {
