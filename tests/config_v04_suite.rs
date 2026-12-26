@@ -150,6 +150,68 @@ fn microphone_and_grounding_space_are_strict_optional_v1_settings() {
 }
 
 #[test]
+fn provider_max_tokens_is_optional_positive_and_round_trips() {
+    assert_eq!(ProviderConfig::default().max_tokens, None);
+    let default = AppConfig::from_toml_str("version = 1").unwrap();
+    assert!(!toml::to_string(&default).unwrap().contains("max_tokens"));
+
+    let mut app = AppConfig::from_toml_str(
+        r#"
+        version = 1
+        [routing]
+        motor = "ground"
+        [providers.ground]
+        kind = "openai-grounding"
+        model = "grounder"
+        max_tokens = 128
+    "#,
+    )
+    .unwrap();
+    assert_eq!(app.providers["ground"].max_tokens, Some(128));
+    assert_eq!(app.providers["ground"].profile().max_tokens, Some(128));
+    let projected = to_routing_config(&app, None).unwrap();
+    assert_eq!(projected.profiles["ground"].max_tokens, Some(128));
+    let saved = toml::to_string(&app).unwrap();
+    assert_eq!(AppConfig::from_toml_str(&saved).unwrap(), app);
+
+    let legacy = RoutingConfig::from_toml_str(
+        r#"
+        [routing]
+        speech = "disabled"
+        brain = "disabled"
+        motor = "ground"
+        verify = "os"
+        [profiles.ground]
+        adapter = "openai-grounding"
+        model = "grounder"
+        max_tokens = 64
+    "#,
+    )
+    .unwrap();
+    assert_eq!(legacy.profiles["ground"].max_tokens, Some(64));
+    let zero_legacy = r#"
+        [routing]
+        speech = "disabled"
+        brain = "disabled"
+        motor = "ground"
+        verify = "os"
+        [profiles.ground]
+        adapter = "openai-grounding"
+        max_tokens = 0
+    "#;
+    assert!(RoutingConfig::from_toml_str(zero_legacy).is_err());
+
+    for value in ["0", "-1", "'128'"] {
+        let source = format!(
+            "version = 1\n[providers.ground]\nkind = 'openai-grounding'\nmodel = 'grounder'\nmax_tokens = {value}"
+        );
+        assert!(AppConfig::from_toml_str(&source).is_err());
+    }
+    app.providers.get_mut("ground").unwrap().max_tokens = Some(0);
+    assert!(toml::to_string(&app).is_err());
+}
+
+#[test]
 fn v05_extensions_default_off_and_unversioned_sections_select_v1() {
     use deskdive::config::SurfaceSource;
 

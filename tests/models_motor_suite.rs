@@ -1572,3 +1572,63 @@ async fn configured_edge_scales_pixel_answers_but_cache_compares_original_bytes(
         (10, 5)
     );
 }
+
+#[tokio::test]
+async fn grounding_sends_optional_max_tokens_only_when_configured() {
+    use deskdive::{
+        config::{AppConfig, EnvFileStore},
+        models::routing,
+    };
+
+    let (url, requests) = fixture::http(vec![json!({"x":10,"y":20,"space":"norm1000"}); 3]).await;
+    let default = profile("openai-grounding", Some(url.clone()));
+    let mut capped = profile("openai-grounding", Some(url.clone()));
+    capped.max_tokens = Some(64);
+    let mut zero = profile("openai-grounding", Some(url.clone()));
+    zero.max_tokens = Some(0);
+    assert!(matches!(
+        motor::build(&zero, None),
+        Err(ModelError::Config(_))
+    ));
+
+    let app = AppConfig::from_toml_str(&format!(
+        r#"
+        version = 1
+        [routing]
+        motor = "ground"
+        [providers.ground]
+        kind = "openai-compat"
+        model = "grounder"
+        endpoint = "{url}/v1"
+        max_tokens = 64
+    "#
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let routed = routing::build_models_for_app(&app, &EnvFileStore::new(dir.path().join("env")))
+        .unwrap()
+        .motor;
+
+    for model in [
+        motor::build(&default, None).unwrap(),
+        motor::build(&capped, None).unwrap(),
+        routed,
+    ] {
+        model
+            .run(
+                ctx(),
+                locate("Save"),
+                stream::iter([observation(1)]).boxed(),
+            )
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+    }
+    let requests = timeout(Duration::from_secs(1), requests)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(requests[0].body.get("max_tokens").is_none());
+    assert_eq!(requests[1].body["max_tokens"], json!(64));
+    assert_eq!(requests[2].body["max_tokens"], json!(64));
+}

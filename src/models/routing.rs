@@ -116,6 +116,9 @@ fn validate(profile: &ProfileConfig) -> Result<(), ModelError> {
     if let Some(endpoint) = &profile.endpoint {
         brain::transport::parse_endpoint(endpoint)?;
     }
+    if profile.max_tokens == Some(0) {
+        return Err(ModelError::Config("max_tokens must be positive".into()));
+    }
     Ok(())
 }
 

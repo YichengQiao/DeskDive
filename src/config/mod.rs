@@ -382,6 +382,8 @@ pub struct ProviderConfig {
     pub cache: Option<ProviderCacheConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
 }
 
 impl std::fmt::Debug for ProviderConfig {
@@ -906,6 +908,7 @@ impl ProviderConfig {
             reasoning_effort: self.reasoning_effort.clone(),
             timeout_secs: self.timeout_secs,
             vision_max_edge: self.vision_max_edge,
+            max_tokens: self.max_tokens,
         }
     }
 
@@ -961,6 +964,9 @@ impl ProviderConfig {
             return Err(invalid(
                 "Invalid provider kind, model, timeout or vision size",
             ));
+        }
+        if self.max_tokens == Some(0) {
+            return Err(invalid("max_tokens must be positive"));
         }
         if let Some(protocol) = self.protocol.as_deref()
             && (protocol.trim().is_empty()

@@ -33,6 +33,14 @@ impl Http {
             if transport::disable_thinking(profile) {
                 client.chat_options["chat_template_kwargs"] = json!({"enable_thinking":false});
             }
+            if profile.adapter == "openai-grounding"
+                && let Some(max_tokens) = profile.max_tokens
+            {
+                if max_tokens == 0 {
+                    return Err(ModelError::Config("max_tokens must be positive".into()));
+                }
+                client.chat_options["max_tokens"] = json!(max_tokens);
+            }
             if let Some(cache) = &profile.cache {
                 openai_compat::cache(&mut client.chat_options, cache);
             }
@@ -222,4 +230,35 @@ pub fn png_url(frame: &RgbaImage, limit: u32) -> Result<(String, (u32, u32)), Mo
     let mut data = String::from("data:image/png;base64,");
     STANDARD.encode_string(encoded, &mut data);
     Ok((data, frame.dimensions()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_tokens_applies_only_to_openai_grounding() {
+        let mut profile = ProfileConfig {
+            adapter: "openai-compat".into(),
+            endpoint: Some("http://127.0.0.1:1/v1".into()),
+            max_tokens: Some(64),
+            ..Default::default()
+        };
+        let chat = Http::chat(&profile, None).unwrap();
+        assert!(chat.chat_options.get("max_tokens").is_none());
+
+        profile.adapter = "openai-grounding".into();
+        let ground = Http::chat(&profile, None).unwrap();
+        assert_eq!(ground.chat_options["max_tokens"], json!(64));
+
+        profile.max_tokens = None;
+        let default = Http::chat(&profile, None).unwrap();
+        assert!(default.chat_options.get("max_tokens").is_none());
+
+        profile.max_tokens = Some(0);
+        assert!(matches!(
+            Http::chat(&profile, None),
+            Err(ModelError::Config(_))
+        ));
+    }
 }
