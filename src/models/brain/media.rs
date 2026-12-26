@@ -148,11 +148,6 @@ async fn encode(
         } else {
             Cow::Borrowed(frame.as_ref())
         };
-        // A normalized cue belongs to the delivered raster. Never decorate
-        // the shared capture or clone it at full resolution before shrinking.
-        if let Some(point) = point {
-            draw_pointing(pixels.to_mut(), point)?;
-        }
         let mut output = JpegBuffer {
             bytes: Vec::with_capacity(if max_bytes == usize::MAX {
                 64 * 1024
@@ -162,11 +157,19 @@ async fn encode(
             limit: max_bytes,
         };
         loop {
+            // Draw at the size actually offered to the encoder. On overflow,
+            // resize clean pixels so retries neither shrink nor duplicate the cue.
+            let restore = point
+                .map(|point| draw_pointing(pixels.to_mut(), point))
+                .transpose()?;
             output.bytes.clear();
             match JpegEncoder::new_with_quality(&mut output, 85).encode_image(pixels.as_ref()) {
                 Ok(()) => return Ok(STANDARD.encode(&output.bytes)),
                 Err(ImageError::IoError(error)) if error.kind() == io::ErrorKind::FileTooLarge => {}
                 Err(_) => return Err(ModelError::Protocol("Cannot encode screen capture".into())),
+            }
+            if let Some(restore) = restore {
+                restore(pixels.to_mut());
             }
             pixels = Cow::Owned(image::imageops::resize(
                 pixels.as_ref(),
@@ -284,6 +287,51 @@ mod tests {
             if size == 196_609 {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::FileTooLarge);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn pointing_survives_repeated_jpeg_retries_at_the_delivered_size() {
+        let frame = Arc::new(RgbaImage::from_fn(1024, 768, |x, y| {
+            let pixel = (y * 1024 + x).wrapping_mul(0x9e37_79b9).to_be_bytes();
+            image::Rgba(pixel)
+        }));
+        for point in [NormPoint { x: 0.37, y: 0.64 }, NormPoint { x: 1., y: 0. }] {
+            let actual = encode(
+                frame.clone(),
+                frame.dimensions(),
+                REALTIME_JPEG_LIMIT,
+                Some(point),
+            )
+            .await
+            .unwrap();
+            let bytes = STANDARD.decode(&actual).unwrap();
+            assert!(bytes.len() <= REALTIME_JPEG_LIMIT);
+            let delivered = image::load_from_memory(&bytes).unwrap().into_rgb8();
+            let mut clean = (*frame).clone();
+            let mut retries = 0;
+            while clean.width() > delivered.width() {
+                clean = image::imageops::resize(
+                    &clean,
+                    clean.width() * 3 / 4,
+                    clean.height() * 3 / 4,
+                    FilterType::Triangle,
+                );
+                retries += 1;
+            }
+            assert!(retries >= 2);
+            assert_eq!(clean.dimensions(), delivered.dimensions());
+            // Drawing once on the clean final raster must produce the exact same
+            // bytes, including at clipped edges and outside the ring.
+            let expected = encode(
+                Arc::new(clean),
+                delivered.dimensions(),
+                usize::MAX,
+                Some(point),
+            )
+            .await
+            .unwrap();
+            assert!(actual == expected, "marker changed after {retries} retries");
         }
     }
 

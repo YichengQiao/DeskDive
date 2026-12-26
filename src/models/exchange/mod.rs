@@ -267,7 +267,7 @@ impl CleanSource {
 pub(super) fn draw_pointing(
     view: &mut image::RgbaImage,
     point: NormPoint,
-) -> Result<(), ModelError> {
+) -> Result<impl FnOnce(&mut image::RgbaImage) + use<>, ModelError> {
     let (width, height) = view.dimensions();
     let (cx, cy) = point
         .to_pixel(crate::desktop::Rect {
@@ -277,8 +277,13 @@ pub(super) fn draw_pointing(
             height,
         })
         .map_err(|_| invalid_response())?;
-    for dy in -12..=12 {
-        for dx in -12..=12 {
+    // Preserve only the clipped marker tile for a possible JPEG retry.
+    const RADIUS: i32 = 12;
+    let (x, y) = ((cx - RADIUS).max(0) as u32, (cy - RADIUS).max(0) as u32);
+    let side = (2 * RADIUS + 1) as u32;
+    let clean = image::imageops::crop_imm(view, x, y, side, side).to_image();
+    for dy in -RADIUS..=RADIUS {
+        for dx in -RADIUS..=RADIUS {
             let radius = dx * dx + dy * dy;
             let color = match radius {
                 0..=4 | 81..=121 => [255, 57, 56, 255],
@@ -290,7 +295,9 @@ pub(super) fn draw_pointing(
             }
         }
     }
-    Ok(())
+    Ok(move |view: &mut image::RgbaImage| {
+        image::imageops::replace(view, &clean, i64::from(x), i64::from(y))
+    })
 }
 
 impl FrameDelivery {
