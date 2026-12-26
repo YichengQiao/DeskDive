@@ -288,7 +288,16 @@ impl Work {
         request: CaptureRequest,
         stop: Option<&CancellationToken>,
     ) -> Result<Observation, ControlError> {
-        let result = self.observe(request, stop).await;
+        self.capture_source(request, stop, false).await
+    }
+
+    async fn capture_source(
+        &self,
+        request: CaptureRequest,
+        stop: Option<&CancellationToken>,
+        active: bool,
+    ) -> Result<Observation, ControlError> {
+        let result = self.observe(request, stop, active).await;
         self.capture_failed
             .store(result.is_err(), std::sync::atomic::Ordering::Relaxed);
         result
@@ -298,6 +307,7 @@ impl Work {
         &self,
         request: CaptureRequest,
         stop: Option<&CancellationToken>,
+        active: bool,
     ) -> Result<Observation, ControlError> {
         if stop.is_some_and(CancellationToken::is_cancelled)
             || self.ctx.cancellation_token.is_cancelled()
@@ -310,7 +320,12 @@ impl Work {
         }
         let observe = async {
             self.wait(self.overlay.hide_for_capture()).await?;
-            self.wait(self.desktop.observe(request)).await
+            let capture = if active {
+                self.desktop.observe_active_monitor(request)
+            } else {
+                self.desktop.observe(request)
+            };
+            self.wait(capture).await
         };
         let result = match stop {
             Some(local) => tokio::select! {
@@ -350,7 +365,18 @@ impl Work {
     }
 
     pub async fn capture(&mut self, request: CaptureRequest) -> Result<Observation, ControlError> {
-        let observation = self.capture_raw(request.clone(), None).await?;
+        self.capture_for_view(request, false).await
+    }
+
+    pub(super) async fn capture_for_view(
+        &mut self,
+        mut request: CaptureRequest,
+        active: bool,
+    ) -> Result<Observation, ControlError> {
+        let observation = self.capture_source(request.clone(), None, active).await?;
+        if active {
+            request.monitor_id = observation.captured_monitor();
+        }
         self.capture_request = request;
         self.last = Some(observation.clone());
         Ok(observation)

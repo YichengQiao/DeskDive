@@ -454,37 +454,44 @@ struct Capture {
     geometry: Option<WindowGeometry>,
 }
 
-async fn capture(driver: &impl Driver, request: CaptureRequest) -> Result<Capture, DesktopError> {
+fn focus_display(monitors: &[MonitorInfo], window: Option<Rect>) -> Option<&MonitorInfo> {
+    fn overlap(x: i32, w: u32, y: i32, h: u32) -> u64 {
+        let (x, y) = (i64::from(x), i64::from(y));
+        ((x + i64::from(w)).min(y + i64::from(h)) - x.max(y)).max(0) as u64
+    }
+    monitors.iter().max_by_key(|monitor| {
+        let b = monitor.bounds;
+        let area = window.map_or(0, |w| {
+            overlap(w.x, w.width, b.x, b.width) * overlap(w.y, w.height, b.y, b.height)
+        });
+        (area, monitor.primary)
+    })
+}
+
+async fn capture(
+    driver: &impl Driver,
+    request: CaptureRequest,
+    active: bool,
+) -> Result<Capture, DesktopError> {
     // Count queued work too. Dropping a JoinHandle cannot stop a running capture.
     let worker = CaptureWorker(driver.core().capture_workers.clone());
     worker.0.send_modify(|workers| *workers += 1);
     let driver = driver.clone();
     tokio::task::spawn_blocking(move || {
         let _worker = worker;
-        capture_frame(&driver, request)
+        capture_frame(&driver, request, active)
     })
     .await
     .map_err(|e| DesktopError::Backend(e.to_string()))?
 }
 
-fn capture_frame(driver: &impl Driver, request: CaptureRequest) -> Result<Capture, DesktopError> {
+fn capture_frame(
+    driver: &impl Driver,
+    request: CaptureRequest,
+    active: bool,
+) -> Result<Capture, DesktopError> {
     let monitors = driver.monitors()?;
-    let bounds = CoordinateMapper::new(monitors.clone())?.bounds(request.monitor_id.as_deref())?;
-    let (w, h) = request.max_size.unwrap_or((bounds.width, bounds.height));
-    if w == 0 || h == 0 {
-        return Err(DesktopError::InvalidInput(format!("max_size {w}x{h}")));
-    }
-
     let apps = driver.core().excluded_apps();
-    let coverage = || {
-        if driver.app_coverage(bounds, apps) != AppCoverage::Covered {
-            return Err(DesktopError::Unavailable(
-                "App exclusion coverage failed".into(),
-            ));
-        }
-        Ok(())
-    };
-    coverage()?;
     let foreground = || {
         let (window, identity) = driver
             .active_window(apps)?
@@ -500,7 +507,37 @@ fn capture_frame(driver: &impl Driver, request: CaptureRequest) -> Result<Captur
         });
         Ok::<_, DesktopError>((window, identity, geometry))
     };
-    let (_, before, before_geometry) = foreground()?;
+    let mapper = CoordinateMapper::new(monitors.clone())?;
+    let selection = if active && request.monitor_id.is_none() && monitors.len() > 1 {
+        Some(foreground()?)
+    } else {
+        None
+    };
+    let bounds = if let Some((window, _, _)) = &selection {
+        focus_display(&monitors, window.as_ref().and_then(|w| w.bounds))
+            .ok_or_else(|| DesktopError::Unavailable("monitors".into()))?
+            .bounds
+    } else {
+        mapper.bounds(request.monitor_id.as_deref())?
+    };
+    let (w, h) = request.max_size.unwrap_or((bounds.width, bounds.height));
+    if w == 0 || h == 0 {
+        return Err(DesktopError::InvalidInput(format!("max_size {w}x{h}")));
+    }
+
+    let coverage = || {
+        if driver.app_coverage(bounds, apps) != AppCoverage::Covered {
+            return Err(DesktopError::Unavailable(
+                "App exclusion coverage failed".into(),
+            ));
+        }
+        Ok(())
+    };
+    coverage()?;
+    let (_, before, before_geometry) = match selection {
+        Some(sample) => sample,
+        None => foreground()?,
+    };
     let scale = (f64::from(w) / f64::from(bounds.width))
         .min(f64::from(h) / f64::from(bounds.height))
         .min(1.0);
@@ -1171,9 +1208,21 @@ impl<D: Driver> DesktopBackend for D {
             let monitor_id = request.monitor_id.clone();
             Ok(publish(
                 self.core(),
-                capture(self, request).await?,
+                capture(self, request, false).await?,
                 monitor_id,
             ))
+        })
+    }
+
+    fn observe_active_monitor(
+        &self,
+        request: CaptureRequest,
+    ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+        Box::pin(async move {
+            let explicit = request.monitor_id.clone();
+            let frame = capture(self, request, true).await?;
+            let id = explicit.or_else(|| frame.observation.captured_monitor());
+            Ok(publish(self.core(), frame, id))
         })
     }
 
@@ -1181,7 +1230,7 @@ impl<D: Driver> DesktopBackend for D {
         &self,
         request: CaptureRequest,
     ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
-        Box::pin(async move { Ok(capture(self, request).await?.observation) })
+        Box::pin(async move { Ok(capture(self, request, false).await?.observation) })
     }
 
     fn wait_passive_captures_idle(&self) -> BoxFuture<'_, ()> {

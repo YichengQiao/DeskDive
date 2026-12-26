@@ -27,6 +27,15 @@ Short-lived IPC requests do not define client identity. External hosts register 
 
 `ExternalReply` returns `workflow` (a submission receipt plus ordered checkpoint images), `registered`, `acknowledged`, `image` (`ObserveResult` + `ObservationViewport`), `semantic` (`SemanticSnapshot`), `result` (`RequestState`), `status` (`SecondaryStatus`), or `events` (`Vec<SessionEvent>`).
 
+For registered clients on Windows, macOS and X11, a fresh image request without
+a monitor selection or `roi` uses the display containing the largest part of the
+foreground window. The primary display wins ties and is the fallback when the
+window has no usable bounds. Selection happens before scaling to `max_size`.
+An explicit `monitor_id` takes precedence over the host's configured monitor.
+With neither set, an explicit `roi` can span displays in virtual desktop pixels.
+Use the returned viewport for input because the next observation can follow
+focus to a different display.
+
 ## 2. `HostCapabilities`, `SurfaceCapabilities`, and `action_admission`
 
 `HostCapabilities::for_client(client)` negotiates capabilities down from `Owner` and the bound surface:

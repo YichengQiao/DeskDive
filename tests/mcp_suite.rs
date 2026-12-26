@@ -4012,6 +4012,89 @@ async fn invalid_roi_on_another_monitor_keeps_the_last_visible_action_frame() {
     assert_eq!(desktop.recorded(), vec![Primitive::Text("seen".into())]);
 }
 
+#[tokio::test]
+async fn default_view_tracks_the_foreground_and_pins_its_display_for_input() {
+    use deskdive::desktop::{CaptureRequest, DesktopBackend, WindowInfo};
+    let display = |id: &str, x| MonitorInfo {
+        id: id.into(),
+        bounds: Rect {
+            x,
+            y: 0,
+            width: 200,
+            height: 100,
+        },
+        primary: x == 0,
+        scale_factor: if x == 0 { 1.0 } else { 1.5 },
+        work_area: None,
+    };
+    let left = display("left", -200);
+    let main = display("main", 0);
+    let desktop = Arc::new(FakeDesktop::with_monitors(vec![main.clone(), left.clone()]).unwrap());
+    let io = Arc::new(Recorder::default());
+    let control = io.start_with(desktop.clone(), io.io.clone()).await;
+    let host = LocalHost::new(control.clone());
+    let client = Dispatcher::new(&host);
+    let focus = |x| {
+        desktop.set_active_window(Some(WindowInfo {
+            id: "editor".into(),
+            app: Some("Editor".into()),
+            title: "Notes".into(),
+            editable: Some(true),
+            bounds: Some(Rect {
+                x,
+                y: 0,
+                width: 100,
+                height: 100,
+            }),
+        }))
+    };
+    let observe = async |id, args| {
+        let reply = client
+            .dispatch(call(id, "desktop_observe", args))
+            .await
+            .unwrap();
+        serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    focus(-90);
+    let view = observe(1, json!({"max_size":[80,80]})).await;
+    assert_eq!(view["monitor_id"], "left");
+    assert_eq!(view["viewport"]["source_bounds"], json!(left.bounds));
+    assert_eq!(view["viewport"]["delivered_raster"], json!([80, 40]));
+    let reply = client
+        .dispatch(call(
+            2,
+            "desktop_act",
+            json!({
+                "action":{"move":{"target":{"point":{"x":0.5,"y":0.5}}}},
+                "return_observation":true
+            }),
+        ))
+        .await
+        .unwrap();
+    let post: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(post["observation"]["bounds"], json!(left.bounds));
+    let full = desktop.observe(CaptureRequest::default()).await.unwrap();
+    assert_eq!(
+        full.pointer.unwrap().point.to_pixel(full.bounds).unwrap(),
+        (-100, 50)
+    );
+    focus(-50);
+    let primary = observe(3, json!({})).await;
+    assert_eq!(primary["bounds"], json!(main.bounds));
+    assert!(primary["pointer"].is_null());
+    focus(-10);
+    assert_eq!(
+        observe(4, json!({"monitor_id":"left"})).await["bounds"],
+        json!(left.bounds)
+    );
+    desktop.set_active_window(None);
+    assert_eq!(observe(5, json!({})).await["bounds"], json!(main.bounds));
+    client.retire().await;
+    control.stop().await.unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn ipc_observation_preserves_monitor_window_and_pointer_geometry() {
@@ -4058,11 +4141,21 @@ async fn ipc_observation_preserves_monitor_window_and_pointer_geometry() {
     .unwrap();
     let socket = dir.path().join("run/mcp.sock");
     let task = spawn_ipc_server(&socket, server.clone()).unwrap();
+    // The pointer and foreground window are on different monitors.
+    let roi = json!({"x":-100,"y":0,"width":200,"height":100});
     let line = format!(
         "{}\n{}\n{}\n",
-        call(1, "desktop_observe", json!({})),
-        call(2, "desktop_observe", json!({"since_observation_id":1})),
-        call(3, "desktop_observe", json!({"since_observation_id":2})),
+        call(1, "desktop_observe", json!({"roi":roi})),
+        call(
+            2,
+            "desktop_observe",
+            json!({"roi":roi,"since_observation_id":1})
+        ),
+        call(
+            3,
+            "desktop_observe",
+            json!({"roi":roi,"since_observation_id":2})
+        ),
     );
     let mut out = vec![];
     serve_rw_over_ipc(

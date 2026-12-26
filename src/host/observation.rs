@@ -268,7 +268,24 @@ impl Observations {
                 if size_at_delivery || roi.is_some() {
                     capture.max_size = None;
                 }
-                host.capture(capture, roi).await?
+                if access.binding.kind == SurfaceKind::Native
+                    && roi.is_none()
+                    && capture.monitor_id.is_none()
+                {
+                    let frame = control
+                        .observe_active_monitor(capture)
+                        .await
+                        .map_err(|error| match error {
+                            crate::control::ControlError::Blocked(state) => {
+                                HostError::Blocked(state)
+                            }
+                            other => HostError::Control(other),
+                        })?;
+                    request.monitor_id = frame.captured_monitor();
+                    frame
+                } else {
+                    host.capture(capture, roi).await?
+                }
             }
         };
         let render_roi = if size_at_delivery {

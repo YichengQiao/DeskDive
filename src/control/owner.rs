@@ -1073,16 +1073,17 @@ impl Owner {
                         };
                         self.submit(envelope, update, reply).await;
                     }
-                    Some(Request::Observe(request, roi, reply)) => {
+                    Some(Request::Observe(request, area, reply)) => {
                         if blocked(self.status.state) {
                             let _ = reply.send(Err(ControlError::Blocked(self.status.state)));
                             continue;
                         }
                         let mut work = self.client_work();
                         self.job = Some(Box::pin(async move {
-                            let result = work.capture(request).await.and_then(|frame| {
+                            let active = matches!(area, ObserveArea::ActiveMonitor);
+                            let result = work.capture_for_view(request, active).await.and_then(|frame| {
                                 let bounds = frame.bounds;
-                                if let Some(roi) = roi
+                                if let ObserveArea::Roi(roi) = area
                                     && (roi.width == 0 || roi.height == 0
                                         || !bounds.contains(roi.x, roi.y)
                                         || roi.width > bounds.width - roi.x.abs_diff(bounds.x)

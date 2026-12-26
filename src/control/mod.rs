@@ -1225,8 +1225,14 @@ enum Control {
     ReleaseGrant(GrantId, Option<Reply<()>>),
 }
 
+enum ObserveArea {
+    Source,
+    ActiveMonitor,
+    Roi(Rect),
+}
+
 enum Request {
-    Observe(CaptureRequest, Option<Rect>, Reply<Observation>),
+    Observe(CaptureRequest, ObserveArea, Reply<Observation>),
     Submit(
         Instant,
         Option<GrantOwner>,
@@ -1457,7 +1463,20 @@ impl ControlHandle {
     }
 
     pub async fn observe(&self, request: CaptureRequest) -> Result<Observation, ControlError> {
-        ask(&self.requests, |tx| Request::Observe(request, None, tx)).await
+        ask(&self.requests, |tx| {
+            Request::Observe(request, ObserveArea::Source, tx)
+        })
+        .await
+    }
+
+    pub(crate) async fn observe_active_monitor(
+        &self,
+        request: CaptureRequest,
+    ) -> Result<Observation, ControlError> {
+        ask(&self.requests, |tx| {
+            Request::Observe(request, ObserveArea::ActiveMonitor, tx)
+        })
+        .await
     }
 
     /// Validate the requested crop before publishing the full action frame.
@@ -1467,7 +1486,7 @@ impl ControlHandle {
         roi: Rect,
     ) -> Result<Observation, ControlError> {
         ask(&self.requests, |tx| {
-            Request::Observe(request, Some(roi), tx)
+            Request::Observe(request, ObserveArea::Roi(roi), tx)
         })
         .await
     }

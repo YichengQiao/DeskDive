@@ -277,6 +277,15 @@ pub trait DesktopBackend: Send + Sync {
 
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>>;
 
+    /// Prefer a single display for an unscoped client image. Non-native surfaces
+    /// retain their existing source geometry.
+    fn observe_active_monitor(
+        &self,
+        request: CaptureRequest,
+    ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+        self.observe(request)
+    }
+
     /// Capture a HUD-excluded frame without mutating the 16-slot observation pool
     /// or incrementing the foreground observation sequence.
     fn observe_passive(
@@ -375,6 +384,20 @@ pub struct Observation {
     pub active_window: Option<WindowInfo>,
     /// None when the pointer is outside the captured region.
     pub pointer: Option<PointerState>,
+}
+
+impl Observation {
+    // Pin later actions and differential captures to the display actually captured.
+    pub(crate) fn captured_monitor(&self) -> Option<String> {
+        if self.monitors.len() < 2 {
+            return None;
+        }
+        self.monitors
+            .iter()
+            .filter(|m| m.bounds == self.bounds)
+            .max_by_key(|m| m.primary)
+            .map(|m| m.id.clone())
+    }
 }
 
 impl std::fmt::Debug for Observation {
