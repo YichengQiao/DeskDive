@@ -5570,6 +5570,65 @@ async fn workflow_review_discards_checkpoint_and_tail_and_settles_once() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn workflow_takeover_during_wait_retains_the_completed_input_but_no_images() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let host = LocalHost::new(control.clone());
+    let dispatcher = Dispatcher::new(&host);
+    dispatcher
+        .dispatch(call(1, "desktop_observe", json!({})))
+        .await
+        .unwrap();
+    let request = workflow_request(
+        json!([
+            {"press_key":{"chord":["a"]}},
+            {"wait":{"ms":1000}},
+            {"press_key":{"chord":["b"]}}
+        ]),
+        json!([1]),
+        true,
+    );
+    let takeover = async {
+        // The paused clock advances once the first key and checkpoint have settled.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(io.applied.lock().unwrap().len(), 1);
+        assert_eq!(io.captures.load(Ordering::Relaxed), 2);
+        io.physical(InputKind::Motion { dx: 6., dy: 0. });
+        assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+        io.physical(InputKind::Motion { dx: 1., dy: 0. });
+    };
+    let (reply, ()) = tokio::join!(dispatcher.dispatch(request), takeover);
+    let reply = reply.unwrap();
+    let lookup = dispatcher
+        .dispatch(call(3, "session_status", json!({"get_result":"1"})))
+        .await
+        .unwrap();
+    for receipt in [&reply, &lookup] {
+        let result = &receipt["result"];
+        assert_eq!(result["isError"], true, "{receipt}");
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+        assert_eq!(result["content"][0]["type"], "text");
+        let outcome = &result["structuredContent"]["outcome"];
+        assert_eq!(outcome["status"], "aborted");
+        assert_eq!(outcome["state"], "paused");
+        assert_eq!(outcome["reason"], "surface_revoked");
+        assert_eq!(outcome["completed_steps"], 1);
+        assert_eq!(outcome["planned_steps"], 2);
+    }
+    let status = dispatcher
+        .dispatch(call(4, "session_status", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(
+        status["result"]["structuredContent"]["pause_cause"],
+        "physical_takeover"
+    );
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+    dispatcher.retire().await;
+    control.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn workflow_protected_entry_after_checkpoint_erases_private_payload_and_keeps_watermark() {
     let io = Arc::new(Harness {

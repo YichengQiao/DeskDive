@@ -98,6 +98,8 @@ The host checks the same surface binding, display layout, source bounds, foregro
 
 Standard execution applies the active review policy. Guide refuses workflows. Dry run returns a plan with no dispatch or images. Confirm all reviews the first step, including a leading wait. Any review discards the remaining steps and images. A pending receipt may include `review_progress` with completed and planned counts. Query `session_status` with `get_result` and the same ID for settlement. Finish is unavailable while work is pending.
 
+Physical takeover can interrupt a workflow even during a wait. If the outcome reports `state: "paused"` and `reason: "surface_revoked"`, call `session_status` with `{}` to check the current `pause_cause` (for example, `physical_takeover`). Use `session_status` with `{"get_result":"1"}` for the original request’s outcome, replacing `"1"` with its request ID. A nonzero `completed_steps` count can include inputs already sent. Do not replay the workflow to recover missing images.
+
 `checkpoints` accepts up to three strictly increasing, one-based step numbers before the final step. The example requests one checkpoint after the wait and a separate final image. Checkpoints are independent of `return_observation` and appear only on first delivery. Each JPEG has a limit of 786,432 bytes and a 100 ms encoding budget. At most four images travel in a reply. If the final image is unavailable, check `observation_error` and request a fresh observation. Do not repeat an action to recover an image. A lookup cannot replay or recapture them. Only a newly captured, delivered final image can become the next implicit target. Review, protected entry, exclusion, revocation and handoff suppress image delivery.
 
 ### Post-action options
