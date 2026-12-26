@@ -3110,3 +3110,171 @@ async fn dormant_socket_has_no_turn_timeout_and_graceful_close_allows_next_comma
     );
     handle.stop().await.unwrap();
 }
+
+// Diagnostic for #160. Collect both turns before failing so a new connection
+// cannot accidentally mask the retained-session case.
+#[tokio::test]
+#[ignore = "reproduce #160 on an unfixed Live session with --ignored --nocapture"]
+async fn trace_preheld_voice_on_fresh_and_retained_live() {
+    use std::sync::atomic::Ordering;
+    let mut violations = Vec::new();
+    for mode in ["ordinary", "held", "released"] {
+        let mut config = support::config();
+        config.conversational_pointing = true;
+        let (listener, io, owner) = routed_live_with_config(config).await;
+        let mic = io.microphones.lock().unwrap()[0].clone();
+        let mut peer = None;
+        for turn in 1..=2 {
+            wait_listening(&owner).await;
+            let green: u8 = if turn == 1 { 40 } else { 150 };
+            let position = if turn == 1 { 0.25 } else { 0.75 };
+            let mut frame = support::Harness::default()
+                .observe(Default::default())
+                .await
+                .unwrap();
+            frame.pointer = Some(PointerState {
+                point: NormPoint {
+                    x: position,
+                    y: 0.5,
+                },
+                left: false,
+                right: false,
+                scroll: 0,
+            });
+            frame.frame = Arc::new(image::RgbaImage::from_pixel(
+                64,
+                48,
+                image::Rgba([8, green, 8, 255]),
+            ));
+            {
+                let mut pages = io.observations.lock().unwrap();
+                pages.clear();
+                pages.extend(std::iter::repeat_n(frame, 12));
+            }
+            let before = io.captures.load(Ordering::Relaxed);
+            if mode != "ordinary" {
+                io.physical(f8(true));
+            }
+            if mode == "released" && turn == 2 {
+                io.physical(f8(false));
+            }
+            assert_eq!(owner.status().await.unwrap().state, SessionState::Listening);
+            if let Some(ws) = &mut peer {
+                assert!(
+                    timeout(Duration::from_millis(80), receive(ws))
+                        .await
+                        .is_err()
+                );
+            } else {
+                assert!(
+                    timeout(Duration::from_millis(80), listener.accept())
+                        .await
+                        .is_err()
+                );
+            }
+            assert_eq!(io.captures.load(Ordering::Relaxed), before);
+            let sample = if turn == 1 { 2048i16 } else { 3000i16 };
+            mic.unbounded_send(vec![sample; 4800]).unwrap();
+            if turn == 1 {
+                let (stream, _) = timeout(Duration::from_secs(4), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut ws = accept_async(stream).await.unwrap();
+                assert!(receive(&mut ws).await["setup"].is_object());
+                if mode == "released" {
+                    io.physical(f8(false));
+                    assert_eq!(owner.status().await.unwrap().state, SessionState::Running);
+                }
+                send(&mut ws, json!({"setupComplete":{}})).await;
+                peer = Some(ws);
+            }
+            let ws = peer.as_mut().unwrap();
+            let mut order = Vec::new();
+            let mut marked = false;
+
+            let x = if turn == 1 { 16 } else { 47 };
+            let decode = |v: &Value| {
+                image::load_from_memory(
+                    &STANDARD
+                        .decode(v["realtimeInput"]["video"]["data"].as_str().unwrap())
+                        .unwrap(),
+                )
+                .unwrap()
+                .to_rgb8()
+            };
+            for _ in 0..2 {
+                let msg = timeout(Duration::from_secs(3), receive(ws)).await.unwrap();
+                let rt = &msg["realtimeInput"];
+                if rt["audio"].is_object() {
+                    let pcm = STANDARD
+                        .decode(rt["audio"]["data"].as_str().unwrap())
+                        .unwrap();
+                    assert!(pcm.ends_with(&sample.to_le_bytes().repeat(4800)));
+                    order.push("audio");
+                } else if rt["video"].is_object() {
+                    let pic = decode(&msg);
+                    assert!(pic.get_pixel(2, 2)[1].abs_diff(green) < 8);
+                    marked = pic.get_pixel(x, 24)[0] > 120;
+                    order.push(if marked { "marked" } else { "clean" });
+                } else {
+                    panic!("unexpected message {msg}");
+                }
+            }
+            assert!(order.contains(&"audio") && order.iter().any(|&kind| kind != "audio"));
+            let mut events = owner.events().await.unwrap();
+            send(
+                ws,
+                json!({"serverContent":{"outputTranscription":{"text":"ready"}}}),
+            )
+            .await;
+            assert!(matches!(
+                timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap(),
+                SessionEvent::Text(text) if text == "ready"
+            ));
+            if mode == "held" {
+                // An OS key repeat must not count as a new press. If the earlier
+                // edge was lost, this down would now paint on the visible frame.
+                io.physical(f8(true));
+                assert!(
+                    timeout(Duration::from_millis(100), receive(ws))
+                        .await
+                        .is_err()
+                );
+                if order != ["marked", "audio"] {
+                    violations.push((turn, order.clone()));
+                }
+                io.physical(f8(false));
+            }
+            if mode == "ordinary" {
+                assert_eq!(order, ["audio", "clean"]);
+            } else if mode == "released" {
+                assert!(order.contains(&"clean"));
+            }
+            if marked {
+                assert!(decode(&receive(ws).await).get_pixel(x, 24)[0] < 80);
+            }
+            assert!(
+                timeout(Duration::from_millis(100), receive(ws))
+                    .await
+                    .is_err()
+            );
+            io.physical(f8(true));
+            assert!(decode(&receive(ws).await).get_pixel(x, 24)[0] > 120);
+            io.physical(f8(false));
+            assert!(decode(&receive(ws).await).get_pixel(x, 24)[0] < 80);
+            eprintln!(
+                "ORDER mode={mode} turn={turn} green={green} x={x} order={} idle_captures=0 active_mark=true",
+                order.join(",")
+            );
+            send(ws, json!({"serverContent":{"turnComplete":true}})).await;
+            wait_listening(&owner).await;
+            assert!(io.applied.lock().unwrap().is_empty());
+        }
+        owner.stop().await.unwrap();
+    }
+    assert!(
+        violations.is_empty(),
+        "expected marked JPEG before audio on both turns, observed {violations:?}"
+    );
+}
