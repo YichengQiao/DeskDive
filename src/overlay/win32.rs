@@ -1418,3 +1418,173 @@ mod tests {
         ] if a == "字" && b == "🌊"));
     }
 }
+
+#[cfg(test)]
+mod external_msaa_358 {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+        sync::mpsc,
+        time::Instant,
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Initial,
+        Batch,
+        Repeat,
+        Hide,
+        Restore,
+        Replace,
+        Suppress,
+        WhileHidden,
+        Trusted,
+        Withdraw,
+    }
+    use Step::*;
+    fn read_canvas(raw: usize, tx: mpsc::Sender<(Step, mpsc::Sender<()>)>, enabled: bool) {
+        let mut child = Command::new(std::env::var_os("DESKDIVE_MSAA_READER").unwrap())
+            .creation_flags(0x08000000)
+            .arg("reader")
+            .arg(std::process::id().to_string())
+            .arg(raw.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        let mut rows = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(rows.next().unwrap().unwrap(), "listening");
+
+        let empty = "sample 0 999 0 0 0 0 0 0 -";
+        let batch = "sample 1 -4 4 4 4 4 0 4 4";
+        let retained = "sample 0 999 4 4 4 4 0 4 -";
+        let replacement = "sample 1 -4 2 2 2 2 0 2 2";
+        for (step, expected) in [
+            (Initial, empty),
+            (Batch, batch),
+            (Repeat, retained),
+            (Hide, empty),
+            (Restore, retained),
+            (Replace, replacement),
+            (Suppress, empty),
+            (Batch, batch),
+            (Trusted, empty),
+            (Batch, batch),
+            (Hide, empty),
+            (WhileHidden, empty),
+            (Restore, replacement),
+            (Withdraw, empty),
+        ] {
+            let (ack, rx) = mpsc::channel();
+            tx.send((step, ack)).unwrap();
+            rx.recv_timeout(Duration::from_secs(4)).unwrap();
+            writeln!(pipe, "sample").unwrap();
+            let row = rows.next().unwrap().unwrap();
+            println!("MSAA {step:?} {row}");
+            assert_eq!(row, if enabled { expected } else { empty }, "{step:?}");
+        }
+        writeln!(pipe, "q").unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop and DESKDIVE_MSAA_READER"]
+    fn cached_client_tracks_native_annotations() {
+        let enabled = std::env::var("DESKDIVE_ANNOUNCE_ANNOTATIONS").as_deref() == Ok("1");
+        let original = unsafe { GetForegroundWindow() };
+        let mut windows = Windows::new().unwrap();
+        assert_eq!(windows.live_region.is_some(), enabled);
+        let hwnd = windows.canvas.hwnd;
+        let raw = hwnd as usize;
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 48,
+            height: 24,
+        };
+        let pixels = Pixmap::new(bounds.width, bounds.height).unwrap();
+        let label = |text: &str| OverlayShape::Label {
+            at: NormPoint { x: 0.5, y: 0.5 },
+            text: text.to_owned(),
+        };
+        let paint = |windows: &mut Windows, step: Step| {
+            let trusted = matches!(step, Trusted);
+            let withdraw = matches!(step, Withdraw);
+            let shapes = match step {
+                Initial => Vec::new(),
+                Replace | WhileHidden => vec![label("保存更改 💾")],
+                _ => vec![
+                    label("Откройте настройки"),
+                    OverlayShape::Box { bounds },
+                    label("保存更改 💾"),
+                    label("Шаг 3 — 完成 👍"),
+                ],
+            };
+            let scene = Scene {
+                revision: 1,
+                bounds,
+                pill: PillState::Ready,
+                shapes,
+            };
+            stage_annotations(&scene, bounds, matches!(step, Suppress));
+            windows
+                .draw_with_annotations(
+                    DrawUpdate {
+                        canvas: (!withdraw).then_some(&pixels),
+                        recording_canvas: None,
+                        recording_tiles: None,
+                        pill: &pixels,
+                        panel: None,
+                        panel_dirty: false,
+                        workspace: bounds,
+                        pill_bounds: bounds,
+                        damage: None,
+                        pill_dirty: true,
+                        pill_damage: None,
+                        dock_id: "",
+                        face: if trusted {
+                            FaceKind::Trusted
+                        } else {
+                            FaceKind::Pill
+                        },
+                        pill_input: None,
+                        panel_input: None,
+                    },
+                    None,
+                )
+                .unwrap();
+        };
+        paint(&mut windows, Initial);
+        windows.set_visible(true).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || read_canvas(raw, tx, enabled));
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while !worker.is_finished() {
+            assert!(Instant::now() < deadline, "reader timeout");
+            windows.poll().unwrap();
+            if let Ok((step, ack)) = rx.try_recv() {
+                match step {
+                    Hide => windows.set_visible(false).unwrap(),
+                    Restore => windows.set_visible(true).unwrap(),
+                    Initial => {}
+                    _ => paint(&mut windows, step),
+                }
+                ack.send(()).unwrap();
+            }
+            assert_eq!(
+                unsafe { GetForegroundWindow() },
+                original,
+                "foreground changed"
+            );
+            windows.wait(Some(Duration::from_millis(8))).unwrap();
+        }
+        worker.join().unwrap();
+        drop(windows);
+        assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+        assert_eq!(unsafe { GetForegroundWindow() }, original);
+        println!("MSAA enabled={enabled} focus=unchanged destroyed=true");
+    }
+}
