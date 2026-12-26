@@ -814,6 +814,8 @@ mod tests {
         );
         assert_eq!(found.class.as_deref(), Some("Static"));
         assert!(window_title(untitled.0).is_empty());
+        // Match app_coverage's physical pixels when reading the source rectangle.
+        let _pixels = PhysicalPixels::enter().unwrap();
         assert_eq!(
             app_coverage(outer_bounds(untitled.0).unwrap(), &[expected_exe]),
             AppCoverage::Excluded
