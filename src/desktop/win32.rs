@@ -40,7 +40,7 @@ pub(crate) use input::{
     ConfirmationHit, OverlayRelease, set_confirmation_hit, take_overlay_release,
 };
 pub(crate) use input::{ReviewScrollHit, is_own_input, take_overlay_press, take_overlay_wheel};
-pub(crate) use launcher::{Launcher, ResolvedLaunch};
+pub(crate) use launcher::{Apartment, Launcher, ResolvedLaunch};
 use win32_plan::text::{self, Editor, TextTarget, TextUnit};
 
 pub(crate) const PIXEL_PROOF: PCWSTR = w!("DeskDive.PixelProof");
