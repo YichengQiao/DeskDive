@@ -695,10 +695,15 @@ fn client(listener: &TcpListener, dialect: &str) -> Live {
 
 impl Client {
     async fn open(dialect: &str) -> Self {
+        Self::with_opening(dialect, Default::default()).await
+    }
+
+    async fn with_opening(dialect: &str, opening: Arc<std::sync::atomic::AtomicU64>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let live = client(&listener, dialect);
         let (input, rx) = mpsc::unbounded();
-        let (state, mut stream) = ExchangeContext::open(
+        let (state, mut stream) = ExchangeContext::open_with_pointing(
+            opening,
             snapshot(),
             || None,
             || Brain::open(&live, ctx(), rx.boxed()),
@@ -716,6 +721,9 @@ impl Client {
                         s.response.exchange.connection_id = connection_id;
                         s.response.exchange.prompt_epoch = prompt_epoch;
                     });
+                }
+                if matches!(event, BrainEvent::Finished) {
+                    state.send_modify(|s| s.response.exchange.stream_turn += 1);
                 }
                 if tx.unbounded_send(event).is_err() {
                     break;
@@ -963,5 +971,124 @@ async fn physical_f8_replaces_hint_then_releases_to_the_clean_source() {
         timeout(Duration::from_millis(50), client.ws.next())
             .await
             .is_err()
+    );
+}
+
+fn opening_page() -> Observation {
+    let mut page = observation(2, 8);
+    page.pointer = Some(crate::desktop::PointerState {
+        point: NormPoint { x: 0.5, y: 0.5 },
+        left: false,
+        right: false,
+        scroll: 0,
+    });
+    page.frame = Arc::new(image::RgbaImage::from_pixel(
+        640,
+        480,
+        image::Rgba([8, 8, 8, 255]),
+    ));
+    page.bounds.width = 640;
+    page.bounds.height = 480;
+    page
+}
+
+#[tokio::test]
+async fn preheld_voice_filters_echo_per_chunk_before_the_first_jpeg() {
+    // When mixed with the same quiet chunk, the stronger onset used to
+    // forward both chunks and the softer one used to suppress both.
+    for onset in [2400_i16, 1800] {
+        check_opening_echo(onset).await;
+    }
+}
+
+async fn check_opening_echo(onset: i16) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let opening = Arc::new(AtomicU64::new(0));
+    let mut client = Client::with_opening("gemini-live", opening.clone()).await;
+    client
+        .input
+        .unbounded_send(BrainInput::Audio(vec![2000; 320]))
+        .unwrap();
+    assert!(read(&mut client.ws).await["realtimeInput"]["audio"].is_object());
+    // Keep the previous turn's speaker active while the next onset is encoded.
+    let playback = STANDARD.encode(1000_i16.to_le_bytes().repeat(24_000));
+    write(
+        &mut client.ws,
+        json!({"serverContent":{
+            "modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":playback}}]},
+            "turnComplete":true
+        }}),
+    )
+    .await;
+    assert!(matches!(client.next().await, BrainEvent::Audio(_)));
+    assert_eq!(client.next().await, BrainEvent::Finished);
+
+    let page = opening_page();
+    opening.store(2, Ordering::Release);
+    let audio = |pcm| client.input.unbounded_send(BrainInput::Audio(pcm)).unwrap();
+    audio(vec![onset; 4800]);
+    client.offer(page);
+    audio(vec![500; 4800]);
+    audio(vec![3000; 320]);
+    let frame = read(&mut client.ws).await;
+    assert!(frame["realtimeInput"]["video"].is_object());
+    assert!(
+        matches!(client.next().await, BrainEvent::FrameReceipt{delivery,..}
+        if delivery.view == FrameView::Decorated && delivery.source.observation_id.get()==2)
+    );
+    let mut samples = Vec::new();
+    while samples.len() < 5120 * 2 {
+        let packet = timeout(Duration::from_secs(2), read(&mut client.ws))
+            .await
+            .unwrap_or_else(|_| panic!("onset {onset}: received {} samples", samples.len() / 2));
+        samples.extend(
+            STANDARD
+                .decode(packet["realtimeInput"]["audio"]["data"].as_str().unwrap())
+                .unwrap(),
+        );
+    }
+    let expected = [
+        onset.to_le_bytes().repeat(4800),
+        3000_i16.to_le_bytes().repeat(320),
+    ]
+    .concat();
+    assert_eq!(samples.len() / 2, 5120, "onset {onset}");
+    assert!(samples == expected);
+    assert!(
+        timeout(Duration::from_millis(60), client.ws.next())
+            .await
+            .is_err()
+    );
+    write(
+        &mut client.ws,
+        json!({"serverContent":{"turnComplete":true}}),
+    )
+    .await;
+    assert_eq!(client.next().await, BrainEvent::Finished);
+    client.ws.close(None).await.unwrap();
+    assert!(timeout(WAIT, client.events.next()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn preheld_voice_preserves_audio_prerequisite_and_the_clean_receipt() {
+    let opening = Arc::new(std::sync::atomic::AtomicU64::new(2));
+    let mut client = Client::with_opening("qwen-omni-realtime", opening).await;
+    client
+        .input
+        .unbounded_send(BrainInput::Audio(vec![2000; 320]))
+        .unwrap();
+    client.offer(opening_page());
+    assert_eq!(
+        read(&mut client.ws).await["type"],
+        "input_audio_buffer.append"
+    );
+    assert_eq!(
+        read(&mut client.ws).await["type"],
+        "input_image_buffer.append"
+    );
+    assert!(
+        matches!(client.next().await, BrainEvent::FrameReceipt{delivery,..}
+        if delivery.view==FrameView::Clean && delivery.source.observation_id.get()==2)
     );
 }

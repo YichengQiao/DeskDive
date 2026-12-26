@@ -143,7 +143,9 @@ impl Session {
                 // Keep capture moving for up to one second of 16 kHz audio.
                 // Leave non-audio commands in FIFO order for the main loop.
                 Some(BrainInput::Audio(_)) = Pin::new(&mut *input).peek(), if self.buffered_mic.len() < 16_000 => {
-                    if let Some(BrainInput::Audio(pcm)) = input.next().await {
+                    if let Some(BrainInput::Audio(pcm)) = input.next().await
+                        && self.admit_microphone(&pcm)
+                    {
                         self.buffered_mic.extend(pcm);
                     }
                 }
@@ -750,6 +752,32 @@ impl Session {
         events.emit(BrainEvent::Finished).await
     }
 
+    // Decide per capture chunk while its playback reference is current.
+    // Averaging a quiet echo with a loud onset can pass or reject both.
+    fn admit_microphone(&mut self, pcm: &[i16]) -> bool {
+        self.capabilities.audio_input && !pcm.is_empty() && self.echo.microphone(pcm)
+    }
+
+    pub(super) async fn send_admitted_audio(
+        &mut self,
+        ctx: &Ctx,
+        connection: &mut Connection,
+        pcm: Pcm,
+    ) -> Result<(), ModelError> {
+        self.bind_response();
+        if !self.eligible() {
+            return Ok(());
+        }
+        connection.dispatch(ctx, Outbound::Audio(pcm)).await?;
+        self.audio = true;
+        if self.audio_policy == AudioPolicy::Continuous {
+            self.awaiting_turn = true;
+        } else {
+            self.audio_pending = true;
+        }
+        Ok(())
+    }
+
     pub(super) async fn send_input(
         &mut self,
         ctx: &Ctx,
@@ -839,24 +867,15 @@ impl Session {
                 }
                 if self.opening_id.is_some() {
                     self.bind_response();
-                    if self.eligible() {
+                    if self.eligible() && self.admit_microphone(&pcm) {
                         self.buffered_mic.extend(pcm);
                     }
                     return Ok(());
                 }
-                if !self.echo.microphone(&pcm) {
+                if !self.admit_microphone(&pcm) {
                     return Ok(());
                 }
-                self.bind_response();
-                if !self.eligible() {
-                    return Ok(());
-                }
-                connection.dispatch(ctx, Outbound::Audio(pcm)).await?;
-                self.audio = true;
-                if self.audio_policy != AudioPolicy::Continuous {
-                    self.audio_pending = true;
-                    return Ok(());
-                }
+                return self.send_admitted_audio(ctx, connection, pcm).await;
             }
             BrainInput::ToolResult {
                 ref command_id,

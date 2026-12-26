@@ -898,7 +898,7 @@ impl Live {
                     if !session.buffered_mic.is_empty() {
                         let audio = std::mem::take(&mut session.buffered_mic);
                         session
-                            .send_input(&ctx, &mut connection, BrainInput::Audio(audio))
+                            .send_admitted_audio(&ctx, &mut connection, audio)
                             .await?;
                     }
                 }
