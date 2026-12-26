@@ -14,32 +14,31 @@ use tiny_skia::{
 use super::*;
 use crate::i18n::{I18nCatalog, MsgKey};
 
-// Frosted lavender-violet glass HUD palette (translucent lilac porcelain + deep plum ink + Skydive violet aura).
-pub(super) const INK: Color = Color::rgb(26, 18, 48);
-pub(super) const MUTED: Color = Color::rgb(96, 84, 126);
+// Vibrant Electric Violet × Snow White × Obsidian Black HUD palette.
+pub(super) const INK: Color = Color::rgb(17, 15, 28);
+pub(super) const MUTED: Color = Color::rgb(94, 88, 118);
 pub(super) const ACCENT: Color = Color::rgb(217, 78, 40);
-pub(super) const DANGER_INK: Color = Color::rgb(173, 46, 17);
-pub(super) const DANGER_BG: Color = Color::rgba(217, 78, 40, 26);
-pub(super) const DANGER_RIM: Color = Color::rgba(217, 78, 40, 88);
+pub(super) const OBSIDIAN: Color = Color::rgb(17, 15, 28);
+pub(super) const PURE_WHITE: Color = Color::rgb(255, 255, 255);
 const GLASS_GLOW: Color = Color::rgb(125, 211, 252);
-const GLASS_LINE: Color = Color::rgb(245, 240, 255);
-const SOFT_SHADOW: Color = Color::rgb(24, 14, 48);
-const SURFACE_CHIP: Color = Color::rgba(250, 246, 255, 246);
-const CHIP_RIM: Color = Color::rgb(174, 148, 234);
+const GLASS_LINE: Color = Color::rgb(248, 245, 255);
+const SOFT_SHADOW: Color = Color::rgb(17, 15, 28);
+const SURFACE_CHIP: Color = Color::rgba(253, 251, 255, 248);
+const CHIP_RIM: Color = Color::rgb(168, 134, 248);
 const COAL: Color = Color::rgb(20, 21, 24);
 const CANVAS_STROKE: Color = Color::rgb(244, 241, 234);
-pub(super) const AMBER: Color = Color::rgb(166, 72, 6);
+pub(super) const AMBER: Color = Color::rgb(109, 40, 217);
 const LIVE_AMBER_BG: Color = Color::rgb(245, 183, 49);
-pub(super) const PLUM_INK: Color = Color::rgb(38, 16, 86);
 pub(super) const VIOLET_ACCENT: Color = Color::rgb(124, 58, 237);
+const VOICE_ACTIVE_BAR: Color = Color::rgb(232, 121, 249);
 const EDITOR_MARK: Color = Color::rgb(147, 88, 252);
 const EDITOR_CARET: Color = Color::rgb(124, 58, 237);
-const CARD_BODY: Color = Color::rgb(248, 244, 255);
-const CANCEL_BG: Color = Color::rgb(237, 231, 250);
-const CANCEL_RIM: Color = Color::rgb(206, 194, 236);
-const ACTION_CHIP_BG: Color = Color::rgba(255, 255, 255, 202);
-const ACTION_CHIP_RIM: Color = Color::rgba(162, 134, 232, 132);
-const SCROLL_THUMB: Color = Color::rgba(116, 100, 152, 136);
+const CARD_BODY: Color = Color::rgb(252, 251, 255);
+const CANCEL_BG: Color = Color::rgb(244, 242, 250);
+const CANCEL_RIM: Color = Color::rgba(17, 15, 28, 44);
+const ACTION_CHIP_BG: Color = Color::rgba(255, 255, 255, 232);
+const ACTION_CHIP_RIM: Color = Color::rgba(17, 15, 28, 56);
+const SCROLL_THUMB: Color = Color::rgba(104, 94, 138, 136);
 
 // Font discovery scans the whole system. Share that immutable inventory
 // between offscreen previews and the owner, keeping shaping caches local.
@@ -127,67 +126,67 @@ pub(super) fn draw_cloud_medallion(
     };
     let (rim_color, bloom_bg, core_stops) = match tone {
         OrbTone::Violet => (
-            Color::rgba(154, 118, 236, 188),
-            Color::rgb(252, 249, 255),
+            Color::rgba(139, 92, 246, 212),
+            Color::rgb(255, 255, 255),
             [
-                GradientStop::new(0.0, sk_color(226, 184, 255, 255)),
-                GradientStop::new(0.45, sk_color(166, 104, 255, 248)),
-                GradientStop::new(0.80, sk_color(112, 64, 238, 238)),
-                GradientStop::new(1.0, sk_color(210, 178, 255, 65)),
+                GradientStop::new(0.0, sk_color(238, 152, 255, 255)),
+                GradientStop::new(0.40, sk_color(154, 72, 252, 255)),
+                GradientStop::new(0.80, sk_color(96, 36, 224, 248)),
+                GradientStop::new(1.0, sk_color(216, 180, 254, 72)),
             ],
         ),
         OrbTone::Running => (
-            Color::rgba(142, 104, 234, 194),
-            Color::rgb(251, 248, 255),
+            Color::rgba(124, 58, 237, 220),
+            Color::rgb(255, 255, 255),
             [
-                GradientStop::new(0.0, sk_color(212, 168, 255, 255)),
-                GradientStop::new(0.46, sk_color(148, 86, 252, 248)),
-                GradientStop::new(0.82, sk_color(100, 54, 234, 238)),
-                GradientStop::new(1.0, sk_color(206, 172, 255, 65)),
+                GradientStop::new(0.0, sk_color(232, 121, 249, 255)),
+                GradientStop::new(0.42, sk_color(147, 51, 234, 255)),
+                GradientStop::new(0.82, sk_color(88, 28, 208, 250)),
+                GradientStop::new(1.0, sk_color(216, 180, 254, 72)),
             ],
         ),
         OrbTone::Paused => (
-            Color::rgba(218, 156, 62, 192),
-            Color::rgb(255, 251, 240),
+            Color::rgba(28, 24, 46, 185),
+            Color::rgb(255, 255, 255),
             [
-                GradientStop::new(0.0, sk_color(254, 238, 174, 255)),
-                GradientStop::new(0.55, sk_color(251, 198, 76, 238)),
-                GradientStop::new(0.88, sk_color(234, 146, 36, 198)),
-                GradientStop::new(1.0, sk_color(254, 232, 164, 42)),
+                GradientStop::new(0.0, sk_color(68, 58, 104, 255)),
+                GradientStop::new(0.52, sk_color(28, 23, 46, 250)),
+                GradientStop::new(0.86, sk_color(14, 12, 24, 244)),
+                GradientStop::new(1.0, sk_color(120, 112, 152, 55)),
             ],
         ),
         OrbTone::Muted => (
-            Color::rgba(166, 154, 196, 172),
-            Color::rgb(249, 247, 254),
+            Color::rgba(36, 32, 56, 112),
+            Color::rgb(255, 255, 255),
             [
-                GradientStop::new(0.0, sk_color(234, 228, 248, 255)),
-                GradientStop::new(0.60, sk_color(210, 200, 232, 230)),
-                GradientStop::new(0.90, sk_color(182, 170, 210, 190)),
-                GradientStop::new(1.0, sk_color(234, 228, 248, 40)),
+                GradientStop::new(0.0, sk_color(244, 242, 250, 255)),
+                GradientStop::new(0.62, sk_color(224, 220, 236, 236)),
+                GradientStop::new(0.92, sk_color(200, 194, 218, 198)),
+                GradientStop::new(1.0, sk_color(244, 242, 250, 40)),
             ],
         ),
         OrbTone::Stopped => (
-            Color::rgba(174, 162, 200, 168),
-            Color::rgb(249, 247, 253),
+            Color::rgba(36, 32, 56, 106),
+            Color::rgb(255, 255, 255),
             [
-                GradientStop::new(0.0, sk_color(238, 234, 248, 255)),
-                GradientStop::new(0.65, sk_color(216, 208, 234, 225)),
-                GradientStop::new(0.92, sk_color(194, 184, 216, 180)),
-                GradientStop::new(1.0, sk_color(238, 234, 248, 30)),
+                GradientStop::new(0.0, sk_color(246, 245, 251, 255)),
+                GradientStop::new(0.65, sk_color(228, 225, 238, 230)),
+                GradientStop::new(0.92, sk_color(208, 204, 222, 188)),
+                GradientStop::new(1.0, sk_color(246, 245, 251, 30)),
             ],
         ),
     };
 
-    // Soft bright white cloud shell + delicate lavender rim.
+    // Crisp snow-white cloud shell + luminous rim.
     fill(pixels, &outer, bloom_bg);
 
-    // Radiant inner lilac-to-violet core inset so the bright frosty white cloud edge glows cleanly.
-    if let Some(core_path) = cloud_path(cx, cy, radius * 0.85)
+    // Radiant inner electric-violet (or obsidian) core inset so the bright white cloud edge glows cleanly.
+    if let Some(core_path) = cloud_path(cx, cy, radius * 0.86)
         && let Some(shader) = RadialGradient::new(
-            Point::from_xy(cx + radius * 0.14, cy - radius * 0.16),
+            Point::from_xy(cx + radius * 0.14, cy - radius * 0.18),
             0.0,
             Point::from_xy(cx, cy),
-            radius * 0.87,
+            radius * 0.88,
             core_stops.to_vec(),
             SpreadMode::Pad,
             Transform::identity(),
@@ -208,10 +207,72 @@ pub(super) fn draw_cloud_medallion(
         );
     }
 
-    stroke(pixels, &outer, rim_color, (0.85 * s).max(0.85));
+    stroke(pixels, &outer, rim_color, (0.9 * s).max(0.9));
 }
 
-/// Draw the deep plum-indigo rounded geometric dive/cursor emblem inside the cloud medallion.
+/// Paint a sleek satin obsidian-black capsule for Stop controls.
+pub(super) fn fill_stop_pill(pixels: &mut Pixmap, rect: Rect, path: &Path, s: f32) {
+    if let Some(shader) = LinearGradient::new(
+        Point::from_xy(rect.x as f32, rect.y as f32),
+        Point::from_xy(rect.x as f32, (rect.y + rect.height as i32) as f32),
+        vec![
+            GradientStop::new(0.0, sk_color(34, 30, 52, 255)),
+            GradientStop::new(1.0, sk_color(14, 12, 22, 255)),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) {
+        let grad = Paint {
+            shader,
+            anti_alias: true,
+            ..Default::default()
+        };
+        pixels.fill_path(path, &grad, FillRule::Winding, Transform::identity(), None);
+    } else {
+        fill(pixels, path, OBSIDIAN);
+    }
+    stroke(
+        pixels,
+        path,
+        Color::rgba(255, 255, 255, 42),
+        (0.9 * s).max(0.85),
+    );
+}
+
+/// Paint a vibrant electric-violet gradient button for active Voice, Resume, and Confirm controls.
+pub(super) fn fill_violet_cta(pixels: &mut Pixmap, rect: Rect, path: &Path, s: f32) {
+    if let Some(shader) = LinearGradient::new(
+        Point::from_xy(rect.x as f32, rect.y as f32),
+        Point::from_xy(
+            (rect.x + rect.width as i32) as f32,
+            (rect.y + rect.height as i32) as f32,
+        ),
+        vec![
+            GradientStop::new(0.0, sk_color(168, 85, 247, 255)),
+            GradientStop::new(0.55, sk_color(124, 58, 237, 255)),
+            GradientStop::new(1.0, sk_color(109, 40, 217, 255)),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) {
+        let grad = Paint {
+            shader,
+            anti_alias: true,
+            ..Default::default()
+        };
+        pixels.fill_path(path, &grad, FillRule::Winding, Transform::identity(), None);
+    } else {
+        fill(pixels, path, VIOLET_ACCENT);
+    }
+    stroke(
+        pixels,
+        path,
+        Color::rgba(255, 255, 255, 86),
+        (1. * s).max(0.9),
+    );
+}
+
+/// Draw the crisp snow-white rounded geometric dive/cursor emblem inside the violet cloud medallion.
 pub(super) fn draw_ready_emblem(pixels: &mut Pixmap, cx: f32, cy: f32, r: f32, s: f32) {
     let mut pb = PathBuilder::new();
     pb.move_to(cx - r * 0.25, cy - r * 0.30);
@@ -220,8 +281,8 @@ pub(super) fn draw_ready_emblem(pixels: &mut Pixmap, cx: f32, cy: f32, r: f32, s
     pb.line_to(cx - r * 0.09, cy + r * 0.36);
     pb.close();
     if let Some(path) = pb.finish() {
-        fill(pixels, &path, PLUM_INK);
-        stroke(pixels, &path, PLUM_INK, (1.7 * s).max(1.3));
+        fill(pixels, &path, PURE_WHITE);
+        stroke(pixels, &path, PURE_WHITE, (1.6 * s).max(1.2));
     }
 }
 
@@ -244,9 +305,9 @@ fn fill_shell_interior(
         Point::from_xy(0., 0.),
         Point::from_xy(0., height as f32),
         vec![
-            GradientStop::new(0.0, sk_color(253, 251, 255, opacity)),
-            GradientStop::new(0.45, sk_color(246, 241, 255, opacity)),
-            GradientStop::new(1.0, sk_color(236, 226, 254, opacity)),
+            GradientStop::new(0.0, sk_color(255, 255, 255, opacity)),
+            GradientStop::new(0.50, sk_color(250, 248, 255, opacity)),
+            GradientStop::new(1.0, sk_color(241, 235, 255, opacity)),
         ],
         SpreadMode::Pad,
         Transform::identity(),
@@ -271,7 +332,7 @@ fn fill_shell_interior(
         );
     }
 
-    // Subtle violet atmospheric glow composited with SourceAtop so interior alpha stays exact.
+    // Vibrant orchid-violet atmospheric glow composited with SourceAtop so interior alpha stays exact.
     if let Some((gx, gy, gr)) = ambient_orb
         && let Some(shader) = RadialGradient::new(
             Point::from_xy(gx, gy),
@@ -279,9 +340,9 @@ fn fill_shell_interior(
             Point::from_xy(gx, gy),
             gr,
             vec![
-                GradientStop::new(0.0, sk_color(176, 124, 255, 44)),
-                GradientStop::new(0.55, sk_color(148, 108, 252, 18)),
-                GradientStop::new(1.0, sk_color(148, 108, 252, 0)),
+                GradientStop::new(0.0, sk_color(168, 85, 247, 52)),
+                GradientStop::new(0.52, sk_color(124, 58, 237, 20)),
+                GradientStop::new(1.0, sk_color(124, 58, 237, 0)),
             ],
             SpreadMode::Pad,
             Transform::identity(),
@@ -307,9 +368,9 @@ fn fill_shell_interior(
         Point::from_xy(0., 0.),
         Point::from_xy(0., (height as f32).min(64. * s)),
         vec![
-            GradientStop::new(0.0, sk_color(255, 255, 255, 220)),
-            GradientStop::new(0.45, sk_color(255, 255, 255, 95)),
-            GradientStop::new(1.0, sk_color(255, 255, 255, 24)),
+            GradientStop::new(0.0, sk_color(255, 255, 255, 235)),
+            GradientStop::new(0.45, sk_color(255, 255, 255, 110)),
+            GradientStop::new(1.0, sk_color(255, 255, 255, 28)),
         ],
         SpreadMode::Pad,
         Transform::identity(),
@@ -339,9 +400,9 @@ fn draw_shell_rim(pixels: &mut Pixmap, outer: &Path, inner: &Path, height: u32) 
         Point::from_xy(0., 0.),
         Point::from_xy(0., height as f32),
         vec![
-            GradientStop::new(0.0, sk_color(204, 184, 248, 255)),
-            GradientStop::new(0.5, sk_color(178, 152, 238, 255)),
-            GradientStop::new(1.0, sk_color(154, 124, 226, 255)),
+            GradientStop::new(0.0, sk_color(204, 178, 255, 255)),
+            GradientStop::new(0.5, sk_color(162, 118, 254, 255)),
+            GradientStop::new(1.0, sk_color(128, 76, 246, 255)),
         ],
         SpreadMode::Pad,
         Transform::identity(),
@@ -1342,7 +1403,7 @@ impl Renderer {
             };
             let pad = px(2.) + px(0.75).max(1);
             if let Some(path) = rounded(inset(b, pad, pad), radius.saturating_sub(pad) as f32) {
-                stroke(&mut p, &path, ACCENT, 2. * s);
+                stroke(&mut p, &path, VIOLET_ACCENT, 2. * s);
             }
             let bottom =
                 (card.summary.y as u32 + card.summary.height).saturating_sub(card.overflow);
@@ -1437,39 +1498,12 @@ impl Renderer {
             if let Some(r) = layout.confirm
                 && let Some(path) = rounded(r, 10. * s)
             {
-                if let Some(shader) = LinearGradient::new(
-                    Point::from_xy(r.x as f32, r.y as f32),
-                    Point::from_xy(
-                        (r.x + r.width as i32) as f32,
-                        (r.y + r.height as i32) as f32,
-                    ),
-                    vec![
-                        GradientStop::new(0.0, sk_color(139, 92, 246, 255)),
-                        GradientStop::new(1.0, sk_color(109, 40, 217, 255)),
-                    ],
-                    SpreadMode::Pad,
-                    Transform::identity(),
-                ) {
-                    let grad = Paint {
-                        shader,
-                        anti_alias: true,
-                        ..Default::default()
-                    };
-                    p.fill_path(&path, &grad, FillRule::Winding, Transform::identity(), None);
-                } else {
-                    fill(&mut p, &path, VIOLET_ACCENT);
-                }
-                stroke(
-                    &mut p,
-                    &path,
-                    Color::rgba(255, 255, 255, 68),
-                    (1. * s).max(1.),
-                );
+                fill_violet_cta(&mut p, r, &path, s);
                 self.text(
                     &mut p,
                     r,
                     card.accept,
-                    Color::rgb(255, 255, 255),
+                    PURE_WHITE,
                     (14. * s, Weight::SEMIBOLD, Align::Center),
                     false,
                 );
@@ -1487,12 +1521,11 @@ impl Renderer {
                     stroke(p, &path, color, width * s);
                 }
             };
-            let action_chip = |p: &mut Pixmap, r: Rect, active_tint: bool| {
+            let action_chip = |p: &mut Pixmap, r: Rect, active_violet: bool| {
                 let chip = inset(r, px(1.), px(1.));
                 if let Some(path) = rounded(chip, chip.height as f32 * 0.5) {
-                    if active_tint {
-                        fill(p, &path, Color::rgba(139, 92, 246, 40));
-                        stroke(p, &path, Color::rgba(124, 58, 237, 156), (1. * s).max(0.9));
+                    if active_violet {
+                        fill_violet_cta(p, chip, &path, s);
                     } else {
                         fill(p, &path, ACTION_CHIP_BG);
                         stroke(p, &path, ACTION_CHIP_RIM, (1. * s).max(0.9));
@@ -1500,9 +1533,8 @@ impl Renderer {
                 }
             };
             let mic_button = |p: &mut Pixmap, cx: f32, cy: f32, muted: bool| {
-                let cap_color = if muted { MUTED } else { VIOLET_ACCENT };
-                let body_color = if muted { MUTED } else { PLUM_INK };
-                segment(p, (cx, cy - 4.4 * s), (cx, cy + 0.1 * s), cap_color, 4.1);
+                let icon_color = if muted { MUTED } else { PURE_WHITE };
+                segment(p, (cx, cy - 4.4 * s), (cx, cy + 0.1 * s), icon_color, 4.1);
                 let mut cradle = PathBuilder::new();
                 cradle.move_to(cx - 4.5 * s, cy - 0.1 * s);
                 cradle.cubic_to(
@@ -1514,14 +1546,14 @@ impl Renderer {
                     cy - 0.1 * s,
                 );
                 if let Some(arc) = cradle.finish() {
-                    stroke(p, &arc, body_color, 1.65 * s);
+                    stroke(p, &arc, icon_color, 1.65 * s);
                 }
-                segment(p, (cx, cy + 3.4 * s), (cx, cy + 6.4 * s), body_color, 1.6);
+                segment(p, (cx, cy + 3.4 * s), (cx, cy + 6.4 * s), icon_color, 1.6);
                 segment(
                     p,
                     (cx - 2.6 * s, cy + 6.4 * s),
                     (cx + 2.6 * s, cy + 6.4 * s),
-                    body_color,
+                    icon_color,
                     1.6,
                 );
                 if muted {
@@ -1529,15 +1561,15 @@ impl Renderer {
                         p,
                         (cx - 5.4 * s, cy - 5.4 * s),
                         (cx + 5.4 * s, cy + 5.4 * s),
-                        Color::rgb(252, 249, 255),
-                        3.4,
+                        PURE_WHITE,
+                        3.5,
                     );
                     segment(
                         p,
                         (cx - 5.4 * s, cy - 5.4 * s),
                         (cx + 5.4 * s, cy + 5.4 * s),
-                        DANGER_INK,
-                        1.7,
+                        OBSIDIAN,
+                        1.75,
                     );
                 }
             };
@@ -1561,14 +1593,14 @@ impl Renderer {
             if let Some(r) = layout.editor {
                 if *state == PillState::Editing {
                     draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Violet);
-                    pencil(&mut p, x, y, 0.82, PLUM_INK);
+                    pencil(&mut p, x, y, 0.82, PURE_WHITE);
                     if let Some(well) = rounded(r, (r.height as f32 * 0.42).min(12. * s)) {
-                        fill(&mut p, &well, Color::rgba(255, 255, 255, 232));
+                        fill(&mut p, &well, Color::rgba(255, 255, 255, 240));
                         stroke(
                             &mut p,
                             &well,
-                            Color::rgba(139, 92, 246, 182),
-                            (1.15 * s).max(1.),
+                            Color::rgba(124, 58, 237, 195),
+                            (1.2 * s).max(1.),
                         );
                     }
                     let pad_x = px(10.).min(r.width / 4);
@@ -1604,22 +1636,22 @@ impl Renderer {
                         &mut p,
                         (x, y + 3.2 * s * k),
                         (x, y + 5.4 * s * k),
-                        PLUM_INK,
+                        OBSIDIAN,
                         1.5 * k,
                     );
                     segment(
                         &mut p,
                         (x - 4.8 * s * k, y - 4.8 * s * k),
                         (x + 4.8 * s * k, y + 4.8 * s * k),
-                        Color::rgb(245, 240, 252),
+                        PURE_WHITE,
                         3.4 * k,
                     );
                     segment(
                         &mut p,
                         (x - 4.8 * s * k, y - 4.8 * s * k),
                         (x + 4.8 * s * k, y + 4.8 * s * k),
-                        PLUM_INK,
-                        1.5 * k,
+                        OBSIDIAN,
+                        1.55 * k,
                     );
                     StatusMicMuted
                 }
@@ -1629,9 +1661,9 @@ impl Renderer {
                     for dx in [-4.0_f32, 0., 4.0] {
                         let h = if dx == 0. { 4.8 } else { 2.5 } * k;
                         let color = if dx == 0. && voice.is_some() {
-                            ACCENT
+                            VOICE_ACTIVE_BAR
                         } else {
-                            PLUM_INK
+                            PURE_WHITE
                         };
                         segment(
                             &mut p,
@@ -1651,22 +1683,22 @@ impl Renderer {
                             &mut p,
                             (x + dx * s * k, y - 4.2 * s * k),
                             (x + dx * s * k, y + 4.2 * s * k),
-                            Color::rgb(120, 53, 15),
+                            PURE_WHITE,
                             2.6 * k,
                         );
                     }
                     if let Some(r) = layout.resume {
-                        action_chip(&mut p, r, false);
+                        action_chip(&mut p, r, true);
                         let cx = r.x as f32 + r.width as f32 / 2.;
                         let y = center;
                         let mut triangle = PathBuilder::new();
-                        triangle.move_to(cx - 3.6 * s, y - 5.2 * s);
-                        triangle.line_to(cx + 5.2 * s, y);
-                        triangle.line_to(cx - 3.6 * s, y + 5.2 * s);
+                        triangle.move_to(cx - 3.2 * s, y - 5.2 * s);
+                        triangle.line_to(cx + 5.4 * s, y);
+                        triangle.line_to(cx - 3.2 * s, y + 5.2 * s);
                         triangle.close();
                         if let Some(tri) = triangle.finish() {
-                            fill(&mut p, &tri, PLUM_INK);
-                            stroke(&mut p, &tri, PLUM_INK, (1. * s).max(0.8));
+                            fill(&mut p, &tri, PURE_WHITE);
+                            stroke(&mut p, &tri, PURE_WHITE, (1. * s).max(0.8));
                         }
                     }
                     StatusPausedShort
@@ -1675,13 +1707,13 @@ impl Renderer {
                     draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Running);
                     let k = orb_r / (11.8 * s);
                     if let Some(halo) = PathBuilder::from_circle(x, y, 5.4 * s * k) {
-                        fill(&mut p, &halo, Color::rgba(255, 255, 255, 228));
+                        fill(&mut p, &halo, Color::rgba(255, 255, 255, 245));
                     }
-                    if let Some(core) = PathBuilder::from_circle(x, y, 4.0 * s * k) {
-                        fill(&mut p, &core, ACCENT);
+                    if let Some(core) = PathBuilder::from_circle(x, y, 3.9 * s * k) {
+                        fill(&mut p, &core, VIOLET_ACCENT);
                     }
-                    if let Some(spark) = PathBuilder::from_circle(x, y, 1.45 * s * k) {
-                        fill(&mut p, &spark, Color::rgb(255, 255, 255));
+                    if let Some(spark) = PathBuilder::from_circle(x, y, 1.55 * s * k) {
+                        fill(&mut p, &spark, PURE_WHITE);
                     }
                     match phase {
                         Some(HudPhase::Thinking) => PhaseThinking,
@@ -1835,8 +1867,7 @@ impl Renderer {
         if let Some(b) = layout.stop {
             let pill_stop = inset(b, px(0.5), px(1.));
             if let Some(path) = rounded(pill_stop, pill_stop.height as f32 * 0.5) {
-                fill(&mut p, &path, DANGER_BG);
-                stroke(&mut p, &path, DANGER_RIM, (1. * s).max(0.9));
+                fill_stop_pill(&mut p, pill_stop, &path, s);
             }
             let stop_text = c.text(BtnStop);
             let label_w = measure_text(&mut self.fonts, stop_text, None, s, Weight::SEMIBOLD).0;
@@ -1855,7 +1886,7 @@ impl Renderer {
                 height: sq_w,
             };
             if let Some(path) = rounded(square, 2.2 * s) {
-                fill(&mut p, &path, ACCENT);
+                fill(&mut p, &path, PURE_WHITE);
             }
             let label_x = start_x + (sq_w + gap) as i32;
             let label = Rect {
@@ -1867,7 +1898,7 @@ impl Renderer {
                 &mut p,
                 label,
                 stop_text,
-                DANGER_INK,
+                PURE_WHITE,
                 (14. * s, Weight::SEMIBOLD, Align::Left),
                 false,
             );
@@ -2250,7 +2281,7 @@ mod tests {
                 };
                 let short = paint("last");
                 let mic = short.pixel(21, 22).unwrap();
-                assert_eq!([mic.red(), mic.green(), mic.blue()], [217, 78, 40]);
+                assert_eq!([mic.red(), mic.green(), mic.blue()], [232, 121, 249]);
                 let text = layout.status;
                 let right = (text.x as u32) + text.width;
                 let has_ink = |x| (3..41).any(|y| short.pixel(x, y).unwrap().red() < 140);
@@ -2305,14 +2336,14 @@ mod tests {
                 .render(&scene, host, host, &presentation, 0)
                 .unwrap();
             let color = |x, y| frame.pill.pixel(x, y).unwrap();
-            let vermilion = |x, y| {
+            let violet_halo = |x, y| {
                 let c = color(x, y);
-                (c.red(), c.green(), c.blue()) == (217, 78, 40)
+                (c.red(), c.green(), c.blue()) == (124, 58, 237)
             };
-            assert!((0..12).any(|x| vermilion(x, 38)));
+            assert!((0..12).any(|x| violet_halo(x, 38)));
             let (w, h) = (frame.pill.width(), frame.pill.height());
-            assert!((w - 8..w).any(|x| vermilion(x, 38)));
-            assert!((h - 8..h).any(|y| vermilion(40, y)));
+            assert!((w - 8..w).any(|x| violet_halo(x, 38)));
+            assert!((h - 8..h).any(|y| violet_halo(40, y)));
             assert!((14..46).any(|y| (18..60).any(|x| {
                 let c = color(x, y);
                 c.red() < 100 && c.green() < 100 && c.blue() < 100

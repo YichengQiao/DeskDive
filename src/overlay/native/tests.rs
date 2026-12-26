@@ -2734,7 +2734,7 @@ fn posture_and_handoff_survive_transient_notices_and_preserve_stop() {
                     .pixels()
                     .iter()
                     .skip(area.y as usize * pixels.width() as usize)
-                    .any(|p| [p.red(), p.green(), p.blue()] == [166, 72, 6])
+                    .any(|p| [p.red(), p.green(), p.blue()] == [109, 40, 217])
             );
         }
     }

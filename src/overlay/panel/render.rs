@@ -13,23 +13,24 @@ use crate::{
         OverlayError,
         foreground::target_key,
         render::{
-            ACCENT as VERMILION, AMBER as PAUSE, DANGER_BG, DANGER_INK as ACTION_INK, DANGER_RIM,
-            INK, MUTED as SECONDARY, OrbTone, PLUM_INK, VIOLET_ACCENT, draw_buffer,
-            draw_cloud_medallion, draw_ready_emblem, face, fill, rounded, stroke,
+            AMBER as PAUSE, INK, MUTED as SECONDARY, OBSIDIAN, OrbTone, PURE_WHITE, VIOLET_ACCENT,
+            draw_buffer, draw_cloud_medallion, draw_ready_emblem, face, fill, fill_stop_pill,
+            rounded, stroke,
         },
     },
     recording::{RecordingErrorCode, RecordingState, RecordingStatus},
 };
 
-const TILE_BG: Color = Color::rgba(255, 255, 255, 204);
-const TILE_RIM: Color = Color::rgba(164, 136, 232, 128);
-const FOOTER_BG: Color = Color::rgba(255, 255, 255, 154);
-const FOOTER_RIM: Color = Color::rgba(170, 144, 232, 102);
-const SELECTED_BG: Color = Color::rgba(139, 92, 246, 38);
-const SELECTED_RIM: Color = Color::rgba(124, 58, 237, 124);
-const HOVER_BG: Color = Color::rgba(124, 58, 237, 24);
-const DIVIDER_INK: Color = Color::rgba(156, 134, 214, 76);
-const SCROLL_THUMB: Color = Color::rgba(116, 100, 152, 136);
+const TILE_BG: Color = Color::rgba(255, 255, 255, 232);
+const TILE_RIM: Color = Color::rgba(139, 92, 246, 108);
+const FOOTER_BG: Color = Color::rgba(255, 255, 255, 200);
+const FOOTER_RIM: Color = Color::rgba(17, 15, 28, 42);
+const SELECTED_BG: Color = Color::rgba(139, 92, 246, 30);
+const SELECTED_RIM: Color = Color::rgba(124, 58, 237, 142);
+const HOVER_BG: Color = Color::rgba(124, 58, 237, 22);
+const HOVER_DARK_BG: Color = Color::rgba(255, 255, 255, 26);
+const DIVIDER_INK: Color = Color::rgba(139, 92, 246, 56);
+const SCROLL_THUMB: Color = Color::rgba(104, 94, 138, 136);
 
 impl WatchStatus {
     pub(crate) fn ui_state(&self) -> Option<MsgKey> {
@@ -341,7 +342,7 @@ impl Sheet<'_> {
             let x = left + (width - label.width - 20.) / 2.;
             self.icon(icon, x, self.y + height / 2.);
             let top = self.y + (height - label.height) / 2.;
-            self.text(label, x + 20., top, if stop { ACTION_INK } else { INK });
+            self.text(label, x + 20., top, if stop { PURE_WHITE } else { INK });
             left += width + 8.;
         }
         self.y += height;
@@ -955,8 +956,7 @@ impl Painter<'_> {
                                 stroke(pixels, &path, TILE_RIM, (1. * s).max(0.9));
                             }
                             TargetStyle::DangerTile => {
-                                fill(pixels, &path, DANGER_BG);
-                                stroke(pixels, &path, DANGER_RIM, (1. * s).max(0.9));
+                                fill_stop_pill(pixels, visual, &path, s);
                             }
                             TargetStyle::Footer => {
                                 fill(pixels, &path, FOOTER_BG);
@@ -970,7 +970,15 @@ impl Painter<'_> {
                             }
                         }
                         if self.hovered == Some(target) {
-                            fill(pixels, &path, HOVER_BG);
+                            fill(
+                                pixels,
+                                &path,
+                                if *style == TargetStyle::DangerTile {
+                                    HOVER_DARK_BG
+                                } else {
+                                    HOVER_BG
+                                },
+                            );
                         }
                     }
                 }
@@ -1009,34 +1017,34 @@ impl Symbol {
             Self::Status(SessionState::Paused) => {
                 draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Paused);
                 for dx in [-2.0_f32, 2.0] {
-                    line(
-                        dst,
-                        &[(8. + dx, 5.), (8. + dx, 11.)],
-                        Color::rgb(120, 53, 15),
-                        2.0,
-                    );
+                    line(dst, &[(8. + dx, 5.), (8. + dx, 11.)], PURE_WHITE, 2.0);
                 }
             }
             Self::Pause => {
                 for x in [5., 11.] {
-                    line(dst, &[(x, 3.), (x, 13.)], PAUSE, 2.6);
+                    line(dst, &[(x, 3.), (x, 13.)], OBSIDIAN, 2.6);
                 }
             }
             Self::Status(SessionState::Listening) => {
                 draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Violet);
                 for (dx, h) in [(-2.8_f32, 1.8), (0., 3.6), (2.8, 1.8)] {
-                    line(dst, &[(8. + dx, 8. - h), (8. + dx, 8. + h)], PLUM_INK, 1.6);
+                    line(
+                        dst,
+                        &[(8. + dx, 8. - h), (8. + dx, 8. + h)],
+                        PURE_WHITE,
+                        1.6,
+                    );
                 }
             }
             Self::Status(SessionState::Running) => {
                 draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Running);
-                fill(dst, &circle(4.3), Color::rgba(255, 255, 255, 228));
-                fill(dst, &circle(3.1), VERMILION);
-                fill(dst, &circle(1.15), Color::rgb(255, 255, 255));
+                fill(dst, &circle(4.3), PURE_WHITE);
+                fill(dst, &circle(3.0), VIOLET_ACCENT);
+                fill(dst, &circle(1.2), PURE_WHITE);
             }
             Self::Status(SessionState::Terminated) => {
                 draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Stopped);
-                fill(dst, &circle(2.6), SECONDARY);
+                fill(dst, &circle(2.6), OBSIDIAN);
             }
             Self::Status(_) => {
                 draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Violet);
@@ -1054,30 +1062,31 @@ impl Symbol {
                     },
                     2.2 * s,
                 ) {
-                    fill(dst, &path, VERMILION);
+                    fill(dst, &path, PURE_WHITE);
                 }
             }
             Self::Resume => line(
                 dst,
                 &[(4., 2.), (13., 8.), (4., 14.), (4., 2.)],
-                PLUM_INK,
+                VIOLET_ACCENT,
                 1.8,
             ),
             Self::Forward => line(dst, &[(6., 4.), (10., 8.), (6., 12.)], SECONDARY, 1.6),
             Self::Back => line(dst, &[(10., 4.), (6., 8.), (10., 12.)], SECONDARY, 1.6),
             Self::Check => line(dst, &[(2., 8.), (6., 12.), (14., 4.)], VIOLET_ACCENT, 2.2),
             Self::Mic(muted) => {
-                line(dst, &[(8., 3.), (8., 7.)], PLUM_INK, 3.8);
+                let mic_color = if muted { SECONDARY } else { VIOLET_ACCENT };
+                line(dst, &[(8., 3.), (8., 7.)], mic_color, 3.8);
                 line(
                     dst,
                     &[(3., 7.), (4., 10.), (8., 12.), (12., 10.), (13., 7.)],
-                    PLUM_INK,
+                    mic_color,
                     1.6,
                 );
-                line(dst, &[(8., 12.), (8., 15.)], PLUM_INK, 1.6);
+                line(dst, &[(8., 12.), (8., 15.)], mic_color, 1.6);
                 if muted {
-                    line(dst, &[(2., 2.), (14., 14.)], Color::rgb(250, 246, 255), 3.8);
-                    line(dst, &[(2., 2.), (14., 14.)], ACTION_INK, 1.6);
+                    line(dst, &[(2., 2.), (14., 14.)], PURE_WHITE, 3.8);
+                    line(dst, &[(2., 2.), (14., 14.)], OBSIDIAN, 1.7);
                 }
             }
         }
