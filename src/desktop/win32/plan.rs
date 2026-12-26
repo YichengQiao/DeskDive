@@ -15,6 +15,10 @@ mod uia;
 pub(crate) mod text;
 
 #[cfg(any(windows, test))]
+#[path = "live_region.rs"]
+pub(crate) mod live_region;
+
+#[cfg(any(windows, test))]
 use crate::control::DispatchDisposition;
 
 #[cfg(any(windows, test))]
@@ -86,6 +90,30 @@ pub(super) fn web_url(input: &str) -> Result<String, DesktopError> {
     }
     // Parsing is validation only. Pass the caller's exact query and fragment to the shell.
     Ok(input.to_owned())
+}
+
+/// A protocol association is an executable path, never a display-name
+/// search. Only the owner's exact-window verifier can return evidence.
+pub async fn reconcile_url_handler<F>(
+    handler: Option<String>,
+    receipt: crate::desktop::Receipt,
+    foreground: impl FnOnce(String) -> F,
+) -> crate::control::ResultMsg
+where
+    F: Future<Output = Result<crate::control::Evidence, crate::control::ControlError>>,
+{
+    use crate::control::ResultMsg;
+    if let Some(path) = handler
+        && let Ok(AppTarget::Executable(_)) = app_target(&path)
+        && let Ok(evidence) = foreground(path).await
+        && evidence.observation_id > receipt.observation_id
+    {
+        return ResultMsg::Verified(evidence);
+    }
+    ResultMsg::AppliedUnverified {
+        receipt,
+        reason: "URL dispatched. Browser foreground unverified.".into(),
+    }
 }
 
 /// Waiting for an STA thread and preparing the shell arguments are cancellable.
