@@ -57,7 +57,23 @@ If `doctor --json` reports `Windows capture refused`, check the Desktop detail a
 | `hud_proof_unavailable` | DeskDive could not verify HUD exclusion for this display setup. |
 | `window_enumeration_failed` | Windows could not enumerate visible windows. Verify the interactive session. |
 
-For an attached session, start the Owner with `--log off,desktop=debug` and look for `capture_coverage`. The local diagnostic includes a nonzero Win32 error code when the HUD affinity query or window enumeration fails with one. An intentional stop on a protected window has no API error code. The event omits names, window IDs and coordinates. The normal session error stays generic.
+For attached sessions, set the log level on the daemon that owns the desktop. Changing the MCP client's log level leaves the running daemon's filter unchanged. With no other Owner running, start a diagnostic session in PowerShell:
+
+```powershell
+deskdive daemon run --log off,desktop=debug --log-format jsonl --log-file "$env:TEMP\deskdive-coverage.jsonl"
+```
+
+Reproduce the refusal, then read the diagnostic fields from another PowerShell window under the same account:
+
+```powershell
+(deskdive daemon logs --log-file "$env:TEMP\deskdive-coverage.jsonl" --json | ConvertFrom-Json).logs |
+    Where-Object { $_ -like '*capture_coverage*' } |
+    ForEach-Object { ($_ | ConvertFrom-Json).fields } |
+    Where-Object { $_.stage -eq 'capture_coverage' } |
+    Select-Object phase, reason, win32
+```
+
+A blank `win32` is expected for an intentional refusal. A failed HUD affinity query or window enumeration can supply a nonzero error code. The event omits names, window IDs and coordinates. The client still gets a generic error. After removing the obstruction, retry a read-only observation before attempting any input.
 
 - DeskDive uses Windows Graphics Capture (WGC) for supported single displays. If D3D11 does not support the requested output size, DeskDive resizes the same frame on the CPU. Multi-display captures, basic virtual adapters and systems without WGC use GDI. DeskDive rejects the frame if it cannot verify HUD exclusion.
 - When Windows display affinity (`SetWindowDisplayAffinity` / `GetWindowDisplayAffinity`) is effective, optional `[ui] share_annotations = true` allows sharing only the separate non-interactive passive annotation layer. Pill, Panel, Canvas, Confirm, review previews, and `REC` remain strictly excluded.
