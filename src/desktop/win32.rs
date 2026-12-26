@@ -99,6 +99,7 @@ thread_local! {
 #[derive(Clone)]
 pub struct Win32Desktop {
     core: Arc<DesktopCore>,
+    diagnostic_capture: bool,
     captures: Arc<capture::Captures>,
     worker: Arc<OnceLock<io::Result<FrameWorker>>>,
     capabilities: Capabilities,
@@ -118,6 +119,7 @@ impl Win32Desktop {
         let monitoring = input::Hooks::install().is_ok();
         let desktop = Self {
             core: Arc::default(),
+            diagnostic_capture: false,
             captures: Arc::default(),
             worker: Arc::default(),
             capabilities: Capabilities {
@@ -149,6 +151,13 @@ impl Win32Desktop {
         {
             return Err(DesktopError::Unavailable(error.to_string()));
         }
+        Ok(desktop)
+    }
+
+    /// Opt in to coverage refusal details for a local diagnostic report only.
+    pub fn for_diagnostics() -> Result<Self, DesktopError> {
+        let mut desktop = Self::new()?;
+        desktop.diagnostic_capture = true;
         Ok(desktop)
     }
 
@@ -388,6 +397,11 @@ struct Coverage {
     wgc_display: usize,
 }
 
+struct CoverageRefusal {
+    reason: &'static str,
+    win32: Option<u32>,
+}
+
 impl Coverage {
     fn protected_window(&self, bounds: Option<Rect>) -> Option<&'static str> {
         let Some(r) = bounds else {
@@ -402,10 +416,10 @@ impl Coverage {
         (!outside).then_some("protected_overlap")
     }
 
-    fn check(&self) -> Result<(), DesktopError> {
+    fn check(&self) -> Result<(), CoverageRefusal> {
         struct Scan<'a> {
             source: &'a Coverage,
-            reason: &'static str,
+            refusal: Option<CoverageRefusal>,
         }
 
         unsafe extern "system" fn inspect(hwnd: HWND, data: LPARAM) -> i32 {
@@ -417,6 +431,10 @@ impl Coverage {
             }
             let mut affinity = WDA_NONE;
             let known = unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) != 0 };
+            // Read the error before querying the class or any HUD properties.
+            let affinity_error = (!known)
+                .then(|| unsafe { GetLastError() })
+                .filter(|n| *n != 0);
             if window_class(hwnd).as_deref() == Some("DeskDive.Layer") {
                 let proven = capture::proven(
                     known && affinity == WDA_EXCLUDEFROMCAPTURE,
@@ -426,7 +444,10 @@ impl Coverage {
                     source.wgc_display,
                 );
                 if !proven {
-                    scan.reason = "hud_proof_unavailable";
+                    scan.refusal = Some(CoverageRefusal {
+                        reason: "hud_proof_unavailable",
+                        win32: affinity_error,
+                    });
                 }
                 return i32::from(proven);
             }
@@ -434,7 +455,10 @@ impl Coverage {
                 && affinity != WDA_NONE
                 && let Some(reason) = source.protected_window(focus::outer_bounds(hwnd))
             {
-                scan.reason = reason;
+                scan.refusal = Some(CoverageRefusal {
+                    reason,
+                    win32: None,
+                });
                 return 0;
             }
             1
@@ -442,7 +466,7 @@ impl Coverage {
 
         let mut scan = Scan {
             source: self,
-            reason: "window_enumeration_failed",
+            refusal: None,
         };
         let foreground = unsafe { GetForegroundWindow() };
         if !foreground.is_null()
@@ -451,21 +475,86 @@ impl Coverage {
                 Some((_, TextTarget::Protected))
             )
         {
-            scan.reason = "protected_entry";
-        } else if unsafe { EnumWindows(Some(inspect), std::ptr::from_mut(&mut scan) as LPARAM) }
-            != 0
-        {
+            return Err(CoverageRefusal {
+                reason: "protected_entry",
+                win32: None,
+            });
+        }
+        if unsafe { EnumWindows(Some(inspect), std::ptr::from_mut(&mut scan) as LPARAM) } != 0 {
             return Ok(());
         }
-        // Only a fixed category reaches the local log. Keep the remote error unchanged.
-        tracing::debug!(
-            stage = "capture_coverage",
-            reason = scan.reason,
-            "Windows capture refused"
-        );
-        Err(DesktopError::Unavailable(
-            "Protected content or unverified HUD exclusion".into(),
-        ))
+        // A deliberate callback stop is not an EnumWindows API failure.
+        Err(scan.refusal.unwrap_or_else(|| CoverageRefusal {
+            reason: "window_enumeration_failed",
+            win32: std::num::NonZeroU32::new(unsafe { GetLastError() }).map(|n| n.get()),
+        }))
+    }
+}
+
+fn coverage_error(refusal: CoverageRefusal, phase: &'static str, diagnostic: bool) -> DesktopError {
+    let CoverageRefusal { reason, win32 } = refusal;
+    tracing::debug!(
+        stage = "capture_coverage",
+        phase,
+        reason,
+        win32,
+        "Windows capture refused"
+    );
+    DesktopError::Unavailable(if diagnostic {
+        let code = win32.map(|n| format!(", win32={n}")).unwrap_or_default();
+        format!("Windows capture refused ({reason}, {phase}{code})")
+    } else {
+        "Protected content or unverified HUD exclusion".into()
+    })
+}
+
+#[test]
+fn only_local_diagnostics_include_capture_refusal_details() {
+    let denied = || CoverageRefusal {
+        reason: "hud_proof_unavailable",
+        win32: Some(5),
+    };
+    assert_eq!(
+        coverage_error(denied(), "before_frame", true).to_string(),
+        "Desktop unavailable: Windows capture refused (hud_proof_unavailable, before_frame, win32=5)"
+    );
+    assert_eq!(
+        coverage_error(denied(), "before_frame", false).to_string(),
+        "Desktop unavailable: Protected content or unverified HUD exclusion"
+    );
+    for phase in ["before_frame", "after_frame"] {
+        for reason in [
+            "protected_entry",
+            "protected_overlap",
+            "protected_bounds_unknown",
+            "hud_proof_unavailable",
+            "window_enumeration_failed",
+        ] {
+            assert_eq!(
+                coverage_error(
+                    CoverageRefusal {
+                        reason,
+                        win32: None
+                    },
+                    phase,
+                    false
+                )
+                .to_string(),
+                "Desktop unavailable: Protected content or unverified HUD exclusion"
+            );
+            assert_eq!(
+                coverage_error(
+                    CoverageRefusal {
+                        reason,
+                        win32: None
+                    },
+                    phase,
+                    true
+                )
+                .to_string(),
+                format!("Desktop unavailable: Windows capture refused ({reason}, {phase})")
+            );
+        }
     }
 }
 
@@ -515,7 +604,7 @@ struct FrameWorker {
     join: Option<std::thread::JoinHandle<()>>,
 }
 impl FrameWorker {
-    fn new(captures: Arc<capture::Captures>) -> io::Result<Self> {
+    fn new(captures: Arc<capture::Captures>, diagnostic: bool) -> io::Result<Self> {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<FrameRequest>(0);
         let join = std::thread::Builder::new()
             .name("deskdive-wgc".into())
@@ -526,7 +615,13 @@ impl FrameWorker {
                     let result = if read.epoch() != request.epoch {
                         Err(DesktopError::Cancelled)
                     } else {
-                        let result = clean_frame(&mut cache, request.bounds, request.output, &read);
+                        let result = clean_frame(
+                            &mut cache,
+                            request.bounds,
+                            request.output,
+                            &read,
+                            diagnostic,
+                        );
                         cache.flush();
                         result
                     };
@@ -558,7 +653,7 @@ impl Win32Desktop {
     ) -> Result<RgbaImage, DesktopError> {
         let worker = self
             .worker
-            .get_or_init(|| FrameWorker::new(Arc::clone(&self.captures)))
+            .get_or_init(|| FrameWorker::new(Arc::clone(&self.captures), self.diagnostic_capture))
             .as_ref()
             .map_err(|e| DesktopError::Unavailable(e.to_string()))?;
         let (reply, receiver) = std::sync::mpsc::sync_channel(1);
@@ -583,6 +678,7 @@ fn clean_frame(
     bounds: Rect,
     output: (u32, u32),
     read: &capture::Read<'_>,
+    diagnostic: bool,
 ) -> Result<RgbaImage, DesktopError> {
     let _pixels = PhysicalPixels::enter().map_err(backend)?;
     let guard = reserve_clean_capture().map_err(|e| DesktopError::Unavailable(e.to_string()))?;
@@ -610,7 +706,9 @@ fn clean_frame(
         revision,
         wgc_display,
     };
-    coverage.check()?;
+    coverage
+        .check()
+        .map_err(|r| coverage_error(r, "before_frame", diagnostic))?;
     let frame = match source {
         Some(capture) => capture
             .observe(&guard, output, Some(read))
@@ -618,7 +716,9 @@ fn clean_frame(
             .map_err(unavailable)?,
         None => Dib::capture(bounds).map_err(backend)?,
     };
-    coverage.check()?;
+    coverage
+        .check()
+        .map_err(|r| coverage_error(r, "after_frame", diagnostic))?;
     if enumerate_topology()?.1 != revision {
         return Err(DesktopError::Unavailable(
             "Display changed during capture".into(),
@@ -938,7 +1038,7 @@ impl Driver for Win32Desktop {
 #[test]
 fn capture_worker_rejects_requests_retired_before_dispatch() {
     let captures = Arc::new(capture::Captures::default());
-    let worker = FrameWorker::new(Arc::clone(&captures)).unwrap();
+    let worker = FrameWorker::new(Arc::clone(&captures), false).unwrap();
     let stale = captures.begin();
     captures.retire();
     let (reply, rx) = std::sync::mpsc::sync_channel(1);

@@ -47,7 +47,17 @@ UAC can switch to a secure desktop that DeskDive cannot observe. Handle that pro
 
 ## Capture exclusion and Hide fallback
 
-If an attached action reports `input_unavailable` and observation also fails, check the Owner's local log with `--log off,desktop=debug`. A `capture_coverage` event means DeskDive refused a frame. The reason distinguishes a protected edit field (`protected_entry`), an overlapping protected window (`protected_overlap`), unknown bounds (`protected_bounds_unknown`), missing HUD exclusion proof (`hud_proof_unavailable`) and failed window enumeration (`window_enumeration_failed`). The event omits window names, IDs and coordinates. A failed capture alone says nothing about whether the browser could take focus.
+If `doctor --json` reports `Windows capture refused`, check the Desktop detail and the suggested next step. `before_frame` means the coverage check stopped the read. `after_frame` means DeskDive discarded a frame after the second check. Headless mode still checks for protected content.
+
+| Reason | What to check |
+| --- | --- |
+| `protected_entry` | Move focus away from the protected field. |
+| `protected_overlap` | Minimize protected windows on the selected display. Keep their protection enabled. |
+| `protected_bounds_unknown` | Windows could not establish a protected window's bounds. Retry once the desktop settles. |
+| `hud_proof_unavailable` | DeskDive could not verify HUD exclusion for this display setup. |
+| `window_enumeration_failed` | Windows could not enumerate visible windows. Verify the interactive session. |
+
+For an attached session, start the Owner with `--log off,desktop=debug` and look for `capture_coverage`. The local diagnostic includes a nonzero Win32 error code when the HUD affinity query or window enumeration fails with one. An intentional stop on a protected window has no API error code. The event omits names, window IDs and coordinates. The normal session error stays generic.
 
 - DeskDive uses Windows Graphics Capture (WGC) for supported single displays. If D3D11 does not support the requested output size, DeskDive resizes the same frame on the CPU. Multi-display captures, basic virtual adapters and systems without WGC use GDI. DeskDive rejects the frame if it cannot verify HUD exclusion.
 - When Windows display affinity (`SetWindowDisplayAffinity` / `GetWindowDisplayAffinity`) is effective, optional `[ui] share_annotations = true` allows sharing only the separate non-interactive passive annotation layer. Pill, Panel, Canvas, Confirm, review previews, and `REC` remain strictly excluded.

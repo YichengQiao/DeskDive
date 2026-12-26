@@ -389,7 +389,7 @@ fn input_checks(
     report: &mut Report,
     caps: Capabilities,
     monitor_live: bool,
-    captured: bool,
+    capture_error: Option<&str>,
     xwayland: bool,
 ) {
     let fix = if xwayland {
@@ -410,6 +410,7 @@ fn input_checks(
         },
         fix,
     );
+    let mut supervised_fix = fix;
     let blocked = if !caps.input_injection {
         Some("input injection unavailable")
     } else if !caps.physical_input_monitoring || !monitor_live {
@@ -419,7 +420,8 @@ fn input_checks(
         .is_none_or(|proof| proof.relinquishment_bound > Duration::from_millis(100))
     {
         Some("physical takeover within 100 ms unverified")
-    } else if !caps.capture || !captured {
+    } else if !caps.capture || capture_error.is_some() {
+        supervised_fix = capture_error.and_then(windows_capture_fix).unwrap_or(fix);
         Some("desktop capture unavailable")
     } else {
         None
@@ -429,7 +431,12 @@ fn input_checks(
     } else {
         "ready"
     };
-    supervised_actions(report, blocked.is_none(), blocked.unwrap_or(ready), fix);
+    supervised_actions(
+        report,
+        blocked.is_none(),
+        blocked.unwrap_or(ready),
+        supervised_fix,
+    );
 }
 
 #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -753,7 +760,13 @@ async fn display(
         let xwayland_server = extensions(report, display);
         (desktop, xwayland, xwayland || xwayland_server)
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    let (desktop, xwayland, xwayland_server) = {
+        let desktop: std::sync::Arc<dyn deskdive::desktop::DesktopBackend> =
+            std::sync::Arc::new(deskdive::desktop::Win32Desktop::for_diagnostics()?);
+        (desktop, false, false)
+    };
+    #[cfg(not(any(target_os = "linux", windows)))]
     let (desktop, xwayland, xwayland_server) =
         (deskdive::desktop::platform_desktop()?, false, false);
     desktop.configure_exclusions(exclusions)?;
@@ -779,7 +792,8 @@ async fn display(
         DISPLAY_FIX,
     );
     let observation = desktop.observe(request.clone()).await;
-    input_checks(report, caps, monitoring, observation.is_ok(), xwayland);
+    let capture_error = observation.as_ref().err().map(ToString::to_string);
+    input_checks(report, caps, monitoring, capture_error.as_deref(), xwayland);
     let obs = observation?;
     x11_image(report, xwayland_server, &obs.frame);
     for m in &obs.monitors {
@@ -1044,8 +1058,32 @@ pub(crate) async fn models(
     Ok(())
 }
 
+fn windows_capture_fix(message: &str) -> Option<&'static str> {
+    let reason = message.strip_prefix("Desktop unavailable: Windows capture refused (")?;
+    Some(match reason.split_once(',').map(|(kind, _)| kind) {
+        Some("protected_entry") => {
+            "Move focus out of the protected field, then rerun deskdive doctor"
+        }
+        Some("protected_overlap") => {
+            "Minimize protected windows on the selected display, then rerun deskdive doctor"
+        }
+        Some("protected_bounds_unknown") => {
+            "Windows could not verify a protected window's bounds. Retry deskdive doctor after the desktop settles"
+        }
+        Some("hud_proof_unavailable") => {
+            "Check HUD exclusion on the current display setup, then rerun deskdive doctor"
+        }
+        Some("window_enumeration_failed") => {
+            "Windows could not verify visible windows. Retry deskdive doctor in the interactive session"
+        }
+        _ => return None,
+    })
+}
+
 fn desktop_error_fix(message: &str) -> &'static str {
-    if message.contains("GNOME XWayland") || message.contains("--session wayland") {
+    if let Some(fix) = windows_capture_fix(message) {
+        fix
+    } else if message.contains("GNOME XWayland") || message.contains("--session wayland") {
         WAYLAND_FIX
     } else {
         DISPLAY_FIX
@@ -1286,7 +1324,13 @@ mod tests {
                 capture: true,
                 ..Default::default()
             };
-            input_checks(&mut report, caps, live, capture, false);
+            input_checks(
+                &mut report,
+                caps,
+                live,
+                (!capture).then_some("display vanished"),
+                false,
+            );
             let checks = serde_json::to_value(&report.0).unwrap();
             assert_eq!(checks[0]["name"], "Input injection");
             assert_eq!(checks[0]["ok"], raw);
@@ -1300,6 +1344,42 @@ mod tests {
             );
             assert_eq!(report.0[1].name.render(catalog), "Supervised actions");
             assert_eq!(report.0[1].detail.render(catalog) == "ready", ready);
+        }
+    }
+
+    #[test]
+    fn coverage_refusals_have_one_actionable_fix_across_both_checks() {
+        use super::{Capabilities, Duration, Report, input_checks};
+        use deskdive::desktop::{InterventionCapability, InterventionSource};
+        let caps = Capabilities {
+            input_injection: true,
+            physical_input_monitoring: true,
+            intervention: Some(InterventionCapability {
+                source: InterventionSource::XInput2,
+                relinquishment_bound: Duration::from_millis(100),
+            }),
+            capture: true,
+            ..Default::default()
+        };
+        for (reason, hint) in [
+            ("protected_entry", "focus"),
+            ("protected_overlap", "Minimize"),
+            ("protected_bounds_unknown", "bounds"),
+            ("hud_proof_unavailable", "HUD"),
+            ("window_enumeration_failed", "interactive session"),
+        ] {
+            let message =
+                format!("Desktop unavailable: Windows capture refused ({reason}, after_frame)");
+            let fix = desktop_error_fix(&message);
+            assert!(fix.contains(hint) && !fix.contains("--headless"));
+            let mut report = Report::default();
+            input_checks(&mut report, caps, true, Some(&message), false);
+            assert!(report.0[0].ok);
+            assert!(!report.0[1].ok);
+            assert_eq!(report.0[1].fix.as_deref(), Some(fix));
+            let mut other = Report::default();
+            input_checks(&mut other, caps, false, Some(&message), false);
+            assert_eq!(other.0[1].fix.as_deref(), Some(DISPLAY_FIX));
         }
     }
 
