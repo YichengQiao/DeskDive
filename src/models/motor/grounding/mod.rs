@@ -280,7 +280,19 @@ fn parse(
             }
         })
         .transpose()?;
-    let space = coordinate_space(reply, default_space)?.unwrap_or(DEFAULT_SPACE);
+    let declared = coordinate_space(reply, default_space)?;
+    // The default prompt asks for integers. Treating an unlabelled fraction
+    // such as 0.5 as half a thousandth can silently target the top left.
+    if declared.is_none()
+        && point
+            .iter()
+            .flatten()
+            .chain(bounds.iter().flatten())
+            .any(|n| n.fract() != 0.)
+    {
+        return Err(invalid());
+    }
+    let space = declared.unwrap_or(DEFAULT_SPACE);
     let normalize = |x, y| -> Result<NormPoint, ModelError> {
         Ok(NormPoint {
             x: space.normalize_axis(x, size.0, crop.0, screen.width)?,
@@ -527,6 +539,36 @@ mod tests {
             );
             assert!(prompt.contains(&format!(r#""space":"{space}""#)));
         }
+    }
+
+    #[test]
+    fn implicit_norm1000_rejects_fractions_without_guessing_normalized_units() {
+        let screen = Rect {
+            x: -2560,
+            y: 50,
+            width: 2560,
+            height: 1440,
+        };
+        let decode =
+            |reply: Value, configured| parse(&reply, (1280, 720), (2560, 1440), screen, configured);
+        for reply in [
+            json!({"point":[0.5,0.25]}),
+            json!({"x":500,"y":0.25}),
+            json!({"bbox":[0,0,0.5,1]}),
+            json!({"point":[500,500],"bounds":{"x":0,"y":0,"width":1,"height":0.5}}),
+        ] {
+            assert!(matches!(decode(reply, None), Err(ModelError::Protocol(_))));
+        }
+        for (reply, configured) in [
+            (json!({"point":[0.5,0.25],"space":"normalized"}), None),
+            (json!({"point":[0.5,0.25]}), Some(Space::Normalized)),
+            (json!({"point":[500.0,250.0]}), None),
+        ] {
+            let (point, _) = decode(reply, configured).unwrap().unwrap();
+            assert_eq!(point, NormPoint { x: 0.5, y: 0.25 });
+        }
+        let (point, _) = decode(json!({"point":[1,1]}), None).unwrap().unwrap();
+        assert_eq!(point, NormPoint { x: 0.001, y: 0.001 });
     }
 
     #[tokio::test]

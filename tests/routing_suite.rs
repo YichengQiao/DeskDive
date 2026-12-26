@@ -3149,7 +3149,7 @@ async fn every_role_settles_into_the_same_session_before_the_next_attempt() {
                 serde_json::json!({"choices":[{"message":{"content":"hello"}}]}),
             ),
             ("chat/completions", serde_json::json!({"verdict":"ignore"})),
-            ("chat/completions", serde_json::json!({"point":[0.25,0.5]})),
+            ("chat/completions", serde_json::json!({"point":[250,500]})),
             (
                 "chat/completions",
                 serde_json::json!({"verdict":"confirmed","reason":"Done"}),

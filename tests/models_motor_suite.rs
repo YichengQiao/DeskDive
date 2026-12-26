@@ -1516,7 +1516,7 @@ async fn identical_crops_keep_swapped_candidates_uncached_in_provider_order() {
 
 #[tokio::test]
 async fn grounding_reserves_only_cache_misses_and_respects_cancellation_budget() {
-    let (url, requests) = fixture::http(vec![json!({"point":[0.2,0.4]})]).await;
+    let (url, requests) = fixture::http(vec![json!({"point":[200,400]})]).await;
     let model = motor::build(&profile("openai-grounding", Some(url)), None).unwrap();
     let mut context = ctx();
     let run = |query: &str, context| {
@@ -1528,9 +1528,17 @@ async fn grounding_reserves_only_cache_misses_and_respects_cancellation_budget()
             )
             .try_collect::<Vec<_>>()
     };
-    run("Save", context.clone()).await.unwrap();
+    let events = run("Save", context.clone()).await.unwrap();
+    assert_eq!(
+        events[0],
+        MotorEvent::Target {
+            observation_id: 3,
+            point: NormPoint { x: 0.2, y: 0.4 },
+            bounds: None,
+        }
+    );
     context.budget = Some(deskdive::models::BudgetGuard::new(|| true));
-    run("Save", context.clone()).await.unwrap();
+    assert_eq!(run("Save", context.clone()).await.unwrap(), events);
     assert!(matches!(
         run("Print", context).await,
         Err(ModelError::Unavailable(_))
