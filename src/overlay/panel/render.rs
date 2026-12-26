@@ -14,23 +14,22 @@ use crate::{
         foreground::target_key,
         render::{
             ACCENT as VERMILION, AMBER as PAUSE, DANGER_BG, DANGER_INK as ACTION_INK, DANGER_RIM,
-            INK, MUTED as SECONDARY, OrbTone, SKY_ACCENT, draw_buffer, draw_cloud_medallion,
-            draw_ready_emblem, face, fill, rounded, stroke,
+            INK, MUTED as SECONDARY, OrbTone, PLUM_INK, VIOLET_ACCENT, draw_buffer,
+            draw_cloud_medallion, draw_ready_emblem, face, fill, rounded, stroke,
         },
     },
     recording::{RecordingErrorCode, RecordingState, RecordingStatus},
 };
 
-const SKY_NAVY: Color = Color::rgb(10, 22, 71);
-const TILE_BG: Color = Color::rgba(255, 255, 255, 198);
-const TILE_RIM: Color = Color::rgba(130, 168, 228, 126);
-const FOOTER_BG: Color = Color::rgba(255, 255, 255, 148);
-const FOOTER_RIM: Color = Color::rgba(142, 174, 226, 98);
-const SELECTED_BG: Color = Color::rgba(56, 189, 248, 42);
-const SELECTED_RIM: Color = Color::rgba(56, 156, 250, 118);
-const HOVER_BG: Color = Color::rgba(20, 114, 235, 22);
-const DIVIDER_INK: Color = Color::rgba(128, 160, 212, 72);
-const SCROLL_THUMB: Color = Color::rgba(100, 116, 139, 136);
+const TILE_BG: Color = Color::rgba(255, 255, 255, 204);
+const TILE_RIM: Color = Color::rgba(164, 136, 232, 128);
+const FOOTER_BG: Color = Color::rgba(255, 255, 255, 154);
+const FOOTER_RIM: Color = Color::rgba(170, 144, 232, 102);
+const SELECTED_BG: Color = Color::rgba(139, 92, 246, 38);
+const SELECTED_RIM: Color = Color::rgba(124, 58, 237, 124);
+const HOVER_BG: Color = Color::rgba(124, 58, 237, 24);
+const DIVIDER_INK: Color = Color::rgba(156, 134, 214, 76);
+const SCROLL_THUMB: Color = Color::rgba(116, 100, 152, 136);
 
 impl WatchStatus {
     pub(crate) fn ui_state(&self) -> Option<MsgKey> {
@@ -1024,9 +1023,9 @@ impl Symbol {
                 }
             }
             Self::Status(SessionState::Listening) => {
-                draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Sky);
+                draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Violet);
                 for (dx, h) in [(-2.8_f32, 1.8), (0., 3.6), (2.8, 1.8)] {
-                    line(dst, &[(8. + dx, 8. - h), (8. + dx, 8. + h)], SKY_NAVY, 1.6);
+                    line(dst, &[(8. + dx, 8. - h), (8. + dx, 8. + h)], PLUM_INK, 1.6);
                 }
             }
             Self::Status(SessionState::Running) => {
@@ -1040,7 +1039,7 @@ impl Symbol {
                 fill(dst, &circle(2.6), SECONDARY);
             }
             Self::Status(_) => {
-                draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Sky);
+                draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Violet);
                 draw_ready_emblem(dst, cx, cy, 8.2 * s, s);
             }
             Self::Stop => {
@@ -1061,23 +1060,23 @@ impl Symbol {
             Self::Resume => line(
                 dst,
                 &[(4., 2.), (13., 8.), (4., 14.), (4., 2.)],
-                SKY_NAVY,
+                PLUM_INK,
                 1.8,
             ),
             Self::Forward => line(dst, &[(6., 4.), (10., 8.), (6., 12.)], SECONDARY, 1.6),
             Self::Back => line(dst, &[(10., 4.), (6., 8.), (10., 12.)], SECONDARY, 1.6),
-            Self::Check => line(dst, &[(2., 8.), (6., 12.), (14., 4.)], SKY_ACCENT, 2.2),
+            Self::Check => line(dst, &[(2., 8.), (6., 12.), (14., 4.)], VIOLET_ACCENT, 2.2),
             Self::Mic(muted) => {
-                line(dst, &[(8., 3.), (8., 7.)], SKY_NAVY, 3.8);
+                line(dst, &[(8., 3.), (8., 7.)], PLUM_INK, 3.8);
                 line(
                     dst,
                     &[(3., 7.), (4., 10.), (8., 12.), (12., 10.), (13., 7.)],
-                    SKY_NAVY,
+                    PLUM_INK,
                     1.6,
                 );
-                line(dst, &[(8., 12.), (8., 15.)], SKY_NAVY, 1.6);
+                line(dst, &[(8., 12.), (8., 15.)], PLUM_INK, 1.6);
                 if muted {
-                    line(dst, &[(2., 2.), (14., 14.)], Color::rgb(248, 251, 255), 3.8);
+                    line(dst, &[(2., 2.), (14., 14.)], Color::rgb(250, 246, 255), 3.8);
                     line(dst, &[(2., 2.), (14., 14.)], ACTION_INK, 1.6);
                 }
             }

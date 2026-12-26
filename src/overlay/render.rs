@@ -14,32 +14,32 @@ use tiny_skia::{
 use super::*;
 use crate::i18n::{I18nCatalog, MsgKey};
 
-// Frosted sky-glass HUD palette (light translucent porcelain + deep navy ink + Skydive sky aura).
-pub(super) const INK: Color = Color::rgb(15, 23, 42);
-pub(super) const MUTED: Color = Color::rgb(71, 85, 105);
+// Frosted lavender-violet glass HUD palette (translucent lilac porcelain + deep plum ink + Skydive violet aura).
+pub(super) const INK: Color = Color::rgb(26, 18, 48);
+pub(super) const MUTED: Color = Color::rgb(96, 84, 126);
 pub(super) const ACCENT: Color = Color::rgb(217, 78, 40);
 pub(super) const DANGER_INK: Color = Color::rgb(173, 46, 17);
 pub(super) const DANGER_BG: Color = Color::rgba(217, 78, 40, 26);
 pub(super) const DANGER_RIM: Color = Color::rgba(217, 78, 40, 88);
 const GLASS_GLOW: Color = Color::rgb(125, 211, 252);
-const GLASS_LINE: Color = Color::rgb(240, 249, 255);
-const SOFT_SHADOW: Color = Color::rgb(15, 23, 42);
-const SURFACE_CHIP: Color = Color::rgba(244, 249, 255, 246);
-const CHIP_RIM: Color = Color::rgb(142, 176, 232);
+const GLASS_LINE: Color = Color::rgb(245, 240, 255);
+const SOFT_SHADOW: Color = Color::rgb(24, 14, 48);
+const SURFACE_CHIP: Color = Color::rgba(250, 246, 255, 246);
+const CHIP_RIM: Color = Color::rgb(174, 148, 234);
 const COAL: Color = Color::rgb(20, 21, 24);
 const CANVAS_STROKE: Color = Color::rgb(244, 241, 234);
 pub(super) const AMBER: Color = Color::rgb(166, 72, 6);
 const LIVE_AMBER_BG: Color = Color::rgb(245, 183, 49);
-const SKY_NAVY: Color = Color::rgb(10, 22, 71);
-pub(super) const SKY_ACCENT: Color = Color::rgb(20, 114, 235);
-const EDITOR_MARK: Color = Color::rgb(14, 152, 252);
-const EDITOR_CARET: Color = Color::rgb(22, 98, 228);
-const CARD_BODY: Color = Color::rgb(245, 249, 255);
-const CANCEL_BG: Color = Color::rgb(227, 236, 249);
-const CANCEL_RIM: Color = Color::rgb(189, 209, 236);
-const ACTION_CHIP_BG: Color = Color::rgba(255, 255, 255, 195);
-const ACTION_CHIP_RIM: Color = Color::rgba(130, 168, 228, 128);
-const SCROLL_THUMB: Color = Color::rgba(100, 116, 139, 136);
+pub(super) const PLUM_INK: Color = Color::rgb(38, 16, 86);
+pub(super) const VIOLET_ACCENT: Color = Color::rgb(124, 58, 237);
+const EDITOR_MARK: Color = Color::rgb(147, 88, 252);
+const EDITOR_CARET: Color = Color::rgb(124, 58, 237);
+const CARD_BODY: Color = Color::rgb(248, 244, 255);
+const CANCEL_BG: Color = Color::rgb(237, 231, 250);
+const CANCEL_RIM: Color = Color::rgb(206, 194, 236);
+const ACTION_CHIP_BG: Color = Color::rgba(255, 255, 255, 202);
+const ACTION_CHIP_RIM: Color = Color::rgba(162, 134, 232, 132);
+const SCROLL_THUMB: Color = Color::rgba(116, 100, 152, 136);
 
 // Font discovery scans the whole system. Share that immutable inventory
 // between offscreen previews and the owner, keeping shaping caches local.
@@ -78,7 +78,7 @@ fn line_path(a: (f32, f32), b: (f32, f32)) -> Option<Path> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum OrbTone {
-    Sky,
+    Violet,
     Running,
     Paused,
     Muted,
@@ -126,24 +126,24 @@ pub(super) fn draw_cloud_medallion(
         return;
     };
     let (rim_color, bloom_bg, core_stops) = match tone {
-        OrbTone::Sky => (
-            Color::rgba(114, 152, 226, 184),
-            Color::rgb(248, 252, 255),
+        OrbTone::Violet => (
+            Color::rgba(154, 118, 236, 188),
+            Color::rgb(252, 249, 255),
             [
-                GradientStop::new(0.0, sk_color(116, 232, 255, 255)),
-                GradientStop::new(0.45, sk_color(48, 178, 255, 248)),
-                GradientStop::new(0.80, sk_color(64, 108, 244, 235)),
-                GradientStop::new(1.0, sk_color(168, 220, 255, 65)),
+                GradientStop::new(0.0, sk_color(226, 184, 255, 255)),
+                GradientStop::new(0.45, sk_color(166, 104, 255, 248)),
+                GradientStop::new(0.80, sk_color(112, 64, 238, 238)),
+                GradientStop::new(1.0, sk_color(210, 178, 255, 65)),
             ],
         ),
         OrbTone::Running => (
-            Color::rgba(102, 146, 230, 190),
-            Color::rgb(247, 251, 255),
+            Color::rgba(142, 104, 234, 194),
+            Color::rgb(251, 248, 255),
             [
-                GradientStop::new(0.0, sk_color(98, 226, 255, 255)),
-                GradientStop::new(0.46, sk_color(42, 168, 255, 248)),
-                GradientStop::new(0.82, sk_color(58, 102, 240, 235)),
-                GradientStop::new(1.0, sk_color(168, 220, 255, 65)),
+                GradientStop::new(0.0, sk_color(212, 168, 255, 255)),
+                GradientStop::new(0.46, sk_color(148, 86, 252, 248)),
+                GradientStop::new(0.82, sk_color(100, 54, 234, 238)),
+                GradientStop::new(1.0, sk_color(206, 172, 255, 65)),
             ],
         ),
         OrbTone::Paused => (
@@ -157,31 +157,31 @@ pub(super) fn draw_cloud_medallion(
             ],
         ),
         OrbTone::Muted => (
-            Color::rgba(148, 166, 194, 172),
-            Color::rgb(247, 250, 254),
+            Color::rgba(166, 154, 196, 172),
+            Color::rgb(249, 247, 254),
             [
-                GradientStop::new(0.0, sk_color(224, 234, 248, 255)),
-                GradientStop::new(0.60, sk_color(196, 210, 230, 230)),
-                GradientStop::new(0.90, sk_color(164, 182, 206, 190)),
-                GradientStop::new(1.0, sk_color(224, 234, 248, 40)),
+                GradientStop::new(0.0, sk_color(234, 228, 248, 255)),
+                GradientStop::new(0.60, sk_color(210, 200, 232, 230)),
+                GradientStop::new(0.90, sk_color(182, 170, 210, 190)),
+                GradientStop::new(1.0, sk_color(234, 228, 248, 40)),
             ],
         ),
         OrbTone::Stopped => (
-            Color::rgba(160, 174, 194, 168),
-            Color::rgb(247, 249, 253),
+            Color::rgba(174, 162, 200, 168),
+            Color::rgb(249, 247, 253),
             [
-                GradientStop::new(0.0, sk_color(232, 238, 246, 255)),
-                GradientStop::new(0.65, sk_color(206, 216, 230, 225)),
-                GradientStop::new(0.92, sk_color(182, 194, 212, 180)),
-                GradientStop::new(1.0, sk_color(232, 238, 246, 30)),
+                GradientStop::new(0.0, sk_color(238, 234, 248, 255)),
+                GradientStop::new(0.65, sk_color(216, 208, 234, 225)),
+                GradientStop::new(0.92, sk_color(194, 184, 216, 180)),
+                GradientStop::new(1.0, sk_color(238, 234, 248, 30)),
             ],
         ),
     };
 
-    // Soft bright white cloud shell + delicate periwinkle rim.
+    // Soft bright white cloud shell + delicate lavender rim.
     fill(pixels, &outer, bloom_bg);
 
-    // Radiant inner sky-to-cobalt core inset so the bright frosty white cloud edge glows cleanly.
+    // Radiant inner lilac-to-violet core inset so the bright frosty white cloud edge glows cleanly.
     if let Some(core_path) = cloud_path(cx, cy, radius * 0.85)
         && let Some(shader) = RadialGradient::new(
             Point::from_xy(cx + radius * 0.14, cy - radius * 0.16),
@@ -211,7 +211,7 @@ pub(super) fn draw_cloud_medallion(
     stroke(pixels, &outer, rim_color, (0.85 * s).max(0.85));
 }
 
-/// Draw the deep midnight-navy rounded geometric dive/cursor emblem inside the cloud medallion.
+/// Draw the deep plum-indigo rounded geometric dive/cursor emblem inside the cloud medallion.
 pub(super) fn draw_ready_emblem(pixels: &mut Pixmap, cx: f32, cy: f32, r: f32, s: f32) {
     let mut pb = PathBuilder::new();
     pb.move_to(cx - r * 0.25, cy - r * 0.30);
@@ -220,8 +220,8 @@ pub(super) fn draw_ready_emblem(pixels: &mut Pixmap, cx: f32, cy: f32, r: f32, s
     pb.line_to(cx - r * 0.09, cy + r * 0.36);
     pb.close();
     if let Some(path) = pb.finish() {
-        fill(pixels, &path, SKY_NAVY);
-        stroke(pixels, &path, SKY_NAVY, (1.7 * s).max(1.3));
+        fill(pixels, &path, PLUM_INK);
+        stroke(pixels, &path, PLUM_INK, (1.7 * s).max(1.3));
     }
 }
 
@@ -244,9 +244,9 @@ fn fill_shell_interior(
         Point::from_xy(0., 0.),
         Point::from_xy(0., height as f32),
         vec![
-            GradientStop::new(0.0, sk_color(250, 253, 255, opacity)),
-            GradientStop::new(0.45, sk_color(240, 247, 255, opacity)),
-            GradientStop::new(1.0, sk_color(226, 238, 253, opacity)),
+            GradientStop::new(0.0, sk_color(253, 251, 255, opacity)),
+            GradientStop::new(0.45, sk_color(246, 241, 255, opacity)),
+            GradientStop::new(1.0, sk_color(236, 226, 254, opacity)),
         ],
         SpreadMode::Pad,
         Transform::identity(),
@@ -271,7 +271,7 @@ fn fill_shell_interior(
         );
     }
 
-    // Subtle Skydive atmospheric glow composited with SourceAtop so interior alpha stays exact.
+    // Subtle violet atmospheric glow composited with SourceAtop so interior alpha stays exact.
     if let Some((gx, gy, gr)) = ambient_orb
         && let Some(shader) = RadialGradient::new(
             Point::from_xy(gx, gy),
@@ -279,9 +279,9 @@ fn fill_shell_interior(
             Point::from_xy(gx, gy),
             gr,
             vec![
-                GradientStop::new(0.0, sk_color(84, 198, 255, 42)),
-                GradientStop::new(0.55, sk_color(96, 165, 250, 16)),
-                GradientStop::new(1.0, sk_color(96, 165, 250, 0)),
+                GradientStop::new(0.0, sk_color(176, 124, 255, 44)),
+                GradientStop::new(0.55, sk_color(148, 108, 252, 18)),
+                GradientStop::new(1.0, sk_color(148, 108, 252, 0)),
             ],
             SpreadMode::Pad,
             Transform::identity(),
@@ -307,7 +307,7 @@ fn fill_shell_interior(
         Point::from_xy(0., 0.),
         Point::from_xy(0., (height as f32).min(64. * s)),
         vec![
-            GradientStop::new(0.0, sk_color(255, 255, 255, 215)),
+            GradientStop::new(0.0, sk_color(255, 255, 255, 220)),
             GradientStop::new(0.45, sk_color(255, 255, 255, 95)),
             GradientStop::new(1.0, sk_color(255, 255, 255, 24)),
         ],
@@ -339,9 +339,9 @@ fn draw_shell_rim(pixels: &mut Pixmap, outer: &Path, inner: &Path, height: u32) 
         Point::from_xy(0., 0.),
         Point::from_xy(0., height as f32),
         vec![
-            GradientStop::new(0.0, sk_color(172, 200, 244, 255)),
-            GradientStop::new(0.5, sk_color(148, 180, 232, 255)),
-            GradientStop::new(1.0, sk_color(126, 162, 222, 255)),
+            GradientStop::new(0.0, sk_color(204, 184, 248, 255)),
+            GradientStop::new(0.5, sk_color(178, 152, 238, 255)),
+            GradientStop::new(1.0, sk_color(154, 124, 226, 255)),
         ],
         SpreadMode::Pad,
         Transform::identity(),
@@ -1444,8 +1444,8 @@ impl Renderer {
                         (r.y + r.height as i32) as f32,
                     ),
                     vec![
-                        GradientStop::new(0.0, sk_color(38, 126, 248, 255)),
-                        GradientStop::new(1.0, sk_color(20, 78, 214, 255)),
+                        GradientStop::new(0.0, sk_color(139, 92, 246, 255)),
+                        GradientStop::new(1.0, sk_color(109, 40, 217, 255)),
                     ],
                     SpreadMode::Pad,
                     Transform::identity(),
@@ -1457,7 +1457,7 @@ impl Renderer {
                     };
                     p.fill_path(&path, &grad, FillRule::Winding, Transform::identity(), None);
                 } else {
-                    fill(&mut p, &path, SKY_ACCENT);
+                    fill(&mut p, &path, VIOLET_ACCENT);
                 }
                 stroke(
                     &mut p,
@@ -1513,14 +1513,14 @@ impl Renderer {
             };
             if let Some(r) = layout.editor {
                 if *state == PillState::Editing {
-                    draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Sky);
-                    pencil(&mut p, x, y, 0.82, SKY_NAVY);
+                    draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Violet);
+                    pencil(&mut p, x, y, 0.82, PLUM_INK);
                     if let Some(well) = rounded(r, (r.height as f32 * 0.42).min(12. * s)) {
-                        fill(&mut p, &well, Color::rgba(255, 255, 255, 224));
+                        fill(&mut p, &well, Color::rgba(255, 255, 255, 232));
                         stroke(
                             &mut p,
                             &well,
-                            Color::rgba(56, 156, 250, 175),
+                            Color::rgba(139, 92, 246, 182),
                             (1.15 * s).max(1.),
                         );
                     }
@@ -1539,7 +1539,7 @@ impl Renderer {
                         r.x as f32 + r.width as f32 / 2.,
                         center,
                         0.92,
-                        SKY_NAVY,
+                        PLUM_INK,
                     );
                 }
             }
@@ -1558,34 +1558,34 @@ impl Renderer {
                         &mut p,
                         (x, y + 3.2 * s * k),
                         (x, y + 5.4 * s * k),
-                        SKY_NAVY,
+                        PLUM_INK,
                         1.5 * k,
                     );
                     segment(
                         &mut p,
                         (x - 4.8 * s * k, y - 4.8 * s * k),
                         (x + 4.8 * s * k, y + 4.8 * s * k),
-                        Color::rgb(236, 243, 252),
+                        Color::rgb(245, 240, 252),
                         3.4 * k,
                     );
                     segment(
                         &mut p,
                         (x - 4.8 * s * k, y - 4.8 * s * k),
                         (x + 4.8 * s * k, y + 4.8 * s * k),
-                        SKY_NAVY,
+                        PLUM_INK,
                         1.5 * k,
                     );
                     StatusMicMuted
                 }
                 PillState::Listening => {
-                    draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Sky);
+                    draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Violet);
                     let k = orb_r / (11.8 * s);
                     for dx in [-4.0_f32, 0., 4.0] {
                         let h = if dx == 0. { 4.8 } else { 2.5 } * k;
                         let color = if dx == 0. && voice.is_some() {
                             ACCENT
                         } else {
-                            SKY_NAVY
+                            PLUM_INK
                         };
                         segment(
                             &mut p,
@@ -1619,8 +1619,8 @@ impl Renderer {
                         triangle.line_to(cx - 3.6 * s, y + 5.2 * s);
                         triangle.close();
                         if let Some(tri) = triangle.finish() {
-                            fill(&mut p, &tri, SKY_NAVY);
-                            stroke(&mut p, &tri, SKY_NAVY, (1. * s).max(0.8));
+                            fill(&mut p, &tri, PLUM_INK);
+                            stroke(&mut p, &tri, PLUM_INK, (1. * s).max(0.8));
                         }
                     }
                     StatusPausedShort
@@ -1657,7 +1657,7 @@ impl Renderer {
                         }
                         StatusStopped
                     } else {
-                        draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Sky);
+                        draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Violet);
                         draw_ready_emblem(&mut p, x, y, orb_r, s);
                         StatusReady
                     }
@@ -2410,7 +2410,7 @@ mod tests {
     }
 
     #[test]
-    fn frosted_sky_pill_uses_light_shell_dark_ink_and_sky_medallion() {
+    fn frosted_violet_pill_uses_light_shell_dark_ink_and_violet_medallion() {
         let mut renderer = Renderer::new();
         let host = Rect {
             x: 0,
@@ -2433,21 +2433,21 @@ mod tests {
         assert_eq!(pill.pixel(pill.width() / 2, 0).unwrap().alpha(), 255);
         let body = pill.pixel(pill.width() / 2, 4).unwrap();
         assert_eq!(body.alpha(), 240);
-        assert!(body.red() > 190 && body.green() > 200 && body.blue() > 215);
-        // Skydive sky-blue glow exists inside the left cloud medallion region.
-        let has_sky_aura = (8..34).any(|y| {
+        assert!(body.red() > 200 && body.green() > 195 && body.blue() > 215);
+        // Skydive-inspired violet glow exists inside the left cloud medallion region.
+        let has_violet_aura = (8..34).any(|y| {
             (8..34).any(|x| {
                 let c = pill.pixel(x, y).unwrap();
-                c.blue() > 200 && c.blue().saturating_sub(c.red()) > 50
+                c.blue() > 200 && c.red() > 100 && c.blue().saturating_sub(c.green()) > 45
             })
         });
-        assert!(has_sky_aura);
+        assert!(has_violet_aura);
         // Dark high-contrast ink exists in the status text region.
         let status = frame.layout.status;
         let has_dark_ink = (status.y as u32..status.y as u32 + status.height).any(|y| {
             (status.x as u32..status.x as u32 + status.width).any(|x| {
                 let c = pill.pixel(x, y).unwrap();
-                c.red() < 90 && c.green() < 90 && c.blue() < 110
+                c.red() < 95 && c.green() < 90 && c.blue() < 115
             })
         });
         assert!(has_dark_ink);
