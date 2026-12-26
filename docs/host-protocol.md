@@ -100,6 +100,31 @@ Standard execution applies the active review policy. Guide refuses workflows. Dr
 
 `checkpoints` accepts up to three strictly increasing, one-based step numbers before the final step. The example requests one checkpoint after the wait and a separate final image. Checkpoints are independent of `return_observation` and appear only on first delivery. Each JPEG has a limit of 786,432 bytes and a 100 ms encoding budget. At most four images travel in a reply. If the final image is unavailable, check `observation_error` and request a fresh observation. Do not repeat an action to recover an image. A lookup cannot replay or recapture them. Only a newly captured, delivered final image can become the next implicit target. Review, protected entry, exclusion, revocation and handoff suppress image delivery.
 
+#### When the next step depends on an image
+
+Checkpoints travel in the workflow reply. The client cannot inspect one and change the remaining steps while the workflow is running. For a visual decision, end the first workflow with `return_observation: true`, inspect the final image, then submit the chosen steps with a new request ID. For a closer look, use `desktop_observe` with `roi` and get a full observation again before the next workflow.
+
+`drag` and `inspect` are standalone actions. For example, after a full observation on a host with `desktop_post_v1` and `workflow_v1`, use these `desktop_act` arguments to drag once:
+
+```json
+{
+  "request_id": "43",
+  "action": {"drag": {"from": {"point": {"x": 0.2, "y": 0.3}}, "to": {"point": {"x": 0.7, "y": 0.6}}}},
+  "return_observation": true
+}
+```
+
+Check the returned image and foreground window before continuing. The next workflow establishes its own window pin. If the target is still at the drop point, the next `desktop_act` can use the delivered observation directly:
+
+```json
+{
+  "request_id": "44",
+  "workflow": {"steps": [{"click": {"target": {"point": {"x": 0.7, "y": 0.6}}}}]}
+}
+```
+
+If a workflow aborts, check `outcome.completed_steps` before deciding what to do next. Even the last action may have run before a pause. Refresh the observation instead of replaying the sequence.
+
 ### Post-action options
 
 `return_observation` defaults to false. MCP callers can request a fresh image for move, click, scroll, drag, text, key, an actuating block or a workflow. Wait-only requests, inspect, overlays, hold, release and semantic actions cannot request this image. After a crop, obtain a full observation before requesting an automatic image or a workflow. Use `desktop_observe` with `roi` for another crop.

@@ -4969,6 +4969,80 @@ async fn workflow_protected_entry_after_checkpoint_erases_private_payload_and_ke
 }
 
 #[tokio::test]
+async fn a_delivered_drag_image_can_start_the_next_workflow() {
+    use deskdive::desktop::WindowInfo;
+
+    for remote in [false, true] {
+        for deliver in [false, true] {
+            let desktop = Arc::new(FakeDesktop::new());
+            desktop.set_active_window(Some(WindowInfo {
+                id: "canvas".into(),
+                title: "Canvas".into(),
+                app: Some("Editor".into()),
+                editable: Some(false),
+                bounds: Some(Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1280,
+                    height: 720,
+                }),
+            }));
+            let io = Arc::new(Recorder::default());
+            let control = io.start_with(desktop.clone(), io.io.clone()).await;
+            let from = json!({"point":{"x":0.2,"y":0.3}});
+            let to = json!({"point":{"x":0.7,"y":0.6}});
+            let replies = exchange_on(
+                &control,
+                remote,
+                &[
+                    call(1, "desktop_observe", json!({"max_size":[160,90]})),
+                    call(
+                        2,
+                        "desktop_act",
+                        json!({
+                            "request_id":"43", "action":{"drag":{"from":from,"to":to}},
+                            "return_observation":deliver
+                        }),
+                    ),
+                    call(
+                        3,
+                        "desktop_act",
+                        json!({
+                            "request_id":"44", "workflow":{"steps":[{"click":{"target":to}}]}
+                        }),
+                    ),
+                ],
+            )
+            .await;
+            assert_eq!(replies[1]["result"]["isError"], false);
+            assert_eq!(
+                replies[1]["result"]["content"][1]["type"] == "image",
+                deliver
+            );
+            let next = &replies[2]["result"];
+            assert_eq!(next["isError"], !deliver, "{next}");
+            if deliver {
+                assert_eq!(next["structuredContent"]["outcome"]["status"], "completed");
+                assert!(matches!(
+                    desktop.recorded().as_slice(),
+                    [Primitive::Drag { .. }, Primitive::Click { .. }]
+                ));
+            } else {
+                assert_eq!(
+                    next["structuredContent"]["state"]["refused"],
+                    "stale_context"
+                );
+                assert!(matches!(
+                    desktop.recorded().as_slice(),
+                    [Primitive::Drag { .. }]
+                ));
+            }
+            control.stop().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn workflow_images_are_ordered_and_only_the_terminal_frame_binds_the_next_action() {
     for (checkpoints, terminal, expected) in [
         (json!([]), false, 0),
@@ -5028,6 +5102,10 @@ async fn workflow_images_are_ordered_and_only_the_terminal_frame_binds_the_next_
 #[tokio::test]
 async fn workflow_rejects_open_objects_and_ambiguous_arguments_before_dispatch() {
     let step = json!({"move":{"target":{"point":{"x":0.5,"y":0.5}}}});
+    let drag = json!({"drag":{
+        "from":{"point":{"x":0.2,"y":0.3}},
+        "to":{"point":{"x":0.7,"y":0.6}}
+    }});
     let workflow = json!({"steps":[step]});
     let mut requests = vec![];
     for args in [
@@ -5041,6 +5119,8 @@ async fn workflow_rejects_open_objects_and_ambiguous_arguments_before_dispatch()
         json!({"workflow":{"steps":[step],"unknown":true},"request_id":"1"}),
         json!({"workflow":{"steps":[{"move":{"target":{"point":{"x":0.5,"y":0.5,"extra":1}}}}]},"request_id":"1"}),
         json!({"workflow":{"steps":[{"drag":{"from":{},"to":{}}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,drag]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,{"inspect":{}}]},"request_id":"1"}),
         json!({"workflow":{"steps":[step],"checkpoints":[1]},"request_id":"1"}),
         json!({"workflow":{"steps":[{"wait":{"ms":0}}]},"request_id":"1"}),
     ] {
