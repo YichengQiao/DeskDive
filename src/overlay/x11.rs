@@ -1678,7 +1678,7 @@ mod tests {
         let has_badge = || -> XResult<bool> {
             let image = Image::get(&conn, root.root, 0, 0, root.width_in_pixels, 80)?.0;
             Ok((0..80).any(|y| {
-                (0..root.width_in_pixels).any(|x| image.get_pixel(x, y) & 0xffffff == 0xffd394)
+                (0..root.width_in_pixels).any(|x| image.get_pixel(x, y) & 0xffffff == 0xf5b731)
             }))
         };
         hud.set_frame_tap(FrameTapState::Sharing).await?;

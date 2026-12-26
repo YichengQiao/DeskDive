@@ -125,6 +125,19 @@ pub fn should_ignore_mouse(
     !dragging && local.is_some_and(|(x, y)| !region.contains(x, y))
 }
 
+// Key code for macOS hardware Escape (kVK_Escape) and modifier mask for
+// Shift / Control / Option / Command.
+const MACOS_ESCAPE_KEY_CODE: u16 = 53;
+const MACOS_MODIFIER_MASK: usize = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
+
+pub fn is_plain_escape(key_code: u16, modifier_flags: usize) -> bool {
+    key_code == MACOS_ESCAPE_KEY_CODE && (modifier_flags & MACOS_MODIFIER_MASK) == 0
+}
+
+pub fn is_double_click(kind: usize, click_count: isize, editing: bool, trusted: bool) -> bool {
+    kind == 1 && click_count == 2 && !editing && !trusted
+}
+
 pub fn hit_rect_in_points(
     region: Option<Rect>,
     viewport: Viewport,

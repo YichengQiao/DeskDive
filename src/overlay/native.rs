@@ -90,6 +90,7 @@ pub(super) enum UiInput {
     CancelDrag,
     Leave,
     PillClick(i32, i32),
+    PillDoubleClick(i32, i32, InputSource, Instant),
     PanelClick(i32, i32),
     PanelHover(Option<(i32, i32)>),
     PanelDrag(i32, i32, bool),
@@ -1586,21 +1587,53 @@ impl<S: Surfaces> Hud<S> {
         result
     }
 
+    fn forces_pill_style(&self, state: &PillState, has_notice: bool, style: HudStyle) -> bool {
+        has_notice
+            || self.context.review.is_some_and(|r| {
+                r.local_resume_required
+                    || (style != HudStyle::TrayOnly && r.require_verified_non_protected_entry)
+                    || r.review_policy != crate::control::ReviewPolicy::Standard
+            })
+            || (matches!(state, PillState::Paused)
+                && (self.context.pause_cause.is_some() || self.context.error_pause))
+    }
+
+    fn can_hide_to_tray(&self, state: &PillState) -> bool {
+        self.live
+            && self.chrome.tray == TrayAvailability::Available
+            && Chrome::allows_panel(state, &self.context.presentation)
+            && !self.chrome.sharing
+            && !self.chrome.model.recording.is_active()
+            && !self.forces_pill_style(
+                state,
+                self.layout.as_ref().is_some_and(|l| l.notice.is_some()),
+                HudStyle::TrayOnly,
+            )
+    }
+
+    fn collapse_to_tray(&mut self, state: &PillState) -> bool {
+        if self.chrome.resolved_style(self.options.style) == HudStyle::TrayOnly
+            || !self.can_hide_to_tray(state)
+        {
+            return false;
+        }
+        self.chrome.cancel_drag();
+        self.chrome.close();
+        self.chrome.remember_style(self.options.style);
+        self.options.style = HudStyle::TrayOnly;
+        self.shared
+            .actions
+            .send(PanelAction::SetHudStyle(HudStyle::TrayOnly));
+        true
+    }
+
     fn draw_scene(&mut self, scene: Scene, authoritative: bool) -> ResultOf<()> {
         let workspace = self.windows.workspace()?;
         let mut layout = self.layout(&scene, workspace)?;
         self.windows.review_scroll_hit(None);
         self.chrome.invalidate();
         let mut options = self.options.clone();
-        if layout.notice.is_some()
-            || self.context.review.is_some_and(|r| {
-                r.local_resume_required
-                    || r.require_verified_non_protected_entry
-                    || r.review_policy != crate::control::ReviewPolicy::Standard
-            })
-            || (scene.pill == PillState::Paused
-                && (self.context.pause_cause.is_some() || self.context.error_pause))
-        {
+        if self.forces_pill_style(&scene.pill, layout.notice.is_some(), options.style) {
             options.style = HudStyle::Pill;
         }
         self.chrome.configure(
@@ -2158,6 +2191,63 @@ impl<S: Surfaces> Hud<S> {
         Ok(())
     }
 
+    /// Handle a physical double-click on the Pill/Companion surface.
+    /// Interactive buttons keep their normal action; body double-clicks collapse to tray.
+    /// Returns `(redraw, repaint)`.
+    fn double_click(
+        &mut self,
+        state: &PillState,
+        local: (i32, i32),
+        source: InputSource,
+        captured_at: Instant,
+        active: bool,
+    ) -> ResultOf<(bool, bool)> {
+        let Some(layout) = &self.layout else {
+            return Ok((false, false));
+        };
+        let now = Instant::now();
+        let old_stop = self
+            .prior_stops
+            .iter()
+            .any(|prior| captured_at < prior.expires && prior.local.contains(local.0, local.1));
+        let predates = self.pill_presented_instant.is_some_and(|p| captured_at < p);
+        let current = self.displayed == Some(layout.interactive(state));
+        let displayed_stop = !current
+            && !predates
+            && self
+                .displayed
+                .and_then(|d| d.stop)
+                .is_some_and(|(button, _)| button.contains(local.0, local.1));
+        let event = layout.hit_test(state, local.0, local.1, now, source);
+        if old_stop || displayed_stop || event.is_some() {
+            self.click(
+                state,
+                local,
+                None,
+                None,
+                (source, captured_at, None),
+                active,
+            )?;
+            return Ok((false, false));
+        }
+        if !active
+            || predates
+            || !current
+            || source != InputSource::Physical
+            || !Chrome::allows_panel(state, &self.context.presentation)
+            || !self.chrome.body_contains(layout, local)
+        {
+            return Ok((false, false));
+        }
+        if self.collapse_to_tray(state) {
+            return Ok((true, false));
+        }
+        let was_open = self.chrome.open || self.chrome.dragging();
+        self.chrome.cancel_drag();
+        self.chrome.close();
+        Ok((false, was_open))
+    }
+
     fn poll(&mut self) -> ResultOf<()> {
         let inputs = self.windows.poll()?;
         let retired = self.retire_cues() | self.retire_voice(Instant::now());
@@ -2348,6 +2438,12 @@ impl<S: Surfaces> Hud<S> {
                         repaint = true;
                     }
                 }
+                UiInput::PillDoubleClick(x, y, source, captured_at) => {
+                    let (need_redraw, need_repaint) =
+                        self.double_click(&state, (x, y), source, captured_at, active)?;
+                    redraw |= need_redraw;
+                    repaint |= need_repaint;
+                }
                 UiInput::FocusLost => {
                     active = false;
                     self.review_gesture = None;
@@ -2449,6 +2545,8 @@ impl<S: Surfaces> Hud<S> {
                 UiInput::Escape => {
                     if let PillState::Reviewing(p) = &state {
                         self.emit(OverlayEvent::CancelClicked(p.review_id))?;
+                    } else if self.collapse_to_tray(&state) {
+                        redraw = true;
                     }
                 }
                 _ => {}

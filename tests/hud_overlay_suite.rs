@@ -1190,7 +1190,7 @@ async fn native_frame_tap_ack_attests_visible_badge_and_revokes_it() {
         (0..100).any(|y| {
             let mut run = 0;
             (0..root.width_in_pixels).any(|x| {
-                run = if image.get_pixel(x, y) & 0xffffff == 0xffd394 {
+                run = if image.get_pixel(x, y) & 0xffffff == 0xf5b731 {
                     run + 1
                 } else {
                     0
@@ -2131,15 +2131,11 @@ async fn live_pill_reflows_in_place_and_body_opens_without_editing() {
     assert!(frame.pill.width() < 320);
     assert_eq!(frame.pill.pixel(0, 0).unwrap().alpha(), 0);
     let edge = frame.pill.pixel(frame.pill.width() / 2, 0).unwrap();
-    assert_eq!(
-        [edge.red(), edge.green(), edge.blue(), edge.alpha()],
-        [116, 116, 119, 255]
-    );
+    assert_eq!(edge.alpha(), 255);
+    assert!(edge.blue() > edge.red() && edge.blue() > 200);
     let inside = frame.pill.pixel(32, 10).unwrap();
-    assert_eq!(
-        [inside.red(), inside.green(), inside.blue(), inside.alpha()],
-        [19, 20, 23, 240]
-    );
+    assert_eq!(inside.alpha(), 240);
+    assert!(inside.red() > 190 && inside.green() > 200 && inside.blue() > 215);
     hud.click(0, 0);
     assert!(!hud.panel_open());
     hud.click(44, 22);
@@ -2271,7 +2267,7 @@ async fn frame_tap_badge_is_localized_and_offscreen_rendering_cannot_ack_sharing
     let amber = |p: &tiny_skia::Pixmap| {
         p.pixels()
             .iter()
-            .any(|c| [c.red(), c.green(), c.blue()] == [255, 211, 148])
+            .any(|c| [c.red(), c.green(), c.blue()] == [245, 183, 49])
     };
     let mut glyphs = Vec::new();
     for (locale, expected) in Locale::ALL.into_iter().zip([
@@ -2396,7 +2392,7 @@ async fn steady_recording_keeps_the_closed_pill_and_stop_fixed_even_at_an_hour()
             .pill
             .pixels()
             .iter()
-            .any(|p| [p.red(), p.green(), p.blue()] == [255, 211, 148])
+            .any(|p| [p.red(), p.green(), p.blue()] == [166, 72, 6])
     );
     hud.set_quick_panel(recording_panel(RecordingState::Idle, 779));
     assert!(render().pill.data() == off.pill.data());

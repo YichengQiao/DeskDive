@@ -2382,7 +2382,7 @@ async fn frame_tap_ack_follows_a_visible_upload_and_revocation_restores_tray_onl
             .unwrap()
             .pixels()
             .iter()
-            .any(|p| (p.red(), p.green(), p.blue()) == (255, 211, 148))
+            .any(|p| (p.red(), p.green(), p.blue()) == (245, 183, 49))
     );
     assert!(sharing.as_mut().now_or_never().is_none());
     done(result);
@@ -2732,7 +2732,7 @@ fn posture_and_handoff_survive_transient_notices_and_preserve_stop() {
                     .pixels()
                     .iter()
                     .skip(area.y as usize * pixels.width() as usize)
-                    .any(|p| [p.red(), p.green(), p.blue()] == [255, 211, 148])
+                    .any(|p| [p.red(), p.green(), p.blue()] == [166, 72, 6])
             );
         }
     }
@@ -4108,4 +4108,267 @@ async fn a_long_review_scrolls_without_moving_actions_or_the_title() {
     assert!(rows(&before, 60, 300) != rows(after, 60, 300));
     let bottom = before.height() as usize;
     assert!(rows(&before, bottom - 50, bottom) == rows(after, bottom - 50, bottom));
+}
+
+#[test]
+fn double_click_collapses_pill_and_companion_to_tray_while_preserving_buttons() {
+    let mut hud = live_on(960, 96);
+    hud.chrome.tray = TrayAvailability::Available;
+    let mut actions = hud.shared.actions.stream();
+    let mut events = hud.events.stream();
+    show(&mut hud, PillState::Ready);
+    assert_eq!(hud.options.style, HudStyle::Pill);
+
+    // Double-clicking Stop triggers StopClicked and never collapses the HUD.
+    let stop = center(hud.layout.as_ref().unwrap().stop.unwrap());
+    hud.windows.inputs.push(UiInput::PillDoubleClick(
+        stop.0,
+        stop.1,
+        InputSource::Physical,
+        Instant::now(),
+    ));
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+    assert_eq!(hud.options.style, HudStyle::Pill);
+    assert!(actions.next().now_or_never().is_none());
+
+    // Double-clicking Edit triggers BeginEdit and never collapses the HUD.
+    let edit = center(hud.layout.as_ref().unwrap().editor.unwrap());
+    hud.windows.inputs.push(UiInput::PillDoubleClick(
+        edit.0,
+        edit.1,
+        InputSource::Physical,
+        Instant::now(),
+    ));
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::BeginEdit
+    );
+    assert_eq!(hud.options.style, HudStyle::Pill);
+    assert!(actions.next().now_or_never().is_none());
+
+    // Synthetic double-clicks on the body are ignored.
+    hud.windows.inputs.push(UiInput::PillDoubleClick(
+        44,
+        22,
+        InputSource::Synthetic,
+        Instant::now(),
+    ));
+    hud.poll().unwrap();
+    assert_eq!(hud.options.style, HudStyle::Pill);
+    assert!(actions.next().now_or_never().is_none());
+
+    // Physical double-click sequence (click 1 toggles panel, click 2 collapses to TrayOnly).
+    let b = hud.windows.pill_bounds.unwrap();
+    hud.windows.inputs = vec![
+        UiInput::Press(b.x + 44, b.y + 22),
+        UiInput::Click(44, 22, InputSource::Physical, Instant::now()),
+        UiInput::Release(b.x + 44, b.y + 22),
+    ];
+    hud.poll().unwrap();
+    assert!(hud.chrome.open);
+    hud.windows.inputs = vec![
+        UiInput::PillDoubleClick(44, 22, InputSource::Physical, Instant::now()),
+        UiInput::Release(b.x + 44, b.y + 22),
+    ];
+    hud.poll().unwrap();
+    assert!(!hud.chrome.open);
+    assert_eq!(hud.options.style, HudStyle::TrayOnly);
+    assert_eq!(hud.pill.as_ref().unwrap().width(), 1);
+    assert_eq!(
+        actions.next().now_or_never(),
+        Some(Some(PanelAction::SetHudStyle(HudStyle::TrayOnly)))
+    );
+
+    // Restoring to Companion and double-clicking the Companion icon collapses again.
+    hud.request(Command::Style(HudStyle::Companion)).unwrap();
+    assert!(hud.chrome.compact && hud.pill.as_ref().unwrap().width() > 1);
+    let orb = center(hud.layout.as_ref().unwrap().orb);
+    hud.windows.inputs.push(UiInput::PillDoubleClick(
+        orb.0,
+        orb.1,
+        InputSource::Physical,
+        Instant::now(),
+    ));
+    hud.poll().unwrap();
+    assert_eq!(hud.options.style, HudStyle::TrayOnly);
+    assert_eq!(hud.pill.as_ref().unwrap().width(), 1);
+    assert_eq!(
+        actions.next().now_or_never(),
+        Some(Some(PanelAction::SetHudStyle(HudStyle::TrayOnly)))
+    );
+}
+
+#[test]
+fn collapse_fails_closed_without_tray_or_under_active_safety_indicators() {
+    use crate::control::{AppScope, PauseCause, ReviewPolicy, ReviewStatus};
+    let mut hud = live_on(960, 96);
+    let mut actions = hud.shared.actions.stream();
+
+    // Without an active tray icon, double-click and focused Escape never hide the HUD.
+    hud.chrome.tray = TrayAvailability::Unavailable;
+    show(&mut hud, PillState::Ready);
+    hud.windows.inputs = vec![
+        UiInput::PillDoubleClick(44, 22, InputSource::Physical, Instant::now()),
+        UiInput::Escape,
+    ];
+    hud.poll().unwrap();
+    assert_eq!(hud.options.style, HudStyle::Pill);
+    assert!(hud.pill.as_ref().unwrap().width() > 1);
+    assert!(actions.next().now_or_never().is_none());
+
+    // Strict text entry under Standard policy still allows explicit TrayOnly hiding.
+    hud.chrome.tray = TrayAvailability::Available;
+    let strict_standard = ReviewStatus {
+        review_policy: ReviewPolicy::Standard,
+        app_scope: AppScope::Unrestricted,
+        require_verified_non_protected_entry: true,
+        local_resume_required: false,
+        handoff_ready: None,
+    };
+    hud.present_context(
+        scene(PillState::Ready),
+        Some(HudContext {
+            review: Some(strict_standard),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    hud.windows.inputs.push(UiInput::PillDoubleClick(
+        44,
+        22,
+        InputSource::Physical,
+        Instant::now(),
+    ));
+    hud.poll().unwrap();
+    assert_eq!(hud.options.style, HudStyle::TrayOnly);
+    assert_eq!(hud.pill.as_ref().unwrap().width(), 1);
+    assert_eq!(
+        actions.next().now_or_never(),
+        Some(Some(PanelAction::SetHudStyle(HudStyle::TrayOnly)))
+    );
+
+    // Restore HUD and verify fail-closed states block collapse: Unattended, local_resume,
+    // Paused with pause_cause, active recording, and LIVE sharing.
+    hud.request(Command::Style(HudStyle::Pill)).unwrap();
+    assert!(hud.pill.as_ref().unwrap().width() > 1);
+
+    for (pill, ctx) in [
+        (
+            PillState::Ready,
+            HudContext {
+                review: Some(ReviewStatus {
+                    review_policy: ReviewPolicy::Unattended,
+                    ..strict_standard
+                }),
+                ..Default::default()
+            },
+        ),
+        (
+            PillState::Paused,
+            HudContext {
+                review: Some(ReviewStatus {
+                    local_resume_required: true,
+                    ..strict_standard
+                }),
+                ..Default::default()
+            },
+        ),
+        (
+            PillState::Paused,
+            HudContext {
+                pause_cause: Some(PauseCause::PhysicalTakeover),
+                ..Default::default()
+            },
+        ),
+        (
+            PillState::Running,
+            HudContext {
+                frame_tap: FrameTapState::Sharing,
+                ..Default::default()
+            },
+        ),
+    ] {
+        hud.present_context(scene(pill), Some(ctx)).unwrap();
+        hud.windows.inputs = vec![
+            UiInput::PillDoubleClick(44, 22, InputSource::Physical, Instant::now()),
+            UiInput::Escape,
+        ];
+        hud.poll().unwrap();
+        assert_eq!(hud.options.style, HudStyle::Pill);
+        assert!(hud.pill.as_ref().unwrap().width() > 1);
+        assert!(actions.next().now_or_never().is_none());
+    }
+
+    // Active recording also keeps the HUD visible.
+    hud.chrome.model.recording.state = crate::recording::RecordingState::Recording;
+    show(&mut hud, PillState::Ready);
+    hud.windows.inputs.push(UiInput::Escape);
+    hud.poll().unwrap();
+    assert_eq!(hud.options.style, HudStyle::Pill);
+    assert!(actions.next().now_or_never().is_none());
+}
+
+#[test]
+fn focused_escape_closes_panel_then_collapses_hud_without_affecting_edit_or_review() {
+    let mut hud = live_on(960, 96);
+    hud.chrome.tray = TrayAvailability::Available;
+    let mut actions = hud.shared.actions.stream();
+    let mut events = hud.events.stream();
+    show(&mut hud, PillState::Ready);
+
+    // 1. Open Quick Panel: first Escape closes Quick Panel without hiding HUD.
+    hud.request(Command::TogglePanel).unwrap();
+    assert!(hud.chrome.open);
+    hud.windows.inputs.push(UiInput::Escape);
+    hud.poll().unwrap();
+    assert!(!hud.chrome.open);
+    assert_eq!(hud.options.style, HudStyle::Pill);
+    assert!(actions.next().now_or_never().is_none());
+
+    // 2. Second Escape on focused Pill collapses to TrayOnly.
+    hud.windows.inputs.push(UiInput::Escape);
+    hud.poll().unwrap();
+    assert_eq!(hud.options.style, HudStyle::TrayOnly);
+    assert_eq!(hud.pill.as_ref().unwrap().width(), 1);
+    assert_eq!(
+        actions.next().now_or_never(),
+        Some(Some(PanelAction::SetHudStyle(HudStyle::TrayOnly)))
+    );
+
+    // 3. Open Quick Panel while hidden in TrayOnly: Escape closes panel, stays TrayOnly.
+    hud.request(Command::TogglePanel).unwrap();
+    assert!(hud.chrome.open);
+    hud.windows.inputs.push(UiInput::Escape);
+    hud.poll().unwrap();
+    assert!(!hud.chrome.open);
+    assert_eq!(hud.options.style, HudStyle::TrayOnly);
+    assert!(actions.next().now_or_never().is_none());
+
+    // 4. Restore HUD; Editing Escape cancels edit instead of collapsing.
+    hud.request(Command::Style(HudStyle::Pill)).unwrap();
+    show(&mut hud, PillState::Editing);
+    hud.windows.inputs.push(UiInput::Escape);
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::CancelEdit
+    );
+    assert_eq!(hud.options.style, HudStyle::Pill);
+    assert!(actions.next().now_or_never().is_none());
+
+    // 5. Reviewing Escape cancels review instead of collapsing.
+    show(&mut hud, review_state());
+    hud.windows.inputs.push(UiInput::Escape);
+    hud.poll().unwrap();
+    assert!(matches!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::CancelClicked(_)
+    ));
+    assert_eq!(hud.options.style, HudStyle::Pill);
+    assert!(actions.next().now_or_never().is_none());
 }

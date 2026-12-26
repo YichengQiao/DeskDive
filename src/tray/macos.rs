@@ -27,6 +27,8 @@ fn helmet() -> [u8; 36 * 36 * 4] {
 
 const START_RECORDING: isize = 4;
 const STOP_RECORDING: isize = 5;
+const SHOW_HUD: isize = 6;
+const HIDE_HUD: isize = 7;
 
 pub(crate) fn recording_entry(
     panel: &crate::overlay::panel::QuickPanel,
@@ -39,6 +41,13 @@ pub(crate) fn recording_entry(
         _ => return None,
     };
     Some((tag, label))
+}
+
+pub(crate) fn hud_visibility_entry(
+    panel: &crate::overlay::panel::QuickPanel,
+) -> (isize, &'static str) {
+    let (hidden, label) = panel.hud_visibility_entry();
+    (if hidden { SHOW_HUD } else { HIDE_HUD }, label)
 }
 
 #[cfg(target_os = "macos")]
@@ -72,11 +81,28 @@ mod tests {
             }
         }
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn status_item_toggles_hud_visibility_entry_between_tray_only_and_visible() {
+        let mut panel = crate::overlay::panel::QuickPanel::default();
+        panel.settings.locale = crate::i18n::Locale::ZhCn;
+        let zh = crate::i18n::I18nCatalog::new(crate::i18n::Locale::ZhCn);
+        let (hide_tag, hide_label) = super::hud_visibility_entry(&panel);
+        assert_eq!(hide_tag, super::HIDE_HUD);
+        assert_eq!(hide_label, zh.text(crate::i18n::MsgKey::PanelTrayOnly));
+        panel.settings.hud_style = crate::config::HudStyle::TrayOnly;
+        let (show_tag, show_label) = super::hud_visibility_entry(&panel);
+        assert_eq!(show_tag, super::SHOW_HUD);
+        assert_eq!(show_label, zh.text(crate::i18n::MsgKey::PanelShowHud));
+        assert_ne!(hide_tag, show_tag);
+    }
 }
 
 #[cfg(target_os = "macos")]
 mod native {
     use crate::{
+        config::HudStyle,
         desktop::macos::objc::{Id, NO, ObjcBool, YES, class, msg, rgba_bitmap, sel_registerName},
         i18n::{I18nCatalog, MsgKey},
         overlay::{
@@ -88,7 +114,7 @@ mod native {
     use core_graphics::{base::CGFloat, display::CGSize};
     use futures::stream::{self, BoxStream};
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         collections::HashMap,
         ffi::{CString, c_char, c_void},
         ptr::null_mut,
@@ -168,6 +194,9 @@ mod native {
             NativeOverlay::dispatch_appkit(move || {
                 ITEMS.with_borrow(|items| {
                     if let Some(item) = items.get(&id) {
+                        if panel.settings.hud_style != HudStyle::TrayOnly {
+                            item.last_visible.set(panel.settings.hud_style);
+                        }
                         *item.replay.borrow_mut() = replay;
                         item.menu(&panel, replay.is_some());
                     }
@@ -202,6 +231,7 @@ mod native {
         actions: broadcast::Sender<PanelAction>,
         availability: watch::Sender<TrayAvailability>,
         replay: RefCell<Option<(uuid::Uuid, u64)>>,
+        last_visible: Cell<HudStyle>,
     }
 
     fn is_context_click(status: Id, sender: Id) -> bool {
@@ -235,6 +265,8 @@ mod native {
                 2 => PanelAction::Quit,
                 super::START_RECORDING => PanelAction::StartRecording,
                 super::STOP_RECORDING => PanelAction::StopRecording,
+                super::SHOW_HUD => PanelAction::SetHudStyle(item.last_visible.get()),
+                super::HIDE_HUD => PanelAction::SetHudStyle(HudStyle::TrayOnly),
                 3 => {
                     let (session_id, timestamp_ms) = (*item.replay.borrow())?;
                     PanelAction::ReplayHistory {
@@ -330,6 +362,7 @@ mod native {
                     actions,
                     availability,
                     replay: RefCell::new(None),
+                    last_visible: Cell::new(HudStyle::Pill),
                 };
                 let button = msg!(status, c"button", Id);
                 if button.is_null() || item.target.is_null() {
@@ -356,11 +389,12 @@ mod native {
                 let empty = msg!(class(c"NSString"), c"string", Id);
                 let mut entries = vec![
                     (0isize, catalog.text(MsgKey::PanelTitle)),
+                    super::hud_visibility_entry(panel),
                     (1, catalog.text(MsgKey::PanelOpenConsole)),
                     (2, catalog.text(MsgKey::PanelQuit)),
                 ];
                 if has_replay {
-                    entries.insert(2, (3, catalog.text(MsgKey::BtnReplay)));
+                    entries.insert(3, (3, catalog.text(MsgKey::BtnReplay)));
                 }
                 if let Some(recording) = super::recording_entry(panel) {
                     entries.insert(entries.len() - 1, recording);

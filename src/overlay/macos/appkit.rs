@@ -266,9 +266,16 @@ impl Application {
             if let Some(w) = windows {
                 w.events.append(&mut w.editor.borrow_mut().events);
                 w.sync_hover(crate::desktop::macos::current_pointer());
-                if w.visible && w.editing && msg!(w.pill.window.0, c"isKeyWindow", ObjcBool) == NO {
+                let pill_key = msg!(w.pill.window.0, c"isKeyWindow", ObjcBool) != NO;
+                let panel_key = msg!(w.panel.window.0, c"isKeyWindow", ObjcBool) != NO;
+                if w.visible && w.editing && !pill_key {
                     w.blur(false);
                     w.events.push(UiInput::FocusLost);
+                } else if w.visible && !w.editing && w.hud_focused && !pill_key && !panel_key {
+                    w.hud_focused = false;
+                    if w.panel.ordered {
+                        w.events.push(UiInput::FocusLost);
+                    }
                 }
                 if REDRAW.swap(false, Ordering::AcqRel) {
                     HUD.lock().unwrap().review.present(None);
@@ -295,8 +302,8 @@ impl Drop for Application {
     }
 }
 
-// A borderless panel normally cannot become key. Permit it for the command
-// panel alone. Passive mouse clicks are consumed before AppKit can focus it.
+// A borderless panel normally cannot become key. Permit it for the interactive
+// HUD surfaces so editing and focused Escape work without stealing other apps' keys.
 fn command_class() -> Result<Id, OverlayError> {
     extern "C" fn geometry_changed(_: Id, _: Id, _: Id) {
         REDRAW.store(true, Ordering::Release);
@@ -347,7 +354,7 @@ struct Panel(Id, bool);
 
 impl Panel {
     fn new(canvas: bool, command: bool) -> Result<Self, OverlayError> {
-        let cls = if !command {
+        let cls = if canvas {
             class(c"NSPanel")
         } else {
             command_class()?
@@ -680,6 +687,7 @@ pub(super) struct Windows {
     face: FaceKind,
     visible: bool,
     editing: bool,
+    hud_focused: bool,
     editor: Rc<RefCell<Editor>>,
     pub(super) excluded: bool,
     pub(super) events: Vec<UiInput>,
@@ -705,6 +713,7 @@ impl Windows {
             face: FaceKind::Pill,
             visible: false,
             editing: false,
+            hud_focused: false,
             excluded: capture_capabilities().1,
             events: vec![],
             signal,
@@ -840,6 +849,7 @@ impl Windows {
         let cursor = crate::desktop::macos::current_pointer();
         self.pill.hover(cursor, self.pointer.dragging());
         self.panel.hover(cursor, self.panel_drag);
+        let was_panel_ordered = self.panel.ordered;
         if self.visible {
             if (!self.panel.ordered && self.panel.placement.is_some())
                 || (!self.pill.ordered && self.pill.placement.is_some())
@@ -848,9 +858,47 @@ impl Windows {
             }
             self.pill.order(true);
             self.panel.order(true);
+            self.sync_hud_focus(was_panel_ordered);
             self.publish();
         }
         Ok(())
+    }
+
+    fn resign_hud_focus(&mut self) {
+        self.hud_focused = false;
+        unsafe {
+            for window in [self.panel.window.0, self.pill.window.0] {
+                if msg!(window, c"isKeyWindow", ObjcBool) != NO {
+                    msg!(window, c"resignKeyWindow", ());
+                }
+            }
+        }
+    }
+
+    fn sync_hud_focus(&mut self, was_panel_ordered: bool) {
+        if self.editing {
+            return;
+        }
+        if self.face == FaceKind::Trusted || (!self.pill.ordered && !self.panel.ordered) {
+            if self.hud_focused {
+                self.resign_hud_focus();
+            }
+            return;
+        }
+        if !was_panel_ordered && self.panel.ordered {
+            unsafe {
+                msg!(self.panel.window.0, c"makeKeyWindow", ());
+            }
+            self.hud_focused = true;
+        } else if was_panel_ordered && !self.panel.ordered && self.hud_focused {
+            if self.pill.ordered {
+                unsafe {
+                    msg!(self.pill.window.0, c"makeKeyWindow", ());
+                }
+            } else {
+                self.resign_hud_focus();
+            }
+        }
     }
     fn publish(&self) {
         let ids = [
@@ -915,6 +963,7 @@ impl Windows {
                 }
             }
         } else {
+            self.resign_hud_focus();
             HUD.lock().unwrap().publish(None);
         }
         Ok(())
@@ -957,11 +1006,13 @@ impl Windows {
         if !editing {
             // finish_edit clears editor_draft first. Capture hiding does not.
             self.blur(!draft.is_empty() || marked.is_some());
+            self.hud_focused = false;
             if self.visible {
                 unsafe { msg!(window, c"resignKeyWindow", ()) };
             }
             return Ok(());
         }
+        self.hud_focused = false;
         if self.editor.borrow().marked.is_some() && self.editor.borrow().marked != marked {
             self.blur(false);
         }
@@ -1067,6 +1118,10 @@ impl Windows {
                             1 if inside
                                 && placement.viewport.panel_click(kind, physical, (gx, gy)) =>
                             {
+                                if !self.editing {
+                                    msg!(self.panel.window.0, c"makeKeyWindow", ());
+                                    self.hud_focused = true;
+                                }
                                 self.panel_drag = true;
                                 self.events.push(UiInput::PanelClick(lx, ly));
                             }
@@ -1117,6 +1172,27 @@ impl Windows {
                                 self.events.push(UiInput::Release(gx, gy));
                                 return true;
                             }
+                            let click_count = msg!(event, c"clickCount", isize);
+                            if viewport::is_double_click(
+                                kind,
+                                click_count,
+                                self.editing,
+                                self.face == FaceKind::Trusted,
+                            ) {
+                                return {
+                                    self.events.push(UiInput::PillDoubleClick(
+                                        lx,
+                                        ly,
+                                        InputSource::Physical,
+                                        captured_at,
+                                    ));
+                                    true
+                                };
+                            }
+                            if !self.editing && self.face != FaceKind::Trusted {
+                                msg!(self.pill.window.0, c"makeKeyWindow", ());
+                                self.hud_focused = true;
+                            }
                             // Ordinary down handling preserves Stop and Cancel.
                             // confirms_on_release suppresses down-only approval.
                             self.events.push(UiInput::Press(gx, gy));
@@ -1131,6 +1207,15 @@ impl Windows {
                     let view = msg!(target, c"contentView", Id);
                     msg!(view, c"keyDown:", (), Id => event);
                     return true;
+                }
+                10 if !self.editing
+                    && msg!(target, c"isKeyWindow", ObjcBool) != NO
+                    && viewport::is_plain_escape(
+                        msg!(event, c"keyCode", u16),
+                        msg!(event, c"modifierFlags", usize),
+                    ) =>
+                {
+                    UiInput::Escape
                 }
                 _ => return false,
             };

@@ -6,21 +6,40 @@ use cosmic_text::{
     Align, Attrs, Buffer, Color, Ellipsize, EllipsizeHeightLimit, FontSystem, Metrics, Shaping,
     SwashCache, Weight, Wrap,
 };
-use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{
+    BlendMode, Color as SkColor, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint,
+    Path, PathBuilder, Pixmap, Point, RadialGradient, SpreadMode, Stroke, Transform,
+};
 
 use super::*;
 use crate::i18n::{I18nCatalog, MsgKey};
 
-const INK: Color = Color::rgb(244, 241, 234);
-const MUTED: Color = Color::rgb(194, 191, 184);
-const ACCENT: Color = Color::rgb(217, 78, 40);
+// Frosted sky-glass HUD palette (light translucent porcelain + deep navy ink + Skydive sky aura).
+pub(super) const INK: Color = Color::rgb(15, 23, 42);
+pub(super) const MUTED: Color = Color::rgb(71, 85, 105);
+pub(super) const ACCENT: Color = Color::rgb(217, 78, 40);
+pub(super) const DANGER_INK: Color = Color::rgb(173, 46, 17);
+pub(super) const DANGER_BG: Color = Color::rgba(217, 78, 40, 26);
+pub(super) const DANGER_RIM: Color = Color::rgba(217, 78, 40, 88);
 const GLASS_GLOW: Color = Color::rgb(125, 211, 252);
 const GLASS_LINE: Color = Color::rgb(240, 249, 255);
 const SOFT_SHADOW: Color = Color::rgb(15, 23, 42);
-const DARK: Color = Color::rgba(20, 21, 24, 250);
-const RIM: Color = Color::rgb(116, 116, 119);
+const SURFACE_CHIP: Color = Color::rgba(244, 249, 255, 246);
+const CHIP_RIM: Color = Color::rgb(142, 176, 232);
 const COAL: Color = Color::rgb(20, 21, 24);
-const AMBER: Color = Color::rgb(255, 211, 148);
+const CANVAS_STROKE: Color = Color::rgb(244, 241, 234);
+pub(super) const AMBER: Color = Color::rgb(166, 72, 6);
+const LIVE_AMBER_BG: Color = Color::rgb(245, 183, 49);
+const SKY_NAVY: Color = Color::rgb(10, 22, 71);
+pub(super) const SKY_ACCENT: Color = Color::rgb(20, 114, 235);
+const EDITOR_MARK: Color = Color::rgb(14, 152, 252);
+const EDITOR_CARET: Color = Color::rgb(22, 98, 228);
+const CARD_BODY: Color = Color::rgb(245, 249, 255);
+const CANCEL_BG: Color = Color::rgb(227, 236, 249);
+const CANCEL_RIM: Color = Color::rgb(189, 209, 236);
+const ACTION_CHIP_BG: Color = Color::rgba(255, 255, 255, 195);
+const ACTION_CHIP_RIM: Color = Color::rgba(130, 168, 228, 128);
+const SCROLL_THUMB: Color = Color::rgba(100, 116, 139, 136);
 
 // Font discovery scans the whole system. Share that immutable inventory
 // between offscreen previews and the owner, keeping shaping caches local.
@@ -57,7 +76,312 @@ fn line_path(a: (f32, f32), b: (f32, f32)) -> Option<Path> {
     p.finish()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OrbTone {
+    Sky,
+    Running,
+    Paused,
+    Muted,
+    Stopped,
+}
+
+fn sk_color(r: u8, g: u8, b: u8, a: u8) -> SkColor {
+    SkColor::from_rgba8(r, g, b, a)
+}
+
+/// Build a plump 6-lobe cloud silhouette inspired by Skydive's luminous badge.
+fn cloud_path(cx: f32, cy: f32, r: f32) -> Option<Path> {
+    use std::f32::consts::TAU;
+    const LOBES: usize = 6;
+    let step = TAU / LOBES as f32;
+    let base = -0.32_f32;
+    let r_valley = r * 0.83;
+    let r_ctrl = r * 1.12;
+    let pt = |angle: f32, rad: f32| (cx + rad * angle.cos(), cy + rad * angle.sin());
+    let mut pb = PathBuilder::new();
+    let (sx, sy) = pt(base, r_valley);
+    pb.move_to(sx, sy);
+    for i in 0..LOBES {
+        let a0 = base + i as f32 * step;
+        let a1 = base + (i + 1) as f32 * step;
+        let (c1x, c1y) = pt(a0 + step * 0.16, r_ctrl);
+        let (c2x, c2y) = pt(a1 - step * 0.16, r_ctrl);
+        let (ex, ey) = pt(a1, r_valley);
+        pb.cubic_to(c1x, c1y, c2x, c2y, ex, ey);
+    }
+    pb.close();
+    pb.finish()
+}
+
+/// Paint a Skydive-inspired luminous frosted cloud medallion centered at `(cx, cy)`.
+pub(super) fn draw_cloud_medallion(
+    pixels: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    s: f32,
+    tone: OrbTone,
+) {
+    let Some(outer) = cloud_path(cx, cy, radius) else {
+        return;
+    };
+    let (rim_color, bloom_bg, core_stops) = match tone {
+        OrbTone::Sky => (
+            Color::rgba(114, 152, 226, 184),
+            Color::rgb(248, 252, 255),
+            [
+                GradientStop::new(0.0, sk_color(116, 232, 255, 255)),
+                GradientStop::new(0.45, sk_color(48, 178, 255, 248)),
+                GradientStop::new(0.80, sk_color(64, 108, 244, 235)),
+                GradientStop::new(1.0, sk_color(168, 220, 255, 65)),
+            ],
+        ),
+        OrbTone::Running => (
+            Color::rgba(102, 146, 230, 190),
+            Color::rgb(247, 251, 255),
+            [
+                GradientStop::new(0.0, sk_color(98, 226, 255, 255)),
+                GradientStop::new(0.46, sk_color(42, 168, 255, 248)),
+                GradientStop::new(0.82, sk_color(58, 102, 240, 235)),
+                GradientStop::new(1.0, sk_color(168, 220, 255, 65)),
+            ],
+        ),
+        OrbTone::Paused => (
+            Color::rgba(218, 156, 62, 192),
+            Color::rgb(255, 251, 240),
+            [
+                GradientStop::new(0.0, sk_color(254, 238, 174, 255)),
+                GradientStop::new(0.55, sk_color(251, 198, 76, 238)),
+                GradientStop::new(0.88, sk_color(234, 146, 36, 198)),
+                GradientStop::new(1.0, sk_color(254, 232, 164, 42)),
+            ],
+        ),
+        OrbTone::Muted => (
+            Color::rgba(148, 166, 194, 172),
+            Color::rgb(247, 250, 254),
+            [
+                GradientStop::new(0.0, sk_color(224, 234, 248, 255)),
+                GradientStop::new(0.60, sk_color(196, 210, 230, 230)),
+                GradientStop::new(0.90, sk_color(164, 182, 206, 190)),
+                GradientStop::new(1.0, sk_color(224, 234, 248, 40)),
+            ],
+        ),
+        OrbTone::Stopped => (
+            Color::rgba(160, 174, 194, 168),
+            Color::rgb(247, 249, 253),
+            [
+                GradientStop::new(0.0, sk_color(232, 238, 246, 255)),
+                GradientStop::new(0.65, sk_color(206, 216, 230, 225)),
+                GradientStop::new(0.92, sk_color(182, 194, 212, 180)),
+                GradientStop::new(1.0, sk_color(232, 238, 246, 30)),
+            ],
+        ),
+    };
+
+    // Soft bright white cloud shell + delicate periwinkle rim.
+    fill(pixels, &outer, bloom_bg);
+
+    // Radiant inner sky-to-cobalt core inset so the bright frosty white cloud edge glows cleanly.
+    if let Some(core_path) = cloud_path(cx, cy, radius * 0.85)
+        && let Some(shader) = RadialGradient::new(
+            Point::from_xy(cx + radius * 0.14, cy - radius * 0.16),
+            0.0,
+            Point::from_xy(cx, cy),
+            radius * 0.87,
+            core_stops.to_vec(),
+            SpreadMode::Pad,
+            Transform::identity(),
+        )
+    {
+        let mut p = Paint {
+            shader,
+            anti_alias: true,
+            ..Default::default()
+        };
+        p.blend_mode = BlendMode::SourceOver;
+        pixels.fill_path(
+            &core_path,
+            &p,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    stroke(pixels, &outer, rim_color, (0.85 * s).max(0.85));
+}
+
+/// Draw the deep midnight-navy rounded geometric dive/cursor emblem inside the cloud medallion.
+pub(super) fn draw_ready_emblem(pixels: &mut Pixmap, cx: f32, cy: f32, r: f32, s: f32) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - r * 0.25, cy - r * 0.30);
+    pb.line_to(cx + r * 0.35, cy - r * 0.03);
+    pb.line_to(cx + r * 0.03, cy + r * 0.08);
+    pb.line_to(cx - r * 0.09, cy + r * 0.36);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        fill(pixels, &path, SKY_NAVY);
+        stroke(pixels, &path, SKY_NAVY, (1.7 * s).max(1.3));
+    }
+}
+
+fn fill_shell_interior(
+    pixels: &mut Pixmap,
+    inner: &Path,
+    height: u32,
+    s: f32,
+    opacity: u8,
+    uniform_body: bool,
+    ambient_orb: Option<(f32, f32, f32)>,
+) {
+    if uniform_body {
+        fill(
+            pixels,
+            inner,
+            Color::rgba(CARD_BODY.r(), CARD_BODY.g(), CARD_BODY.b(), opacity),
+        );
+    } else if let Some(shader) = LinearGradient::new(
+        Point::from_xy(0., 0.),
+        Point::from_xy(0., height as f32),
+        vec![
+            GradientStop::new(0.0, sk_color(250, 253, 255, opacity)),
+            GradientStop::new(0.45, sk_color(240, 247, 255, opacity)),
+            GradientStop::new(1.0, sk_color(226, 238, 253, opacity)),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) {
+        let paint = Paint {
+            shader,
+            anti_alias: true,
+            ..Default::default()
+        };
+        pixels.fill_path(
+            inner,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    } else {
+        fill(
+            pixels,
+            inner,
+            Color::rgba(CARD_BODY.r(), CARD_BODY.g(), CARD_BODY.b(), opacity),
+        );
+    }
+
+    // Subtle Skydive atmospheric glow composited with SourceAtop so interior alpha stays exact.
+    if let Some((gx, gy, gr)) = ambient_orb
+        && let Some(shader) = RadialGradient::new(
+            Point::from_xy(gx, gy),
+            0.0,
+            Point::from_xy(gx, gy),
+            gr,
+            vec![
+                GradientStop::new(0.0, sk_color(84, 198, 255, 42)),
+                GradientStop::new(0.55, sk_color(96, 165, 250, 16)),
+                GradientStop::new(1.0, sk_color(96, 165, 250, 0)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        )
+    {
+        let paint = Paint {
+            shader,
+            blend_mode: BlendMode::SourceAtop,
+            anti_alias: true,
+            ..Default::default()
+        };
+        pixels.fill_path(
+            inner,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    // Crisp specular glass inner highlight rim (SourceAtop preserves exact destination opacity).
+    if let Some(shader) = LinearGradient::new(
+        Point::from_xy(0., 0.),
+        Point::from_xy(0., (height as f32).min(64. * s)),
+        vec![
+            GradientStop::new(0.0, sk_color(255, 255, 255, 215)),
+            GradientStop::new(0.45, sk_color(255, 255, 255, 95)),
+            GradientStop::new(1.0, sk_color(255, 255, 255, 24)),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) {
+        let paint = Paint {
+            shader,
+            blend_mode: BlendMode::SourceAtop,
+            anti_alias: true,
+            ..Default::default()
+        };
+        let style = Stroke {
+            width: (1.5 * s).max(1.2),
+            ..Default::default()
+        };
+        pixels.stroke_path(inner, &paint, &style, Transform::identity(), None);
+    }
+}
+
+fn draw_shell_rim(pixels: &mut Pixmap, outer: &Path, inner: &Path, height: u32) {
+    let mut rim = PathBuilder::new();
+    rim.push_path(outer);
+    rim.push_path(inner);
+    let Some(rim_path) = rim.finish() else {
+        return;
+    };
+    let rim_paint = if let Some(shader) = LinearGradient::new(
+        Point::from_xy(0., 0.),
+        Point::from_xy(0., height as f32),
+        vec![
+            GradientStop::new(0.0, sk_color(172, 200, 244, 255)),
+            GradientStop::new(0.5, sk_color(148, 180, 232, 255)),
+            GradientStop::new(1.0, sk_color(126, 162, 222, 255)),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) {
+        Paint {
+            shader,
+            anti_alias: true,
+            ..Default::default()
+        }
+    } else {
+        paint(CHIP_RIM)
+    };
+    pixels.fill_path(
+        &rim_path,
+        &rim_paint,
+        FillRule::EvenOdd,
+        Transform::identity(),
+        None,
+    );
+}
+
 pub(super) fn face(pixels: &mut Pixmap, radius_px: u32, s: f32, opacity: u8) {
+    face_styled(
+        pixels,
+        radius_px,
+        s,
+        opacity,
+        false,
+        Some((42. * s, 32. * s, 110. * s)),
+    );
+}
+
+pub(super) fn face_styled(
+    pixels: &mut Pixmap,
+    radius_px: u32,
+    s: f32,
+    opacity: u8,
+    uniform_body: bool,
+    ambient_orb: Option<(f32, f32, f32)>,
+) {
     let b = Rect {
         x: 0,
         y: 0,
@@ -71,17 +395,16 @@ pub(super) fn face(pixels: &mut Pixmap, radius_px: u32, s: f32, opacity: u8) {
     let Some(inner) = rounded(inset(b, edge, edge), radius_px.saturating_sub(edge) as f32) else {
         return;
     };
-    let mut rim = PathBuilder::new();
-    rim.push_path(&outer);
-    rim.push_path(&inner);
-    pixels.fill_path(
-        &rim.finish().unwrap(),
-        &paint(RIM),
-        FillRule::EvenOdd,
-        Transform::identity(),
-        None,
+    draw_shell_rim(pixels, &outer, &inner, b.height);
+    fill_shell_interior(
+        pixels,
+        &inner,
+        b.height,
+        s,
+        opacity,
+        uniform_body,
+        ambient_orb,
     );
-    fill(pixels, &inner, Color::rgba(20, 21, 24, opacity));
 }
 
 pub(super) fn label_size(
@@ -213,7 +536,7 @@ pub(super) fn stroke(pixels: &mut Pixmap, path: &Path, color: Color, width: f32)
 
 fn outline(canvas: &mut Pixmap, path: &Path) {
     stroke(canvas, path, alpha(COAL, 0.9), 3.5);
-    stroke(canvas, path, INK, 1.5);
+    stroke(canvas, path, CANVAS_STROKE, 1.5);
 }
 
 pub(super) fn fill(pixels: &mut Pixmap, path: &Path, color: Color) {
@@ -447,7 +770,7 @@ impl Renderer {
         if let Some(cursor) =
             tiny_skia::Rect::from_xywh(caret as f32, y - 9. * scale, 1.5 * scale, 18. * scale)
         {
-            pixels.fill_rect(cursor, &paint(INK), Transform::identity(), None);
+            pixels.fill_rect(cursor, &paint(EDITOR_CARET), Transform::identity(), None);
         }
     }
 
@@ -499,12 +822,12 @@ impl Renderer {
         };
         if let Some(run) = run {
             for (range, top, h, color) in [
-                (ranges.selected, y, height, alpha(GLASS_GLOW, 0.32)),
+                (ranges.selected, y, height, alpha(EDITOR_MARK, 0.24)),
                 (
                     ranges.marked,
                     y + height as i32,
                     scale.ceil() as u32,
-                    GLASS_GLOW,
+                    EDITOR_MARK,
                 ),
             ] {
                 if !range.is_empty() {
@@ -518,7 +841,13 @@ impl Renderer {
                 }
             }
         }
-        bar(local(end), y, thickness.min(field.width), height, INK);
+        bar(
+            local(end),
+            y,
+            thickness.min(field.width),
+            height,
+            EDITOR_CARET,
+        );
         let mut offset = buffer.scroll();
         offset.horizontal = scroll as f32;
         buffer.set_scroll(offset);
@@ -656,7 +985,7 @@ impl Renderer {
         occupied.push(b);
         if let Some(path) = rounded(b, height as f32 * 0.5) {
             marks.mark(&path, 2.);
-            fill(marks.pixels, &path, DARK);
+            fill(marks.pixels, &path, SURFACE_CHIP);
             stroke(marks.pixels, &path, color, 1.5 * s);
             self.wrapped(
                 marks.pixels,
@@ -859,8 +1188,8 @@ impl Renderer {
                         height,
                     };
                     if let Some(bg) = rounded(b, 9. * scale) {
-                        fill(&mut canvas, &bg, DARK);
-                        stroke(&mut canvas, &bg, RIM, scale);
+                        fill(&mut canvas, &bg, SURFACE_CHIP);
+                        stroke(&mut canvas, &bg, CHIP_RIM, scale);
                         self.wrapped(
                             &mut canvas,
                             inset(b, (10. * scale).round() as u32, 0),
@@ -990,12 +1319,21 @@ impl Renderer {
         let c = I18nCatalog::new(layout.locale);
         let mut p = raster(layout.bounds)?;
         let radius = layout.radius();
-        face(
-            &mut p,
-            radius,
-            s,
-            if layout.card.is_some() { 250 } else { 240 },
-        );
+        let pill_orb_y = layout.status.height as f32 / 2.;
+        if layout.card.is_some() {
+            // Keep the scrollable review card body uniform so scrolled viewports stay exact.
+            face_styled(&mut p, radius, s, 250, true, None);
+        } else {
+            // Anchor the ambient glow to face_height so REC toggles keep trailing buttons pixel-stable.
+            face_styled(
+                &mut p,
+                radius,
+                s,
+                240,
+                false,
+                Some((21. * s, layout.face_height() as f32 / 2., 58. * s)),
+            );
+        }
         if let Some(card) = &layout.card {
             let b = Rect {
                 x: 0,
@@ -1065,9 +1403,9 @@ impl Renderer {
                 let y =
                     top as f32 + (height as f32 - thumb) * scroll_y as f32 / card.overflow as f32;
                 if let Some(r) =
-                    tiny_skia::Rect::from_xywh((b.width - px(9.)) as f32, y, 2. * s, thumb)
+                    tiny_skia::Rect::from_xywh((b.width - px(9.)) as f32, y, 2.5 * s, thumb)
                 {
-                    p.fill_rect(r, &paint(MUTED), Transform::identity(), None);
+                    p.fill_rect(r, &paint(SCROLL_THUMB), Transform::identity(), None);
                 }
             }
             if let Some(timer) = card.timer
@@ -1082,128 +1420,223 @@ impl Renderer {
                     false,
                 );
             }
-            for (r, label, bg, fg) in [
-                (layout.cancel, card.decline, Color::rgb(53, 53, 57), INK),
-                (layout.confirm, card.accept, INK, COAL),
-            ] {
-                if let Some(r) = r
-                    && let Some(path) = rounded(r, 10. * s)
-                {
-                    fill(&mut p, &path, bg);
-                    self.text(
-                        &mut p,
-                        r,
-                        label,
-                        fg,
-                        (14. * s, Weight::SEMIBOLD, Align::Center),
-                        false,
-                    );
+            if let Some(r) = layout.cancel
+                && let Some(path) = rounded(r, 10. * s)
+            {
+                fill(&mut p, &path, CANCEL_BG);
+                stroke(&mut p, &path, CANCEL_RIM, (1. * s).max(1.));
+                self.text(
+                    &mut p,
+                    r,
+                    card.decline,
+                    INK,
+                    (14. * s, Weight::SEMIBOLD, Align::Center),
+                    false,
+                );
+            }
+            if let Some(r) = layout.confirm
+                && let Some(path) = rounded(r, 10. * s)
+            {
+                if let Some(shader) = LinearGradient::new(
+                    Point::from_xy(r.x as f32, r.y as f32),
+                    Point::from_xy(
+                        (r.x + r.width as i32) as f32,
+                        (r.y + r.height as i32) as f32,
+                    ),
+                    vec![
+                        GradientStop::new(0.0, sk_color(38, 126, 248, 255)),
+                        GradientStop::new(1.0, sk_color(20, 78, 214, 255)),
+                    ],
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ) {
+                    let grad = Paint {
+                        shader,
+                        anti_alias: true,
+                        ..Default::default()
+                    };
+                    p.fill_path(&path, &grad, FillRule::Winding, Transform::identity(), None);
+                } else {
+                    fill(&mut p, &path, SKY_ACCENT);
                 }
+                stroke(
+                    &mut p,
+                    &path,
+                    Color::rgba(255, 255, 255, 68),
+                    (1. * s).max(1.),
+                );
+                self.text(
+                    &mut p,
+                    r,
+                    card.accept,
+                    Color::rgb(255, 255, 255),
+                    (14. * s, Weight::SEMIBOLD, Align::Center),
+                    false,
+                );
             }
         } else {
-            let (x, y) = (21. * s, layout.status.height as f32 / 2.);
+            let (x, y) = (21. * s, pill_orb_y);
             let center = layout.face_height() as f32 / 2.;
+            let orb_r = if layout.sharing || layout.recording.is_some() {
+                (7.5 * s).min(y - 2. * s).max(7.0 * s)
+            } else {
+                (11.8 * s).min(y - 2.5 * s).max(8.5 * s)
+            };
             let segment = |p: &mut Pixmap, a, b, color, width| {
                 if let Some(path) = line_path(a, b) {
                     stroke(p, &path, color, width * s);
                 }
             };
-            let pencil = |p: &mut Pixmap, x: f32, y: f32| {
+            let action_chip = |p: &mut Pixmap, r: Rect| {
+                let chip = inset(r, px(1.), px(1.));
+                if let Some(path) = rounded(chip, chip.height as f32 * 0.5) {
+                    fill(p, &path, ACTION_CHIP_BG);
+                    stroke(p, &path, ACTION_CHIP_RIM, (1. * s).max(0.9));
+                }
+            };
+            let pencil = |p: &mut Pixmap, px_x: f32, px_y: f32, scale_k: f32, color: Color| {
+                let k = s * scale_k;
                 segment(
                     p,
-                    (x - 5. * s, y + 5. * s),
-                    (x + 4. * s, y - 4. * s),
-                    INK,
-                    3.,
+                    (px_x - 4.4 * k, px_y + 4.4 * k),
+                    (px_x + 3.4 * k, px_y - 3.4 * k),
+                    color,
+                    2.4 * scale_k,
                 );
                 segment(
                     p,
-                    (x + 6. * s, y - 6. * s),
-                    (x + 6.2 * s, y - 6.2 * s),
-                    INK,
-                    3.,
+                    (px_x + 5.2 * k, px_y - 5.2 * k),
+                    (px_x + 5.4 * k, px_y - 5.4 * k),
+                    color,
+                    2.4 * scale_k,
                 );
             };
             if let Some(r) = layout.editor {
                 if *state == PillState::Editing {
-                    pencil(&mut p, x, y);
-                    self.editor(&mut p, r, editor, c.text(PlaceholderInput), s);
+                    draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Sky);
+                    pencil(&mut p, x, y, 0.82, SKY_NAVY);
+                    if let Some(well) = rounded(r, (r.height as f32 * 0.42).min(12. * s)) {
+                        fill(&mut p, &well, Color::rgba(255, 255, 255, 224));
+                        stroke(
+                            &mut p,
+                            &well,
+                            Color::rgba(56, 156, 250, 175),
+                            (1.15 * s).max(1.),
+                        );
+                    }
+                    let pad_x = px(10.).min(r.width / 4);
+                    self.editor(
+                        &mut p,
+                        inset(r, pad_x, 0),
+                        editor,
+                        c.text(PlaceholderInput),
+                        s,
+                    );
                 } else {
-                    pencil(&mut p, r.x as f32 + r.width as f32 / 2., center);
+                    action_chip(&mut p, r);
+                    pencil(
+                        &mut p,
+                        r.x as f32 + r.width as f32 / 2.,
+                        center,
+                        0.92,
+                        SKY_NAVY,
+                    );
                 }
             }
             let key = match state {
                 PillState::Listening if layout.muted => {
-                    segment(&mut p, (x, y - 6. * s), (x, y + 1. * s), MUTED, 4.);
-                    segment(&mut p, (x, y + 4. * s), (x, y + 7. * s), INK, 1.6);
+                    draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Muted);
+                    let k = orb_r / (11.8 * s);
                     segment(
                         &mut p,
-                        (x - 6. * s, y - 6. * s),
-                        (x + 6. * s, y + 6. * s),
-                        COAL,
-                        4.,
+                        (x, y - 4.4 * s * k),
+                        (x, y + 0.8 * s * k),
+                        MUTED,
+                        3.2 * k,
                     );
                     segment(
                         &mut p,
-                        (x - 6. * s, y - 6. * s),
-                        (x + 6. * s, y + 6. * s),
-                        INK,
-                        1.6,
+                        (x, y + 3.2 * s * k),
+                        (x, y + 5.4 * s * k),
+                        SKY_NAVY,
+                        1.5 * k,
+                    );
+                    segment(
+                        &mut p,
+                        (x - 4.8 * s * k, y - 4.8 * s * k),
+                        (x + 4.8 * s * k, y + 4.8 * s * k),
+                        Color::rgb(236, 243, 252),
+                        3.4 * k,
+                    );
+                    segment(
+                        &mut p,
+                        (x - 4.8 * s * k, y - 4.8 * s * k),
+                        (x + 4.8 * s * k, y + 4.8 * s * k),
+                        SKY_NAVY,
+                        1.5 * k,
                     );
                     StatusMicMuted
                 }
                 PillState::Listening => {
-                    for dx in [-5., 0., 5.] {
-                        let h = if dx == 0. { 6. } else { 3. };
+                    draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Sky);
+                    let k = orb_r / (11.8 * s);
+                    for dx in [-4.0_f32, 0., 4.0] {
+                        let h = if dx == 0. { 4.8 } else { 2.5 } * k;
                         let color = if dx == 0. && voice.is_some() {
                             ACCENT
                         } else {
-                            INK
+                            SKY_NAVY
                         };
                         segment(
                             &mut p,
-                            (x + dx * s, y - h * s),
-                            (x + dx * s, y + h * s),
+                            (x + dx * s * k, y - h * s),
+                            (x + dx * s * k, y + h * s),
                             color,
-                            2.4,
+                            2.2 * k,
                         );
                     }
                     StatusListening
                 }
                 PillState::Paused => {
-                    for dx in [-3., 3.] {
+                    draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Paused);
+                    let k = orb_r / (11.8 * s);
+                    for dx in [-2.6_f32, 2.6] {
                         segment(
                             &mut p,
-                            (x + dx * s, y - 5. * s),
-                            (x + dx * s, y + 5. * s),
-                            AMBER,
-                            3.,
+                            (x + dx * s * k, y - 4.2 * s * k),
+                            (x + dx * s * k, y + 4.2 * s * k),
+                            Color::rgb(120, 53, 15),
+                            2.6 * k,
                         );
                     }
                     if let Some(r) = layout.resume {
+                        action_chip(&mut p, r);
                         let cx = r.x as f32 + r.width as f32 / 2.;
                         let y = center;
                         let mut triangle = PathBuilder::new();
-                        triangle.move_to(cx - 4. * s, y - 6. * s);
-                        triangle.line_to(cx + 6. * s, y);
-                        triangle.line_to(cx - 4. * s, y + 6. * s);
+                        triangle.move_to(cx - 3.6 * s, y - 5.2 * s);
+                        triangle.line_to(cx + 5.2 * s, y);
+                        triangle.line_to(cx - 3.6 * s, y + 5.2 * s);
                         triangle.close();
-                        fill(&mut p, &triangle.finish().unwrap(), INK);
+                        if let Some(tri) = triangle.finish() {
+                            fill(&mut p, &tri, SKY_NAVY);
+                            stroke(&mut p, &tri, SKY_NAVY, (1. * s).max(0.8));
+                        }
                     }
                     StatusPausedShort
                 }
                 PillState::Running => {
-                    fill(
-                        &mut p,
-                        &PathBuilder::from_circle(x, y, 6. * s).unwrap(),
-                        ACCENT,
-                    );
-                    stroke(
-                        &mut p,
-                        &line_path((x - 2. * s, y), (x + 2. * s, y)).unwrap(),
-                        INK,
-                        2. * s,
-                    );
+                    draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Running);
+                    let k = orb_r / (11.8 * s);
+                    if let Some(halo) = PathBuilder::from_circle(x, y, 5.4 * s * k) {
+                        fill(&mut p, &halo, Color::rgba(255, 255, 255, 228));
+                    }
+                    if let Some(core) = PathBuilder::from_circle(x, y, 4.0 * s * k) {
+                        fill(&mut p, &core, ACCENT);
+                    }
+                    if let Some(spark) = PathBuilder::from_circle(x, y, 1.45 * s * k) {
+                        fill(&mut p, &spark, Color::rgb(255, 255, 255));
+                    }
                     match phase {
                         Some(HudPhase::Thinking) => PhaseThinking,
                         Some(HudPhase::Locating) => PhaseLocating,
@@ -1217,12 +1650,15 @@ impl Renderer {
                     }
                 }
                 PillState::Ready | PillState::Terminated => {
-                    let path = PathBuilder::from_circle(x, y, 5. * s).unwrap();
                     if *state == PillState::Terminated {
-                        fill(&mut p, &path, MUTED);
+                        draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Stopped);
+                        if let Some(dot) = PathBuilder::from_circle(x, y, 3.6 * s) {
+                            fill(&mut p, &dot, MUTED);
+                        }
                         StatusStopped
                     } else {
-                        stroke(&mut p, &path, INK, 1.8 * s);
+                        draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Sky);
+                        draw_ready_emblem(&mut p, x, y, orb_r, s);
                         StatusReady
                     }
                 }
@@ -1331,12 +1767,18 @@ impl Renderer {
                 height: px(16.),
             };
             let path = rounded(badge, 5. * s).ok_or_else(OverlayError::sharing_unavailable)?;
-            fill(&mut p, &path, AMBER);
+            fill(&mut p, &path, LIVE_AMBER_BG);
+            stroke(
+                &mut p,
+                &path,
+                Color::rgba(196, 128, 12, 165),
+                (0.85 * s).max(0.8),
+            );
             if self.text(
                 &mut p,
                 badge,
                 I18nCatalog::new(layout.locale).text(MsgKey::FrameTapLiveBadge),
-                COAL,
+                INK,
                 (12. * s, Weight::BOLD, Align::Center),
                 false,
             ) == 0
@@ -1345,25 +1787,41 @@ impl Renderer {
             }
         }
         if let Some(b) = layout.stop {
+            let pill_stop = inset(b, px(0.5), px(1.));
+            if let Some(path) = rounded(pill_stop, pill_stop.height as f32 * 0.5) {
+                fill(&mut p, &path, DANGER_BG);
+                stroke(&mut p, &path, DANGER_RIM, (1. * s).max(0.9));
+            }
+            let stop_text = c.text(BtnStop);
+            let label_w = measure_text(&mut self.fonts, stop_text, None, s, Weight::SEMIBOLD).0;
+            let sq_w = px(9.);
+            let gap = px(6.);
+            let pad = px(7.);
+            let content_w = sq_w + gap + label_w;
+            let start_x = b.x
+                + (b.width.saturating_sub(content_w) / 2)
+                    .max(pad)
+                    .min(b.width.saturating_sub(sq_w + gap)) as i32;
             let square = Rect {
-                x: b.x + px(8.) as i32,
-                y: b.y + (b.height.saturating_sub(px(10.)) / 2) as i32,
-                width: px(10.),
-                height: px(10.),
+                x: start_x,
+                y: b.y + (b.height.saturating_sub(sq_w) / 2) as i32,
+                width: sq_w,
+                height: sq_w,
             };
-            if let Some(path) = rounded(square, 2. * s) {
+            if let Some(path) = rounded(square, 2.2 * s) {
                 fill(&mut p, &path, ACCENT);
             }
+            let label_x = start_x + (sq_w + gap) as i32;
             let label = Rect {
-                x: b.x + px(26.) as i32,
-                width: b.width.saturating_sub(px(26.)),
+                x: label_x,
+                width: (b.x + b.width as i32 - label_x).max(0) as u32,
                 ..b
             };
             self.text(
                 &mut p,
                 label,
-                c.text(BtnStop),
-                Color::rgb(255, 182, 156),
+                stop_text,
+                DANGER_INK,
                 (14. * s, Weight::SEMIBOLD, Align::Left),
                 false,
             );
@@ -1437,7 +1895,7 @@ impl Marks<'_> {
         if let Some(path) = PathBuilder::from_circle(x, y, radius * s) {
             self.mark(&path, 3.);
             stroke(self.pixels, &path, alpha(COAL, opacity), 3.5 * s);
-            stroke(self.pixels, &path, alpha(INK, opacity), 1.5 * s);
+            stroke(self.pixels, &path, alpha(CANVAS_STROKE, opacity), 1.5 * s);
         }
     }
 
@@ -1599,8 +2057,8 @@ impl Renderer {
             badge.y -= workspace.y;
             if let Some(path) = rounded(badge, 10. * s) {
                 marks.mark(&path, 2.);
-                fill(marks.pixels, &path, DARK);
-                stroke(marks.pixels, &path, RIM, 1.5 * s);
+                fill(marks.pixels, &path, SURFACE_CHIP);
+                stroke(marks.pixels, &path, CHIP_RIM, 1.5 * s);
                 self.wrapped(
                     marks.pixels,
                     inset(badge, (10. * s).round() as u32, 0),
@@ -1749,7 +2207,7 @@ mod tests {
                 assert_eq!([mic.red(), mic.green(), mic.blue()], [217, 78, 40]);
                 let text = layout.status;
                 let right = (text.x as u32) + text.width;
-                let has_ink = |x| (3..41).any(|y| short.pixel(x, y).unwrap().red() > 140);
+                let has_ink = |x| (3..41).any(|y| short.pixel(x, y).unwrap().red() < 140);
                 assert!(!(text.x as u32..right - 64).any(has_ink));
                 assert!((right - 8..right).any(has_ink));
                 let long = "speech ".repeat(40);
@@ -1809,7 +2267,10 @@ mod tests {
             let (w, h) = (frame.pill.width(), frame.pill.height());
             assert!((w - 8..w).any(|x| vermilion(x, 38)));
             assert!((h - 8..h).any(|y| vermilion(40, y)));
-            assert!((14..46).any(|y| (18..60).any(|x| color(x, y).green() > 190)));
+            assert!((14..46).any(|y| (18..60).any(|x| {
+                let c = color(x, y);
+                c.red() < 100 && c.green() < 100 && c.blue() < 100
+            })));
             assert_eq!(frame.layout.status.x, 18);
         }
     }
@@ -1946,5 +2407,49 @@ mod tests {
             };
             assert!(paint(first).data() != paint(second).data());
         }
+    }
+
+    #[test]
+    fn frosted_sky_pill_uses_light_shell_dark_ink_and_sky_medallion() {
+        let mut renderer = Renderer::new();
+        let host = Rect {
+            x: 0,
+            y: 0,
+            width: 1200,
+            height: 800,
+        };
+        let scene = Scene {
+            revision: 1,
+            bounds: host,
+            shapes: vec![],
+            pill: PillState::Ready,
+        };
+        let frame = renderer
+            .render(&scene, host, host, &HudPresentation::None, 0)
+            .unwrap();
+        let pill = &frame.pill;
+        // Transparent outer corner, crisp full-alpha rim, exact 240 interior opacity on light shell.
+        assert_eq!(pill.pixel(0, 0).unwrap().alpha(), 0);
+        assert_eq!(pill.pixel(pill.width() / 2, 0).unwrap().alpha(), 255);
+        let body = pill.pixel(pill.width() / 2, 4).unwrap();
+        assert_eq!(body.alpha(), 240);
+        assert!(body.red() > 190 && body.green() > 200 && body.blue() > 215);
+        // Skydive sky-blue glow exists inside the left cloud medallion region.
+        let has_sky_aura = (8..34).any(|y| {
+            (8..34).any(|x| {
+                let c = pill.pixel(x, y).unwrap();
+                c.blue() > 200 && c.blue().saturating_sub(c.red()) > 50
+            })
+        });
+        assert!(has_sky_aura);
+        // Dark high-contrast ink exists in the status text region.
+        let status = frame.layout.status;
+        let has_dark_ink = (status.y as u32..status.y as u32 + status.height).any(|y| {
+            (status.x as u32..status.x as u32 + status.width).any(|x| {
+                let c = pill.pixel(x, y).unwrap();
+                c.red() < 90 && c.green() < 90 && c.blue() < 110
+            })
+        });
+        assert!(has_dark_ink);
     }
 }

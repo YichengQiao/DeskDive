@@ -12,16 +12,25 @@ use crate::{
     overlay::{
         OverlayError,
         foreground::target_key,
-        render::{draw_buffer, face, fill, rounded, stroke},
+        render::{
+            ACCENT as VERMILION, AMBER as PAUSE, DANGER_BG, DANGER_INK as ACTION_INK, DANGER_RIM,
+            INK, MUTED as SECONDARY, OrbTone, SKY_ACCENT, draw_buffer, draw_cloud_medallion,
+            draw_ready_emblem, face, fill, rounded, stroke,
+        },
     },
     recording::{RecordingErrorCode, RecordingState, RecordingStatus},
 };
 
-const INK: Color = Color::rgb(244, 241, 234);
-const SECONDARY: Color = Color::rgb(194, 191, 184);
-const VERMILION: Color = Color::rgb(217, 78, 40);
-const ACTION_INK: Color = Color::rgb(255, 182, 156);
-const PAUSE: Color = Color::rgb(255, 211, 148);
+const SKY_NAVY: Color = Color::rgb(10, 22, 71);
+const TILE_BG: Color = Color::rgba(255, 255, 255, 198);
+const TILE_RIM: Color = Color::rgba(130, 168, 228, 126);
+const FOOTER_BG: Color = Color::rgba(255, 255, 255, 148);
+const FOOTER_RIM: Color = Color::rgba(142, 174, 226, 98);
+const SELECTED_BG: Color = Color::rgba(56, 189, 248, 42);
+const SELECTED_RIM: Color = Color::rgba(56, 156, 250, 118);
+const HOVER_BG: Color = Color::rgba(20, 114, 235, 22);
+const DIVIDER_INK: Color = Color::rgba(128, 160, 212, 72);
+const SCROLL_THUMB: Color = Color::rgba(100, 116, 139, 136);
 
 impl WatchStatus {
     pub(crate) fn ui_state(&self) -> Option<MsgKey> {
@@ -76,6 +85,16 @@ impl QuickPanel {
             None
         } else {
             Some((catalog.text(MsgKey::RecStart), PanelAction::StartRecording))
+        }
+    }
+
+    /// Bind the tray menu HUD visibility label and hidden state to the same snapshot.
+    pub fn hud_visibility_entry(&self) -> (bool, &'static str) {
+        let catalog = I18nCatalog::new(self.settings.locale);
+        if self.settings.hud_style == HudStyle::TrayOnly {
+            (true, catalog.text(MsgKey::PanelShowHud))
+        } else {
+            (false, catalog.text(MsgKey::PanelTrayOnly))
         }
     }
 }
@@ -152,8 +171,16 @@ enum Symbol {
     Back,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetStyle {
+    Row,
+    Tile,
+    DangerTile,
+    Footer,
+}
+
 enum Content {
-    Target(PanelTarget, bool),
+    Target(PanelTarget, bool, TargetStyle),
     Text(Box<Buffer>, Color),
     Icon(Symbol),
     Divider,
@@ -302,7 +329,15 @@ impl Sheet<'_> {
             height = height.max(label.height + 12.);
             self.add(
                 [left, self.y, width, height],
-                Content::Target(PanelTarget::Action(action), false),
+                Content::Target(
+                    PanelTarget::Action(action),
+                    false,
+                    if stop {
+                        TargetStyle::DangerTile
+                    } else {
+                        TargetStyle::Tile
+                    },
+                ),
             );
             let x = left + (width - label.width - 20.) / 2.;
             self.icon(icon, x, self.y + height / 2.);
@@ -371,7 +406,7 @@ impl Sheet<'_> {
         if let Some(target) = target {
             self.add(
                 [16., self.y, self.right - 16., h],
-                Content::Target(target, selected),
+                Content::Target(target, selected, TargetStyle::Row),
             );
         }
         if selected || disclosure {
@@ -419,7 +454,7 @@ impl Sheet<'_> {
         ] {
             self.add(
                 [x, self.y, label.width + 16., h],
-                Content::Target(PanelTarget::Action(action), false),
+                Content::Target(PanelTarget::Action(action), false, TargetStyle::Footer),
             );
             let top = self.y + (h - label.height) / 2.;
             self.text(label, x + 8., top, INK);
@@ -851,7 +886,7 @@ impl Popover {
                 ..thumb
             };
             if let Some(path) = rounded(visual, 3. * s) {
-                fill(&mut view.pixels, &path, SECONDARY);
+                fill(&mut view.pixels, &path, SCROLL_THUMB);
             }
             view.scroll = Some(Scrollbar {
                 track,
@@ -892,19 +927,51 @@ impl Painter<'_> {
                 continue;
             }
             match content {
-                Content::Target(target, selected) => {
+                Content::Target(target, selected, style) => {
                     let hit = Rect {
                         y: b.y.max(0) + top as i32,
                         height: (bottom - b.y.max(0)) as u32,
                         ..b
                     };
                     self.hits.push((hit, target.clone()));
-                    if let Some(path) = rounded(b, 9. * s) {
-                        if *selected {
-                            fill(pixels, &path, Color::rgb(53, 53, 57));
+                    let radius = match style {
+                        TargetStyle::Tile | TargetStyle::DangerTile => 11. * s,
+                        TargetStyle::Footer => 10. * s,
+                        TargetStyle::Row => 9. * s,
+                    };
+                    let visual = if *style == TargetStyle::Footer {
+                        let pad = (2. * s).round() as u32;
+                        Rect {
+                            y: b.y + pad as i32,
+                            height: b.height.saturating_sub(pad),
+                            ..b
+                        }
+                    } else {
+                        b
+                    };
+                    if let Some(path) = rounded(visual, radius) {
+                        match style {
+                            TargetStyle::Tile => {
+                                fill(pixels, &path, TILE_BG);
+                                stroke(pixels, &path, TILE_RIM, (1. * s).max(0.9));
+                            }
+                            TargetStyle::DangerTile => {
+                                fill(pixels, &path, DANGER_BG);
+                                stroke(pixels, &path, DANGER_RIM, (1. * s).max(0.9));
+                            }
+                            TargetStyle::Footer => {
+                                fill(pixels, &path, FOOTER_BG);
+                                stroke(pixels, &path, FOOTER_RIM, (1. * s).max(0.9));
+                            }
+                            TargetStyle::Row => {
+                                if *selected {
+                                    fill(pixels, &path, SELECTED_BG);
+                                    stroke(pixels, &path, SELECTED_RIM, (1. * s).max(0.9));
+                                }
+                            }
                         }
                         if self.hovered == Some(target) {
-                            fill(pixels, &path, Color::rgba(244, 241, 234, 16));
+                            fill(pixels, &path, HOVER_BG);
                         }
                     }
                 }
@@ -914,7 +981,7 @@ impl Painter<'_> {
                 Content::Icon(icon) => icon.draw(pixels, b, s),
                 Content::Divider => {
                     if let Some(path) = rounded(Rect { height: 1, ..b }, 0.) {
-                        fill(pixels, &path, Color::rgba(244, 241, 234, 36));
+                        fill(pixels, &path, DIVIDER_INK);
                     }
                 }
             }
@@ -936,23 +1003,46 @@ impl Symbol {
                 stroke(dst, &path, color, width * s);
             }
         };
-        let circle = |r| PathBuilder::from_circle(x + 8. * s, y + 8. * s, r * s).unwrap();
+        let cx = x + 8. * s;
+        let cy = y + 8. * s;
+        let circle = |r| PathBuilder::from_circle(cx, cy, r * s).unwrap();
         match self {
-            Self::Status(SessionState::Paused) | Self::Pause => {
+            Self::Status(SessionState::Paused) => {
+                draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Paused);
+                for dx in [-2.0_f32, 2.0] {
+                    line(
+                        dst,
+                        &[(8. + dx, 5.), (8. + dx, 11.)],
+                        Color::rgb(120, 53, 15),
+                        2.0,
+                    );
+                }
+            }
+            Self::Pause => {
                 for x in [5., 11.] {
-                    line(dst, &[(x, 3.), (x, 13.)], PAUSE, 2.8);
+                    line(dst, &[(x, 3.), (x, 13.)], PAUSE, 2.6);
                 }
             }
             Self::Status(SessionState::Listening) => {
-                for (x, h) in [(3., 2.), (8., 5.), (13., 2.)] {
-                    line(dst, &[(x, 8. - h), (x, 8. + h)], INK, 2.);
+                draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Sky);
+                for (dx, h) in [(-2.8_f32, 1.8), (0., 3.6), (2.8, 1.8)] {
+                    line(dst, &[(8. + dx, 8. - h), (8. + dx, 8. + h)], SKY_NAVY, 1.6);
                 }
             }
             Self::Status(SessionState::Running) => {
-                fill(dst, &circle(6.), VERMILION);
-                line(dst, &[(8., 6.), (8., 10.)], INK, 2.);
+                draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Running);
+                fill(dst, &circle(4.3), Color::rgba(255, 255, 255, 228));
+                fill(dst, &circle(3.1), VERMILION);
+                fill(dst, &circle(1.15), Color::rgb(255, 255, 255));
             }
-            Self::Status(_) => stroke(dst, &circle(5.), INK, 1.6 * s),
+            Self::Status(SessionState::Terminated) => {
+                draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Stopped);
+                fill(dst, &circle(2.6), SECONDARY);
+            }
+            Self::Status(_) => {
+                draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Sky);
+                draw_ready_emblem(dst, cx, cy, 8.2 * s, s);
+            }
             Self::Stop => {
                 let inset = (3. * s).round() as i32;
                 let side = (10. * s).round() as u32;
@@ -963,27 +1053,32 @@ impl Symbol {
                         width: side,
                         height: side,
                     },
-                    2. * s,
+                    2.2 * s,
                 ) {
                     fill(dst, &path, VERMILION);
                 }
             }
-            Self::Resume => line(dst, &[(4., 2.), (13., 8.), (4., 14.), (4., 2.)], INK, 1.8),
+            Self::Resume => line(
+                dst,
+                &[(4., 2.), (13., 8.), (4., 14.), (4., 2.)],
+                SKY_NAVY,
+                1.8,
+            ),
             Self::Forward => line(dst, &[(6., 4.), (10., 8.), (6., 12.)], SECONDARY, 1.6),
             Self::Back => line(dst, &[(10., 4.), (6., 8.), (10., 12.)], SECONDARY, 1.6),
-            Self::Check => line(dst, &[(2., 8.), (6., 12.), (14., 4.)], INK, 2.),
+            Self::Check => line(dst, &[(2., 8.), (6., 12.), (14., 4.)], SKY_ACCENT, 2.2),
             Self::Mic(muted) => {
-                line(dst, &[(8., 3.), (8., 7.)], INK, 4.);
+                line(dst, &[(8., 3.), (8., 7.)], SKY_NAVY, 3.8);
                 line(
                     dst,
                     &[(3., 7.), (4., 10.), (8., 12.), (12., 10.), (13., 7.)],
-                    INK,
+                    SKY_NAVY,
                     1.6,
                 );
-                line(dst, &[(8., 12.), (8., 15.)], INK, 1.6);
+                line(dst, &[(8., 12.), (8., 15.)], SKY_NAVY, 1.6);
                 if muted {
-                    line(dst, &[(2., 2.), (14., 14.)], Color::rgb(20, 21, 24), 4.);
-                    line(dst, &[(2., 2.), (14., 14.)], INK, 1.6);
+                    line(dst, &[(2., 2.), (14., 14.)], Color::rgb(248, 251, 255), 3.8);
+                    line(dst, &[(2., 2.), (14., 14.)], ACTION_INK, 1.6);
                 }
             }
         }

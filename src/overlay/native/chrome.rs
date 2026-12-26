@@ -325,6 +325,14 @@ impl Chrome {
         self.motion.hovered = inside;
         changed
     }
+    pub fn body_contains(&self, layout: &PillLayout, local: (i32, i32)) -> bool {
+        if self.compact {
+            self.visible && layout.orb.contains(local.0, local.1)
+        } else {
+            layout.contains(local.0, local.1)
+        }
+    }
+
     /// Called only after the displayed controls and any prior Stop have had priority.
     pub fn body_press(
         &mut self,
@@ -333,12 +341,7 @@ impl Chrome {
         press: Option<(i32, i32)>,
         skin: &SkinId,
     ) {
-        let inside = if self.compact {
-            self.visible && layout.orb.contains(local.0, local.1)
-        } else {
-            layout.contains(local.0, local.1)
-        };
-        if !inside {
+        if !self.body_contains(layout, local) {
             return;
         }
         if let Some(start) = press {

@@ -706,6 +706,37 @@ fn status_item_keeps_distinct_recording_tags_when_the_menu_refreshes() {
     assert!(panel.tray_tooltip().contains("REC 00:00"));
     panel.recording.state = RecordingState::Unavailable;
     assert!(tray_macos::recording_entry(&panel).is_none());
+
+    panel.settings.hud_style = deskdive::config::HudStyle::Pill;
+    let (hide_tag, hide_label) = tray_macos::hud_visibility_entry(&panel);
+    assert_eq!(hide_label, ru.text(MsgKey::PanelTrayOnly));
+    panel.settings.hud_style = deskdive::config::HudStyle::TrayOnly;
+    let (show_tag, show_label) = tray_macos::hud_visibility_entry(&panel);
+    assert_eq!(show_label, ru.text(MsgKey::PanelShowHud));
+    assert_ne!(hide_tag, show_tag);
+}
+
+#[test]
+fn macos_escape_and_double_click_guards_stay_scoped_to_focused_non_trusted_hud() {
+    assert!(viewport::is_plain_escape(53, 0));
+    for flags in [1 << 17, 1 << 18, 1 << 19, 1 << 20] {
+        assert!(!viewport::is_plain_escape(53, flags));
+    }
+    assert!(!viewport::is_plain_escape(36, 0));
+
+    assert!(viewport::is_double_click(1, 2, false, false));
+    assert!(!viewport::is_double_click(1, 1, false, false));
+    assert!(!viewport::is_double_click(1, 3, false, false));
+    assert!(!viewport::is_double_click(2, 2, false, false));
+    assert!(!viewport::is_double_click(1, 2, true, false));
+    assert!(!viewport::is_double_click(1, 2, false, true));
+
+    let appkit = include_str!("../src/overlay/macos/appkit.rs");
+    let handle = function_body(appkit, "fn handle(");
+    assert!(handle.contains("isKeyWindow"));
+    assert!(handle.contains("is_plain_escape"));
+    assert!(handle.contains("is_double_click"));
+    assert!(handle.contains("PillDoubleClick"));
 }
 
 #[test]
