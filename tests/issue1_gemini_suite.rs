@@ -2705,6 +2705,27 @@ async fn physical_f8_batches_queued_motion_without_crossing_release() {
 }
 
 #[tokio::test]
+async fn stalled_f8_repaint_preserves_takeover_from_queued_motion() {
+    use std::sync::atomic::Ordering;
+    let (io, owner, mut ws, _, clean) = pointing_session(ExecutionMode::Standard).await;
+    io.physical(f8(true));
+    assert_ne!(receive(&mut ws).await, clean);
+    io.stall_canvas.store(true, Ordering::Relaxed);
+    io.physical(InputKind::Motion { dx: 1., dy: 0. });
+    io.physical(InputKind::Motion { dx: 40., dy: 0. });
+    wait_for_stalled_canvas(&io).await;
+    io.stall_canvas.store(false, Ordering::Relaxed);
+    let status = timeout(Duration::from_secs(2), owner.status())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.pause_cause, Some(PauseCause::PhysicalTakeover));
+    assert_eq!(status.state, SessionState::Paused);
+    assert!(io.pointing_cue.lock().unwrap().is_none());
+    owner.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn finishing_a_turn_bounds_a_stalled_pointing_clear() {
     use std::sync::atomic::Ordering;
     let (io, owner, mut ws, _, clean) = pointing_session(ExecutionMode::Standard).await;

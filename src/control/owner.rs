@@ -34,7 +34,26 @@ use session::Step;
 pub(super) mod review;
 use review::Pending;
 
-type InputStream = futures::stream::Peekable<BoxStream<'static, Result<InputEvent, DesktopError>>>;
+struct InputStream {
+    source: futures::stream::Fuse<BoxStream<'static, Result<InputEvent, DesktopError>>>,
+    pending: VecDeque<Result<InputEvent, DesktopError>>,
+}
+
+impl InputStream {
+    fn new(source: BoxStream<'static, Result<InputEvent, DesktopError>>) -> Self {
+        Self {
+            source: source.fuse(),
+            pending: VecDeque::new(),
+        }
+    }
+
+    async fn next(&mut self) -> Option<Result<InputEvent, DesktopError>> {
+        match self.pending.pop_front() {
+            Some(event) => Some(event),
+            None => self.source.next().await,
+        }
+    }
+}
 
 const MAX_AUDIO_CHUNKS: usize = 512;
 const MAX_AUDIO_SAMPLES: usize = 24_000 * 60;
@@ -689,7 +708,7 @@ impl Owner {
         inputs: BoxStream<'static, Result<InputEvent, DesktopError>>,
         hud: BoxStream<'static, Result<OverlayEvent, OverlayError>>,
     ) {
-        let mut inputs = inputs.peekable();
+        let mut inputs = InputStream::new(inputs);
         let mut hud = hud.fuse();
         let mut adapter = self.desktop.adapter_events().fuse();
         let mut panel = self.overlay.panel_actions().fuse();
@@ -1263,7 +1282,7 @@ impl Owner {
             }
             Control::ReconnectMonitor(reply) => {
                 if self.monitor == MonitorState::Failed {
-                    *inputs = self.desktop.events().peekable();
+                    *inputs = InputStream::new(self.desktop.events());
                     self.set_monitor(MonitorState::AwaitingPhysicalInput);
                 }
                 let _ = reply.send(Ok(()));
@@ -1364,7 +1383,7 @@ impl Owner {
             }
             OverlayEvent::ResumeClicked { verified_origin } => {
                 if self.monitor == MonitorState::Failed {
-                    *inputs = self.desktop.events().peekable();
+                    *inputs = InputStream::new(self.desktop.events());
                     self.set_monitor(MonitorState::AwaitingPhysicalInput);
                     return;
                 }

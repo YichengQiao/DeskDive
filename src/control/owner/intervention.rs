@@ -3,7 +3,6 @@ use super::*;
 use crate::desktop::F8Edge;
 use crate::models::BrainVisual;
 use futures::FutureExt;
-use std::pin::Pin;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum InputUse {
@@ -14,20 +13,21 @@ pub(super) enum InputUse {
 
 const POINTING_BATCH: usize = 64;
 
-fn queued_motion(inputs: &mut InputStream) -> Option<(f64, f64)> {
-    // A boundary (including an input error) stays queued for the owner loop.
-    let Ok(InputEvent {
-        source: InputSource::Physical,
-        kind: InputKind::Motion { dx, dy },
-        ..
-    }) = Pin::new(&mut *inputs).peek().now_or_never()??
-    else {
-        return None;
-    };
-    let delta = (*dx, *dy);
-    // The peeked item is buffered, so this cannot wait for another event.
-    let _ = inputs.next().now_or_never();
-    Some(delta)
+impl InputStream {
+    // Retain the original events, including timestamps, until the HUD accepts the batch.
+    fn queued_motion(&mut self, index: usize) -> Option<(f64, f64)> {
+        if index == self.pending.len() {
+            self.pending.push_back(self.source.next().now_or_never()??);
+        }
+        match self.pending.get(index)? {
+            Ok(InputEvent {
+                source: InputSource::Physical,
+                kind: InputKind::Motion { dx, dy },
+                ..
+            }) => Some((*dx, *dy)),
+            _ => None,
+        }
+    }
 }
 
 /// Input and HUD activation are separate streams. Keep exact timestamps until
@@ -416,17 +416,20 @@ impl Owner {
             self.retire_pointing();
             return false;
         }
+        let mut batched = 0;
         if let InputUse::Pointing(cue) = self.input_use {
             // Only an accepted motion can reach here with an active cue. Clamp
             // each displacement before applying the next one at a screen edge.
-            for _ in 1..POINTING_BATCH {
-                let Some((dx, dy)) = queued_motion(inputs) else {
+            while batched < POINTING_BATCH - 1 {
+                let Some((dx, dy)) = inputs.queued_motion(batched) else {
                     break;
                 };
+                batched += 1;
                 point.x = shift(point.x, dx, frame.bounds.width);
                 point.y = shift(point.y, dy, frame.bounds.height);
             }
             if Some(point) == cue.point {
+                inputs.pending.drain(..batched);
                 return true;
             }
         }
@@ -436,11 +439,13 @@ impl Owner {
         };
         self.input_use = InputUse::Pointing(cue);
         if let Err(error) = self.paint_pointing().await {
+            // The owner must still evaluate later motion for physical takeover.
             self.retire_pointing();
             self.report_error(error);
             // The original request may already be queued on the native thread.
             let _ = self.paint_pointing().await;
         } else {
+            inputs.pending.drain(..batched);
             self.cue(cue);
         }
         true
@@ -621,8 +626,8 @@ async fn queued_motion_leaves_boundaries_and_monitor_loss_in_order() {
     };
     let physical = InputSource::Physical;
     let (tx, rx) = futures::channel::mpsc::unbounded();
-    let mut inputs = rx.boxed().peekable();
-    assert_eq!(queued_motion(&mut inputs), None);
+    let mut inputs = InputStream::new(rx.boxed());
+    assert_eq!(inputs.queued_motion(0), None);
     for boundary in [
         event(physical, key("F8", false)),
         event(physical, key("Escape", true)),
@@ -642,18 +647,19 @@ async fn queued_motion_leaves_boundaries_and_monitor_loss_in_order() {
         tx.unbounded_send(Ok(boundary.clone())).unwrap();
         tx.unbounded_send(Ok(event(physical, motion.clone())))
             .unwrap();
-        assert_eq!(queued_motion(&mut inputs), None);
+        assert_eq!(inputs.queued_motion(0), None);
         assert_eq!(inputs.next().await.unwrap().unwrap(), boundary);
-        assert_eq!(queued_motion(&mut inputs), Some((2., -3.)));
+        assert_eq!(inputs.queued_motion(0), Some((2., -3.)));
+        assert_eq!(inputs.next().await.unwrap().unwrap().kind, motion);
     }
     tx.unbounded_send(Err(DesktopError::Unavailable("monitor lost".into())))
         .unwrap();
     drop(tx);
-    assert_eq!(queued_motion(&mut inputs), None);
+    assert_eq!(inputs.queued_motion(0), None);
     assert!(matches!(
         inputs.next().await,
         Some(Err(DesktopError::Unavailable(_)))
     ));
-    assert_eq!(queued_motion(&mut inputs), None);
+    assert_eq!(inputs.queued_motion(0), None);
     assert!(inputs.next().await.is_none());
 }
