@@ -19,6 +19,12 @@ To isolate COM/MTA stalls and protect sensitive fields, Windows semantic snapsho
 - Semantic snapshots use a `1.5 s` helper budget on Windows so a real UIA walk can finish: on a two-monitor Windows desktop an 89-node snapshot took `250-300 ms` end to end, longer than the `250 ms` budget used for stateless probes, so every semantic-only `desktop_observe` failed with `semantic_only unavailable`. Other platforms keep the `250 ms` bound.
 - On Windows 10 LTSC KVM (`19044`), live `FocusedEntry` and `Snapshot` queries against foreground `notepad.exe` returned the exact HWND, app name, PID, process lifetime, `protected: false`, and all 27 Notepad UIA nodes (`69.09 ms` end-to-end `FocusedEntry`, `72.53 ms` end-to-end `Snapshot`, working set `11,501,568 B`, peak working set `12,128,256 B` / `11.57 MiB`).
 
+To check the helper on an isolated interactive Windows desktop, build and run these two tests on Windows so Cargo supplies the local helper executable. If Windows denies focus, click the edit field in each W3.9 fixture when prompted. The tests use synthetic text and do not require a screenshot.
+
+```powershell
+cargo test --locked --test native_win32_suite -- --ignored --nocapture --test-threads=1 supervised_uia_helper uia_class_exclusion
+```
+
 ## Window geometry and exact-HWND focus checks
 
 - **`DWMWA_EXTENDED_FRAME_BOUNDS` separation**: Visible window bounds read via `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` (alongside `DWMWA_CLOAKED`) are exposed as separate visible metadata and never silently shift screenshot capture coordinates.

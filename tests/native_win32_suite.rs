@@ -2132,7 +2132,10 @@ mod native_contract {
                     ""
                 }
             );
-            timeout(Duration::from_secs(10), async {
+            // The UIA fixtures may need a person to focus the child edit
+            // control. This wait ends before any helper deadline starts.
+            let seconds = if self.edit == 0 { 10 } else { 60 };
+            timeout(Duration::from_secs(seconds), async {
                 loop {
                     let active = unsafe { GetForegroundWindow() } == self.hwnd();
                     let mut gui = GUITHREADINFO {
@@ -2873,13 +2876,17 @@ mod native_contract {
         assert_eq!(bool::try_from(&value).unwrap(), expected);
     }
 
+    // The primary display starts at (0, 0). UIA does not need a pixel
+    // observation, which can fail independently on a protected desktop.
+    fn uia_fixture_bounds() -> Rect {
+        rect(200, 150, 320, 220)
+    }
+
     #[tokio::test]
     #[ignore = "requires an isolated interactive Windows desktop with UI Automation"]
     async fn supervised_uia_helper_preserves_password_evidence_and_prunes_private_metadata() {
-        let desktop = Win32Desktop::new().unwrap();
-        let (_, primary) = primary(&desktop).await;
         for password in [false, true] {
-            let window = Window::new(fixture_bounds(&primary), "W3.9 UIA fixture", Some(password));
+            let window = Window::new(uia_fixture_bounds(), "W3.9 UIA fixture", Some(password));
             window.activate().await;
             independent_uia_password(&window, password);
             let reply = uia_query(HelperKind::SemanticEntry, json!("FocusedEntry")).await;
@@ -2907,18 +2914,11 @@ mod native_contract {
     #[ignore = "requires interactive Windows UIA; class-only exclusion regression"]
     async fn uia_class_exclusion_matches_native_app_coverage() {
         let desktop = Win32Desktop::new().unwrap();
-        let (_, primary) = primary(&desktop).await;
-        let window = Window::new(
-            fixture_bounds(&primary),
-            "W3.9 class exclusion fixture",
-            Some(false),
-        );
+        let bounds = uia_fixture_bounds();
+        let window = Window::new(bounds, "W3.9 class exclusion fixture", Some(false));
         window.activate().await;
         let apps = [CLASS.into()];
-        assert_eq!(
-            desktop.app_coverage(primary.bounds, &apps),
-            AppCoverage::Excluded
-        );
+        assert_eq!(desktop.app_coverage(bounds, &apps), AppCoverage::Excluded);
         // Capture recognizes native window classes. The UIA path must reject
         // this same local fixture before reading its semantic metadata.
         let reply = uia_query(HelperKind::SemanticSnapshot, snapshot_request(&apps)).await;
