@@ -464,7 +464,7 @@ fn input_checks(
     report: &mut Report,
     caps: Capabilities,
     monitor_live: bool,
-    captured: bool,
+    capture_fix: Option<&str>,
     xwayland: bool,
 ) {
     let fix = if xwayland {
@@ -494,8 +494,14 @@ fn input_checks(
         .is_none_or(|proof| proof.relinquishment_bound > Duration::from_millis(100))
     {
         Some("physical takeover within 100 ms unverified")
-    } else if !caps.capture || !captured {
-        Some("desktop capture unavailable")
+    } else if !caps.capture || capture_fix.is_some() {
+        // Only reuse the desktop remedy when capture itself blocked supervision.
+        let remedy = if xwayland {
+            fix
+        } else {
+            capture_fix.unwrap_or(fix)
+        };
+        return supervised_actions(report, false, "desktop capture unavailable", remedy);
     } else {
         None
     };
@@ -856,11 +862,15 @@ async fn display(
     // A failed screen preflight must not fall through to a window-list or
     // image request, even when other grants are already in place.
     if cfg!(target_os = "macos") && !caps.capture {
-        input_checks(report, caps, monitoring, false, xwayland);
+        input_checks(report, caps, monitoring, Some(DISPLAY_FIX), xwayland);
         return Err("Screen capture unavailable".into());
     }
     let observation = desktop.observe(request.clone()).await;
-    input_checks(report, caps, monitoring, observation.is_ok(), xwayland);
+    let capture_fix = observation
+        .as_ref()
+        .err()
+        .map(|error| desktop_error_fix(&error.to_string()));
+    input_checks(report, caps, monitoring, capture_fix, xwayland);
     let obs = observation?;
     x11_image(report, xwayland_server, &obs.frame);
     for m in &obs.monitors {
@@ -1425,7 +1435,13 @@ mod tests {
                 capture: true,
                 ..Default::default()
             };
-            input_checks(&mut report, caps, live, capture, false);
+            input_checks(
+                &mut report,
+                caps,
+                live,
+                (!capture).then_some(DISPLAY_FIX),
+                false,
+            );
             let checks = serde_json::to_value(&report.0).unwrap();
             assert_eq!(checks[0]["name"], "Input injection");
             assert_eq!(checks[0]["ok"], raw);
@@ -1727,6 +1743,43 @@ mod tests {
             assert!(!fix.contains("xvfb-run") && !fix.contains("-listen tcp"));
         }
         assert_eq!(desktop_error_fix("display vanished"), DISPLAY_FIX);
+    }
+
+    #[test]
+    fn capture_refusal_has_one_repair_step_unless_input_is_also_unavailable() {
+        use super::{Capabilities, Duration, Locale, Report, input_checks};
+        use deskdive::desktop::{InterventionCapability, InterventionSource};
+
+        let caps = Capabilities {
+            input_injection: true,
+            physical_input_monitoring: true,
+            intervention: Some(InterventionCapability {
+                source: InterventionSource::Win32LowLevelHook,
+                relinquishment_bound: Duration::from_millis(100),
+            }),
+            capture: true,
+            ..Default::default()
+        };
+        let reason = "Desktop unavailable: Unverified DeskDive HUD capture exclusion";
+        let fix = desktop_error_fix(reason);
+        for live in [true, false] {
+            let mut report = Report::default();
+            input_checks(&mut report, caps, live, Some(fix), false);
+            report.check(super::DoctorCheckDesktop, false, reason, fix);
+            let mut output = Vec::new();
+            report.write(&mut output, true, Locale::En).unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            let actions = &json["checks"][1];
+            assert_eq!(actions["ok"], false);
+            if live {
+                assert_eq!(actions["fix"], fix);
+                assert_eq!(json["next_steps"], serde_json::json!([fix]));
+            } else {
+                assert_eq!(actions["detail"], "physical input monitor unavailable");
+                assert_eq!(actions["fix"], DISPLAY_FIX);
+                assert_eq!(json["next_steps"], serde_json::json!([DISPLAY_FIX, fix]));
+            }
+        }
     }
 
     #[test]
