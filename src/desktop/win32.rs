@@ -389,52 +389,115 @@ struct Coverage {
 }
 
 impl Coverage {
+    fn protected_window(&self, bounds: Option<Rect>) -> Option<&'static str> {
+        let Some(r) = bounds else {
+            return Some("protected_bounds_unknown");
+        };
+        let b = self.bounds;
+        // A protected window wholly outside the source is harmless.
+        let outside = r.x.saturating_add_unsigned(r.width) <= b.x
+            || r.y.saturating_add_unsigned(r.height) <= b.y
+            || b.x.saturating_add_unsigned(b.width) <= r.x
+            || b.y.saturating_add_unsigned(b.height) <= r.y;
+        (!outside).then_some("protected_overlap")
+    }
+
     fn check(&self) -> Result<(), DesktopError> {
+        struct Scan<'a> {
+            source: &'a Coverage,
+            reason: &'static str,
+        }
+
         unsafe extern "system" fn inspect(hwnd: HWND, data: LPARAM) -> i32 {
-            let source = unsafe { &*(data as *const Coverage) };
+            // EnumWindows calls us synchronously, with the stack-local scan below.
+            let scan = unsafe { &mut *(data as *mut Scan<'_>) };
+            let source = scan.source;
             if unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } {
                 return 1;
             }
             let mut affinity = WDA_NONE;
             let known = unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) != 0 };
             if window_class(hwnd).as_deref() == Some("DeskDive.Layer") {
-                return i32::from(capture::proven(
+                let proven = capture::proven(
                     known && affinity == WDA_EXCLUDEFROMCAPTURE,
                     source.revision,
                     unsafe { GetPropW(hwnd, PIXEL_PROOF) } as usize,
                     unsafe { GetPropW(hwnd, WGC_DISPLAYS) } as usize,
                     source.wgc_display,
-                ));
-            }
-            if known && affinity != WDA_NONE {
-                // A protected window wholly outside the source is harmless.
-                let Some(r) = focus::outer_bounds(hwnd) else {
-                    return 0;
-                };
-                let b = source.bounds;
-                return i32::from(
-                    r.x.saturating_add_unsigned(r.width) <= b.x
-                        || r.y.saturating_add_unsigned(r.height) <= b.y
-                        || b.x.saturating_add_unsigned(b.width) <= r.x
-                        || b.y.saturating_add_unsigned(b.height) <= r.y,
                 );
+                if !proven {
+                    scan.reason = "hud_proof_unavailable";
+                }
+                return i32::from(proven);
+            }
+            if known
+                && affinity != WDA_NONE
+                && let Some(reason) = source.protected_window(focus::outer_bounds(hwnd))
+            {
+                scan.reason = reason;
+                return 0;
             }
             1
         }
 
+        let mut scan = Scan {
+            source: self,
+            reason: "window_enumeration_failed",
+        };
         let foreground = unsafe { GetForegroundWindow() };
         if !foreground.is_null()
             && matches!(
                 focused_editable(foreground, false),
                 Some((_, TextTarget::Protected))
             )
-            || unsafe { EnumWindows(Some(inspect), std::ptr::from_ref(self) as LPARAM) } == 0
         {
-            return Err(DesktopError::Unavailable(
-                "Protected content or unverified HUD exclusion".into(),
-            ));
+            scan.reason = "protected_entry";
+        } else if unsafe { EnumWindows(Some(inspect), std::ptr::from_mut(&mut scan) as LPARAM) }
+            != 0
+        {
+            return Ok(());
         }
-        Ok(())
+        // Only a fixed category reaches the local log. Keep the remote error unchanged.
+        tracing::debug!(
+            stage = "capture_coverage",
+            reason = scan.reason,
+            "Windows capture refused"
+        );
+        Err(DesktopError::Unavailable(
+            "Protected content or unverified HUD exclusion".into(),
+        ))
+    }
+}
+
+#[test]
+fn protected_window_requires_known_nonoverlapping_bounds() {
+    let source = Coverage {
+        bounds: Rect {
+            x: -100,
+            y: 50,
+            width: 100,
+            height: 100,
+        },
+        revision: 1,
+        wgc_display: 0,
+    };
+    let check = |x, y| {
+        source.protected_window(Some(Rect {
+            x,
+            y,
+            width: 10,
+            height: 10,
+        }))
+    };
+    assert_eq!(
+        source.protected_window(None),
+        Some("protected_bounds_unknown")
+    );
+    for (x, y) in [(-110, 50), (0, 50), (-100, 40), (-100, 150)] {
+        assert_eq!(check(x, y), None);
+    }
+    for (x, y) in [(-109, 50), (-1, 50), (-100, 41), (-100, 149)] {
+        assert_eq!(check(x, y), Some("protected_overlap"));
     }
 }
 

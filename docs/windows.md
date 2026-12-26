@@ -47,6 +47,8 @@ UAC can switch to a secure desktop that DeskDive cannot observe. Handle that pro
 
 ## Capture exclusion and Hide fallback
 
+If an attached action reports `input_unavailable` and observation also fails, check the Owner's local log with `--log off,desktop=debug`. A `capture_coverage` event means DeskDive refused a frame. The reason distinguishes a protected edit field (`protected_entry`), an overlapping protected window (`protected_overlap`), unknown bounds (`protected_bounds_unknown`), missing HUD exclusion proof (`hud_proof_unavailable`) and failed window enumeration (`window_enumeration_failed`). The event omits window names, IDs and coordinates. A failed capture alone says nothing about whether the browser could take focus.
+
 - DeskDive uses Windows Graphics Capture (WGC) for supported single displays. If D3D11 does not support the requested output size, DeskDive resizes the same frame on the CPU. Multi-display captures, basic virtual adapters and systems without WGC use GDI. DeskDive rejects the frame if it cannot verify HUD exclusion.
 - When Windows display affinity (`SetWindowDisplayAffinity` / `GetWindowDisplayAffinity`) is effective, optional `[ui] share_annotations = true` allows sharing only the separate non-interactive passive annotation layer. Pill, Panel, Canvas, Confirm, review previews, and `REC` remain strictly excluded.
 - When `GetWindowDisplayAffinity` returns `0` (for example on virtual basic display adapters such as `Microsoft Basic Display Adapter` inside offline VMs), DeskDive refuses passive-layer sharing and falls back to hiding every HUD layer during capture.
