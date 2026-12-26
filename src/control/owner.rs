@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use futures::{StreamExt, future::BoxFuture, stream::BoxStream};
+use futures::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -709,7 +709,8 @@ impl Owner {
         hud: BoxStream<'static, Result<OverlayEvent, OverlayError>>,
     ) {
         let mut inputs = InputStream::new(inputs);
-        let mut hud = hud.fuse();
+        let mut hud = hud.fuse().peekable();
+        let mut controls = futures::stream::poll_fn(|cx| controls.poll_recv(cx)).peekable();
         let mut adapter = self.desktop.adapter_events().fuse();
         let mut panel = self.overlay.panel_actions().fuse();
         let mut tray_actions = self
@@ -814,6 +815,29 @@ impl Owner {
                             && self.intervention_available()
                         {
                             self.set_monitor(MonitorState::Healthy);
+                        }
+                        // A busy pointing stream can keep winning the biased select.
+                        // Only a stop at the head of its queue may preempt a repaint.
+                        if self.f8_down && matches!(self.input_use, InputUse::Pointing(_))
+                            && self.remote.hint.is_none() && event.source == InputSource::Physical
+                            && matches!(event.kind, InputKind::Motion { .. })
+                        {
+                            if let Some(Ok(stop)) = std::pin::Pin::new(&mut hud)
+                                .next_if(|e| matches!(e, Ok(OverlayEvent::StopClicked)))
+                                .now_or_never().flatten()
+                            {
+                                inputs.pending.push_front(Ok(event));
+                                self.overlay_event(stop, &mut inputs).await;
+                                continue;
+                            }
+                            if let Some(stop) = std::pin::Pin::new(&mut controls)
+                                .next_if(|c| matches!(c, Control::Stop(_)))
+                                .now_or_never().flatten()
+                            {
+                                inputs.pending.push_front(Ok(event));
+                                self.control(stop, &mut inputs).await;
+                                continue;
+                            }
                         }
                         self.input(event, &mut inputs).await;
                     }
@@ -935,7 +959,7 @@ impl Owner {
                 _ = async { tokio::time::sleep_until(entry_due.unwrap()).await }, if can_request && entry_due.is_some() => {
                     self.probe_idle_entry();
                 }
-                control = controls.recv() => match control {
+                control = controls.next() => match control {
                     Some(control) => self.control(control, &mut inputs).await,
                     None => break,
                 },

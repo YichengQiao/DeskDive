@@ -2704,6 +2704,62 @@ async fn physical_f8_batches_queued_motion_without_crossing_release() {
     owner.stop().await.unwrap();
 }
 
+async fn stop_during_f8_burst(hud: bool, motions: usize) -> usize {
+    let (io, owner, mut ws, _, clean) = pointing_session(ExecutionMode::Standard).await;
+    io.physical(f8(true));
+    assert_ne!(receive(&mut ws).await, clean);
+    let before = io.scenes.lock().unwrap().len();
+    // Both queues are ready before the owner runs again on this single-thread runtime.
+    for _ in 0..motions {
+        io.physical(InputKind::Motion { dx: 0.125, dy: 0. });
+    }
+    if hud {
+        io.hud.push(deskdive::overlay::OverlayEvent::StopClicked);
+    } else {
+        owner.stop().await.unwrap();
+    }
+    assert_eq!(
+        owner.status().await.unwrap().state,
+        SessionState::Terminated
+    );
+    assert!(io.pointing_cue.lock().unwrap().is_none());
+    assert!(io.applied.lock().unwrap().is_empty());
+    io.scenes.lock().unwrap().len() - before
+}
+
+#[tokio::test]
+async fn hud_stop_does_not_wait_for_f8_repaints() {
+    assert_eq!(
+        stop_during_f8_burst(true, 1024).await,
+        stop_during_f8_burst(true, 0).await
+    );
+}
+
+#[tokio::test]
+async fn control_stop_does_not_wait_for_f8_repaints() {
+    assert_eq!(
+        stop_during_f8_burst(false, 1024).await,
+        stop_during_f8_burst(false, 0).await
+    );
+}
+
+#[tokio::test]
+async fn f8_motion_preserves_queued_edit_and_status_order() {
+    let (io, owner, mut ws, _, clean) = pointing_session(ExecutionMode::Standard).await;
+    io.physical(f8(true));
+    assert_ne!(receive(&mut ws).await, clean);
+    io.trace.lock().unwrap().clear();
+    io.physical(InputKind::Motion { dx: 1., dy: 0. });
+    io.hud.push(deskdive::overlay::OverlayEvent::BeginEdit);
+    let status = timeout(Duration::from_secs(3), owner.status())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.state, SessionState::Editing);
+    assert_eq!(io.trace.lock().unwrap().first(), Some(&"present"));
+    owner.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn stalled_f8_repaint_preserves_takeover_from_queued_motion() {
     use std::sync::atomic::Ordering;
