@@ -606,33 +606,59 @@ fn doctor_checks_only_selected_local_workers_and_their_gpu() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn doctor_reports_a_worker_version_mismatch_before_missing_packages() {
-    // Use the installed interpreter for the worker that requires a different
-    // minor version. No venv creation, pip, GPU or model packages are needed.
-    let identify = "import sys; print(sys.executable); print(sys.version_info.minor)";
-    let mut interpreter = Command::new("python3");
-    let output = match interpreter.args(["-I", "-S", "-c", identify]).output() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-        result => result.unwrap(),
-    };
-    assert!(output.status.success());
-    let info = String::from_utf8(output.stdout).unwrap();
-    let (python, minor) = info.trim_end().rsplit_once('\n').unwrap();
-    let (worker, required, endpoint) = if minor == "13" {
-        ("vlx", "3.12", "http://127.0.0.1:1/v1/systemone")
+    // Use one interpreter for both workers. At least one version must mismatch.
+    // Skip zero-length Windows app execution aliases that can open the Store.
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    let exe = if cfg!(windows) {
+        "python.exe"
     } else {
-        ("dexter", "3.13", "ws://127.0.0.1:1/ws")
+        "python3"
+    };
+    let Some(python) = std::env::split_paths(&paths)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(exe))
+        .find(|p| p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
+    else {
+        return;
     };
     let home = tempfile::tempdir().unwrap();
-    let directory = format!("engine/{worker}/.venv");
-    let bin = home.path().join(&directory).join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(python, bin.join("python")).unwrap();
+    // Empty environments keep the matching worker independent of site packages.
+    let setup = r#"
+import sys, venv
+print(sys.version_info.minor)
+for worker in ('dexter', 'vlx'):
+    venv.create(f'engine/{worker}/.venv', with_pip=False)
+"#;
+    let output = Command::new(python)
+        .current_dir(home.path())
+        .args(["-I", "-c", setup])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let minor: u8 = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
     let file = home.path().join("worker.toml");
-    let config = format!("version=1\n[providers.local]\nkind='{worker}'\nendpoint='{endpoint}'\n");
-    std::fs::write(&file, config).unwrap();
+    std::fs::write(
+        &file,
+        r#"
+version=1
+[providers.d]
+kind="dexter"
+endpoint="ws://127.0.0.1:1/ws"
+[providers.v]
+kind="vlx"
+endpoint="http://127.0.0.1:1/v1/systemone"
+[control]
+monitor_id="missing-worker-test-monitor"
+"#,
+    )
+    .unwrap();
     let mut cmd = management(home.path(), &["doctor", "--all-routes"]);
     cmd.arg("--config")
         .arg(file)
@@ -642,15 +668,33 @@ fn doctor_reports_a_worker_version_mismatch_before_missing_packages() {
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DESKDIVE_SESSION");
     let report = json_result(cmd, 0);
-    let result = check(&report, &directory);
-    let detail = result["detail"].as_str().unwrap();
-    let fix = result["fix"].as_str().unwrap();
     let steps = report["next_steps"].as_array().unwrap();
-    assert_eq!(result["ok"], false);
-    assert!(detail.contains("version mismatch"), "{detail}");
-    let rebuild = format!("Move {directory} aside, then run python{required} -m venv {directory}");
-    assert!(fix.starts_with(&rebuild), "{fix}");
-    assert!(steps.contains(&result["fix"]));
+    for (worker, required) in [("dexter", 13), ("vlx", 12)] {
+        let directory = format!("engine/{worker}/.venv");
+        let result = check(&report, &directory);
+        let detail = result["detail"].as_str().unwrap();
+        let fix = result["fix"].as_str().unwrap();
+        let mismatch = minor != required;
+        assert_eq!(result["ok"], false);
+        assert_eq!(detail.contains("version mismatch"), mismatch, "{detail}");
+        let interpreter = if cfg!(windows) {
+            format!(r"engine\{worker}\.venv\Scripts\python.exe")
+        } else {
+            format!("{directory}/bin/python")
+        };
+        let install = format!("{interpreter} -m pip install -r engine/{worker}/requirements.txt");
+        let expected = match (mismatch, cfg!(windows)) {
+            (false, _) => install,
+            (true, true) => format!(
+                r#"Move {directory} aside, then run cmd.exe /d /c "py -3.{required} -m venv {directory} && {install}""#
+            ),
+            (true, false) => format!(
+                "Move {directory} aside, then run python3.{required} -m venv {directory} && {install}"
+            ),
+        };
+        assert_eq!(fix, expected);
+        assert!(steps.contains(&result["fix"]));
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -879,7 +923,7 @@ fn doctor_with(home: &std::path::Path, env: &[(&str, &str)], extra: &[&str]) -> 
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn check<'a>(report: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
     report["checks"]
         .as_array()
