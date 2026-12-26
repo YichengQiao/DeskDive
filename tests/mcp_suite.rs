@@ -4119,6 +4119,54 @@ async fn mcp_rejects_return_observation_after_cropped_observe_until_full_observe
 }
 
 #[tokio::test]
+async fn guide_hover_clear_is_an_owner_opt_in() {
+    use deskdive::{control::ControlConfig, overlay::AnnotationLifecycle::*};
+
+    for (settings, guide) in [
+        ("", UntilCleared),
+        ("guide_clear_on_hover = false", UntilCleared),
+        ("guide_clear_on_hover = true", ClearOnHover),
+    ] {
+        let app = AppConfig::from_toml_str(&format!("version = 1\n[ui]\n{settings}\n")).unwrap();
+        let hud = Arc::new(Recorder::default());
+        let control = hud
+            .io
+            .start_with_overlay(ControlConfig::from(&app), hud.clone())
+            .await;
+        for (mode, expected) in [
+            (ExecutionMode::Standard, UntilCleared),
+            (ExecutionMode::Guide, guide),
+            (ExecutionMode::Standard, UntilCleared),
+        ] {
+            control.set_execution_mode(mode).await.unwrap();
+            let draw = call(
+                1,
+                "overlay_annotate",
+                json!({"shapes":[
+                    {"circle":{"center":{"x":0.5,"y":0.5},"radius_px":8.0}}
+                ]}),
+            );
+            let result = exchange(&control, &[draw]).await;
+            assert_eq!(
+                result[0]["result"]["structuredContent"]["status"],
+                "executed"
+            );
+            let layer = hud.last().1.annotations.unwrap();
+            assert_eq!(layer.lifecycle, expected);
+            if guide == ClearOnHover {
+                assert_eq!(
+                    layer.shapes.len(),
+                    1,
+                    "changed lifecycle must start a new layer"
+                );
+            }
+        }
+        assert!(hud.io.applied.lock().unwrap().is_empty());
+        control.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn guide_mcp_keeps_annotations_on_the_drawn_monitor() {
     use deskdive::overlay::{AnnotationLifecycle, AnnotationOwner, OverlayShape};
     let display = |id: &str, x, y, width, height| MonitorInfo {

@@ -441,6 +441,7 @@ Set the following fields under `[ui]`.
 - `hud_anchor`: `"top-left"`, `"top-right"`, `"middle-left"`, `"middle-right"`, `"bottom-left"`, `"bottom-right"`
 - `hud_scale`: `0.5` to `3.0`
 - `hud_monitor`: optional display identifier pinning HUD placement independently of the captured display. Can be overridden per invocation with `--hud-monitor <ID>`.
+- `guide_clear_on_hover` defaults to `false`. Set it to `true` on the Owner to hide Guide annotations when the native pointer hits a mark. This hides the whole layer on the local HUD. If the backend cannot read the pointer, use `overlay_annotate` with `shapes: []` to clear it explicitly. The first annotation after a change in hover behavior starts a new layer.
 - `share_annotations`: `false` by default. On Windows, allows only the separate non-interactive passive annotation layer to be shared when display affinity exclusion is effective. Pill, Panel, Canvas, Confirm, review previews, and REC remain excluded.
 
 CLI HUD overrides (per invocation):

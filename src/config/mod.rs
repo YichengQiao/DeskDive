@@ -596,6 +596,8 @@ pub struct UiSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hud_monitor: Option<String>,
     pub share_annotations: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub guide_clear_on_hover: bool,
     pub locale: Option<String>,
     pub hud_scale: Option<f32>,
     pub skin: SkinId,

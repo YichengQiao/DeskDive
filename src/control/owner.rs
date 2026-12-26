@@ -2688,9 +2688,18 @@ impl Owner {
             .map_or(AnnotationOwner::Session, |m| {
                 AnnotationOwner::Client(m.client)
             });
+        let lifecycle = if self.config.execution_mode == ExecutionMode::Guide
+            && self.config.guide_clear_on_hover
+        {
+            AnnotationLifecycle::ClearOnHover
+        } else {
+            AnnotationLifecycle::UntilCleared
+        };
         let mut scene = self.scene();
         if self.annotations.as_ref().is_some_and(|layer| {
-            layer.owner != owner || layer.topology_revision != Some(self.topology)
+            layer.owner != owner
+                || layer.topology_revision != Some(self.topology)
+                || layer.lifecycle != lifecycle
         }) {
             scene.shapes.clear();
         }
@@ -2717,7 +2726,7 @@ impl Owner {
                         source_bounds: scene.bounds,
                         topology_revision: Some(work.topology),
                         shapes: scene.shapes.clone(),
-                        lifecycle: AnnotationLifecycle::UntilCleared,
+                        lifecycle,
                     })
                 });
                 context.annotations = layer.clone();
