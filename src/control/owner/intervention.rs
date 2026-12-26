@@ -2,12 +2,32 @@
 use super::*;
 use crate::desktop::F8Edge;
 use crate::models::BrainVisual;
+use futures::FutureExt;
+use std::pin::Pin;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum InputUse {
     Free,
     Pointing(PointingCue),
     Actuating,
+}
+
+const POINTING_BATCH: usize = 64;
+
+fn queued_motion(inputs: &mut InputStream) -> Option<(f64, f64)> {
+    // A boundary (including an input error) stays queued for the owner loop.
+    let Ok(InputEvent {
+        source: InputSource::Physical,
+        kind: InputKind::Motion { dx, dy },
+        ..
+    }) = Pin::new(&mut *inputs).peek().now_or_never()??
+    else {
+        return None;
+    };
+    let delta = (*dx, *dy);
+    // The peeked item is buffered, so this cannot wait for another event.
+    let _ = inputs.next().now_or_never();
+    Some(delta)
 }
 
 /// Input and HUD activation are separate streams. Keep exact timestamps until
@@ -308,7 +328,7 @@ impl Owner {
         })
     }
 
-    async fn pointing_input(&mut self, event: &InputEvent) -> bool {
+    async fn pointing_input(&mut self, event: &InputEvent, inputs: &mut InputStream) -> bool {
         let edge = event.f8_edge(self.config.conversational_pointing);
         match edge {
             Some(F8Edge::Down) => {
@@ -347,7 +367,14 @@ impl Owner {
         let Some(frame) = &self.last else {
             return false;
         };
-        let point = match (self.input_use, edge, &event.kind) {
+        let shift = |p: f64, delta: f64, extent: u32| {
+            if extent <= 1 {
+                0.
+            } else {
+                (p + delta / f64::from(extent - 1)).clamp(0., 1.)
+            }
+        };
+        let mut point = match (self.input_use, edge, &event.kind) {
             (InputUse::Free, Some(F8Edge::Down), _) => {
                 let Some(pointer) = frame.pointer else {
                     return false;
@@ -360,13 +387,6 @@ impl Owner {
             {
                 let Some(mut point) = cue.point else {
                     return false;
-                };
-                let shift = |p: f64, delta: f64, extent: u32| {
-                    if extent <= 1 {
-                        0.
-                    } else {
-                        (p + delta / f64::from(extent - 1)).clamp(0., 1.)
-                    }
                 };
                 point.x = shift(point.x, *dx, frame.bounds.width);
                 point.y = shift(point.y, *dy, frame.bounds.height);
@@ -391,6 +411,20 @@ impl Owner {
         {
             self.retire_pointing();
             return false;
+        }
+        if let InputUse::Pointing(cue) = self.input_use {
+            // Only an accepted motion can reach here with an active cue. Clamp
+            // each displacement before applying the next one at a screen edge.
+            for _ in 1..POINTING_BATCH {
+                let Some((dx, dy)) = queued_motion(inputs) else {
+                    break;
+                };
+                point.x = shift(point.x, dx, frame.bounds.width);
+                point.y = shift(point.y, dy, frame.bounds.height);
+            }
+            if Some(point) == cue.point {
+                return true;
+            }
         }
         let cue = PointingCue {
             observation_id: frame.observation_id,
@@ -441,7 +475,7 @@ impl Owner {
                 && self.takeover_until.is_some_and(|until| at <= until))
     }
 
-    pub(super) async fn input(&mut self, event: InputEvent) {
+    pub(super) async fn input(&mut self, event: InputEvent, inputs: &mut InputStream) {
         if !event
             .source
             .may_interrupt(self.config.interrupt_on_external_input)
@@ -457,7 +491,10 @@ impl Owner {
             return;
         }
         let physical = event.source == InputSource::Physical;
-        if physical && self.input_use != InputUse::Actuating && self.pointing_input(&event).await {
+        if physical
+            && self.input_use != InputUse::Actuating
+            && self.pointing_input(&event, inputs).await
+        {
             self.motion.clear();
             return;
         }
@@ -562,4 +599,56 @@ impl Owner {
             let _ = self.pause_for(cause).await;
         }
     }
+}
+
+#[tokio::test]
+async fn queued_motion_leaves_boundaries_and_monitor_loss_in_order() {
+    let event = |source, kind| InputEvent {
+        source,
+        kind,
+        at: Instant::now(),
+        server_time_ms: None,
+    };
+    let motion = InputKind::Motion { dx: 2., dy: -3. };
+    let key = |key: &str, pressed| InputKind::Key {
+        key: key.into(),
+        pressed,
+    };
+    let physical = InputSource::Physical;
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let mut inputs = rx.boxed().peekable();
+    assert_eq!(queued_motion(&mut inputs), None);
+    for boundary in [
+        event(physical, key("F8", false)),
+        event(physical, key("Escape", true)),
+        event(physical, key("a", true)),
+        event(physical, InputKind::Scroll { delta: 1 }),
+        event(
+            physical,
+            InputKind::Button {
+                button: MouseButton::Left,
+                pressed: true,
+                on_overlay: false,
+            },
+        ),
+        event(InputSource::ExternalInjected, motion.clone()),
+        event(InputSource::Synthetic, motion.clone()),
+    ] {
+        tx.unbounded_send(Ok(boundary.clone())).unwrap();
+        tx.unbounded_send(Ok(event(physical, motion.clone())))
+            .unwrap();
+        assert_eq!(queued_motion(&mut inputs), None);
+        assert_eq!(inputs.next().await.unwrap().unwrap(), boundary);
+        assert_eq!(queued_motion(&mut inputs), Some((2., -3.)));
+    }
+    tx.unbounded_send(Err(DesktopError::Unavailable("monitor lost".into())))
+        .unwrap();
+    drop(tx);
+    assert_eq!(queued_motion(&mut inputs), None);
+    assert!(matches!(
+        inputs.next().await,
+        Some(Err(DesktopError::Unavailable(_)))
+    ));
+    assert_eq!(queued_motion(&mut inputs), None);
+    assert!(inputs.next().await.is_none());
 }

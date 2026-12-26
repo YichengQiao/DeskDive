@@ -2629,6 +2629,49 @@ async fn physical_f8_delivers_short_and_moving_holds_without_recapturing_or_idle
 }
 
 #[tokio::test]
+async fn physical_f8_batches_queued_motion_without_crossing_release() {
+    let (io, owner, mut ws, source, _) = pointing_session(ExecutionMode::Standard).await;
+    io.physical(f8(true));
+    receive(&mut ws).await;
+    let paints = || io.scenes.lock().unwrap().len();
+    let initial = paints();
+    // Queue the whole burst before yielding to the owner.
+    for _ in 0..256 {
+        io.physical(InputKind::Motion { dx: 1., dy: 0. });
+    }
+    let expected = 0.25 + 256. / f64::from(source.bounds.width - 1);
+    timeout(Duration::from_secs(3), async {
+        while !io
+            .pointing_cue
+            .lock()
+            .unwrap()
+            .is_some_and(|p| (p.x - expected).abs() < 1e-10)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(paints() - initial, 4);
+
+    // Clamp before reversing direction. Summing these deltas would land at zero.
+    io.physical(InputKind::Motion { dx: -1000., dy: 0. });
+    io.physical(InputKind::Motion { dx: 63.9, dy: 0. });
+    assert_eq!(owner.status().await.unwrap().state, SessionState::Running);
+    let point = io.pointing_cue.lock().unwrap().unwrap();
+    assert!((point.x - 0.1).abs() < 1e-10);
+    assert_eq!(paints() - initial, 5);
+
+    io.physical(InputKind::Motion { dx: 1., dy: 0. });
+    io.physical(f8(false));
+    io.physical(InputKind::Motion { dx: 100., dy: 0. });
+    let status = owner.status().await.unwrap();
+    assert_eq!(status.pause_cause, Some(PauseCause::PhysicalTakeover));
+    assert!(io.pointing_cue.lock().unwrap().is_none());
+    owner.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn finishing_a_turn_bounds_a_stalled_pointing_clear() {
     use std::sync::atomic::Ordering;
     let (io, owner, mut ws, _, clean) = pointing_session(ExecutionMode::Standard).await;

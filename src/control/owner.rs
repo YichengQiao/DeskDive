@@ -34,6 +34,8 @@ use session::Step;
 pub(super) mod review;
 use review::Pending;
 
+type InputStream = futures::stream::Peekable<BoxStream<'static, Result<InputEvent, DesktopError>>>;
+
 const MAX_AUDIO_CHUNKS: usize = 512;
 const MAX_AUDIO_SAMPLES: usize = 24_000 * 60;
 
@@ -677,9 +679,10 @@ impl Owner {
         mut self,
         mut controls: mpsc::Receiver<Control>,
         mut requests: mpsc::Receiver<Request>,
-        mut inputs: BoxStream<'static, Result<InputEvent, DesktopError>>,
+        inputs: BoxStream<'static, Result<InputEvent, DesktopError>>,
         hud: BoxStream<'static, Result<OverlayEvent, OverlayError>>,
     ) {
+        let mut inputs = inputs.peekable();
         let mut hud = hud.fuse();
         let mut adapter = self.desktop.adapter_events().fuse();
         let mut panel = self.overlay.panel_actions().fuse();
@@ -782,7 +785,7 @@ impl Owner {
                         {
                             self.set_monitor(MonitorState::Healthy);
                         }
-                        self.input(event).await;
+                        self.input(event, &mut inputs).await;
                     }
                     failure => {
                         self.set_monitor(MonitorState::Failed);
@@ -1111,11 +1114,7 @@ impl Owner {
         }
     }
 
-    async fn control(
-        &mut self,
-        control: Control,
-        inputs: &mut BoxStream<'static, Result<InputEvent, DesktopError>>,
-    ) {
+    async fn control(&mut self, control: Control, inputs: &mut InputStream) {
         match control {
             Control::Connect(scope, reply) => {
                 let _ = reply.send(self.connect_local(scope));
@@ -1235,7 +1234,7 @@ impl Owner {
             }
             Control::ReconnectMonitor(reply) => {
                 if self.monitor == MonitorState::Failed {
-                    *inputs = self.desktop.events();
+                    *inputs = self.desktop.events().peekable();
                     self.set_monitor(MonitorState::AwaitingPhysicalInput);
                 }
                 let _ = reply.send(Ok(()));
@@ -1321,11 +1320,7 @@ impl Owner {
         }
     }
 
-    async fn overlay_event(
-        &mut self,
-        event: OverlayEvent,
-        inputs: &mut BoxStream<'static, Result<InputEvent, DesktopError>>,
-    ) {
+    async fn overlay_event(&mut self, event: OverlayEvent, inputs: &mut InputStream) {
         match event {
             OverlayEvent::StopClicked => {
                 let _ = self.interrupt(Terminated).await;
@@ -1340,7 +1335,7 @@ impl Owner {
             }
             OverlayEvent::ResumeClicked { verified_origin } => {
                 if self.monitor == MonitorState::Failed {
-                    *inputs = self.desktop.events();
+                    *inputs = self.desktop.events().peekable();
                     self.set_monitor(MonitorState::AwaitingPhysicalInput);
                     return;
                 }
