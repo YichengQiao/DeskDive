@@ -2180,6 +2180,15 @@ impl<S: Surfaces> Hud<S> {
         if matches!(event, Some(OverlayEvent::ConfirmClicked(_))) {
             return Ok(());
         }
+        if matches!(event, Some(OverlayEvent::BeginEdit)) {
+            self.chrome.cancel_drag();
+            self.chrome.close();
+            self.context.voice_line = None;
+            self.chrome.model.settings.muted = !self.chrome.model.settings.muted;
+            self.chrome.invalidate();
+            self.shared.actions.send(PanelAction::ToggleMute);
+            return Ok(());
+        }
         if let Some(event) = event {
             self.emit(event)?;
         } else if source == InputSource::Physical
@@ -2281,6 +2290,7 @@ impl<S: Surfaces> Hud<S> {
         let panel_gen = self.chrome.panel_gen;
         let drag_position = self.chrome.drag_position();
         let hovered = self.chrome.motion.hovered;
+        let muted = self.chrome.model.settings.muted;
         let mut committed_candidate = false;
         let mut inputs = inputs.into_iter().peekable();
         while let Some(input) = inputs.next() {
@@ -2554,6 +2564,7 @@ impl<S: Surfaces> Hud<S> {
         }
         repaint |= self.last_panel_gen != Some(self.chrome.panel_gen);
         repaint |= hovered != self.chrome.motion.hovered;
+        repaint |= muted != self.chrome.model.settings.muted;
         repaint |= !self.chrome.compact && drag_position != self.chrome.drag_position();
         // A redraw can displace another Stop after this batch has drained.
         for prior in &mut self.prior_stops {

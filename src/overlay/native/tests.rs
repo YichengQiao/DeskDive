@@ -266,14 +266,16 @@ fn narrow_pill_preserves_status_and_review_controls() {
 fn focus_requires_ack_and_unfocused_keystrokes_are_ignored() {
     let mut hud = Hud::new(TestSurfaces::default(), Events::default());
     let mut events = hud.events.stream();
+    let mut actions = hud.shared.actions.stream();
     hud.present(scene(PillState::Running), true).unwrap();
-    let edit = click(hud.layout.as_ref().unwrap().editor);
-    hud.windows.inputs = vec![edit, UiInput::Text("x".into())];
+    let voice = click(hud.layout.as_ref().unwrap().editor);
+    hud.windows.inputs = vec![voice, UiInput::Text("x".into())];
     hud.poll().unwrap();
     assert_eq!(
-        events.next().now_or_never().unwrap().unwrap().unwrap(),
-        OverlayEvent::BeginEdit
+        actions.next().now_or_never(),
+        Some(Some(PanelAction::ToggleMute))
     );
+    assert!(events.next().now_or_never().is_none());
     assert!(!hud.windows.editing && hud.command.is_empty());
     hud.present(scene(PillState::Editing), true).unwrap();
     assert!(hud.windows.editing);
@@ -2803,30 +2805,39 @@ fn pill_controls_act_on_down_and_corners_never_arm_a_drag() {
     let mut events = hud.events.stream();
     let mut actions = hud.shared.actions.stream();
     for (state, expected) in [
-        (PillState::Ready, OverlayEvent::BeginEdit),
+        (PillState::Ready, None),
         (
             PillState::Paused,
-            OverlayEvent::ResumeClicked {
+            Some(OverlayEvent::ResumeClicked {
                 verified_origin: true,
-            },
+            }),
         ),
-        (PillState::Running, OverlayEvent::StopClicked),
+        (PillState::Running, Some(OverlayEvent::StopClicked)),
     ] {
         show(&mut hud, state);
         let layout = hud.layout.as_ref().unwrap();
         let control = match expected {
-            OverlayEvent::BeginEdit => layout.editor,
-            OverlayEvent::ResumeClicked { .. } => layout.resume,
+            None => layout.editor,
+            Some(OverlayEvent::ResumeClicked { .. }) => layout.resume,
             _ => layout.stop,
         };
         let b = layout.bounds;
         let (x, y) = center(control.unwrap());
         hud.windows.inputs = vec![click(control), UiInput::Press(b.x + x, b.y + y)];
         hud.poll().unwrap();
-        assert_eq!(
-            events.next().now_or_never().unwrap().unwrap().unwrap(),
-            expected
-        );
+        if let Some(expected) = expected {
+            assert_eq!(
+                events.next().now_or_never().unwrap().unwrap().unwrap(),
+                expected
+            );
+            assert!(actions.next().now_or_never().is_none());
+        } else {
+            assert_eq!(
+                actions.next().now_or_never(),
+                Some(Some(PanelAction::ToggleMute))
+            );
+            assert!(events.next().now_or_never().is_none());
+        }
         hud.windows.inputs = vec![
             UiInput::Release(0, 500),
             UiInput::Press(b.x, b.y),
@@ -4135,21 +4146,24 @@ fn double_click_collapses_pill_and_companion_to_tray_while_preserving_buttons() 
     assert_eq!(hud.options.style, HudStyle::Pill);
     assert!(actions.next().now_or_never().is_none());
 
-    // Double-clicking Edit triggers BeginEdit and never collapses the HUD.
-    let edit = center(hud.layout.as_ref().unwrap().editor.unwrap());
+    // Double-clicking Voice/Mic button toggles mute and never collapses the HUD.
+    let voice = center(hud.layout.as_ref().unwrap().editor.unwrap());
+    let before_voice = hud.pill.clone().unwrap();
     hud.windows.inputs.push(UiInput::PillDoubleClick(
-        edit.0,
-        edit.1,
+        voice.0,
+        voice.1,
         InputSource::Physical,
         Instant::now(),
     ));
     hud.poll().unwrap();
     assert_eq!(
-        events.next().now_or_never().unwrap().unwrap().unwrap(),
-        OverlayEvent::BeginEdit
+        actions.next().now_or_never(),
+        Some(Some(PanelAction::ToggleMute))
     );
+    assert!(events.next().now_or_never().is_none());
+    assert!(hud.chrome.model.settings.muted);
+    assert!(hud.pill.as_ref().unwrap().data() != before_voice.data());
     assert_eq!(hud.options.style, HudStyle::Pill);
-    assert!(actions.next().now_or_never().is_none());
 
     // Synthetic double-clicks on the body are ignored.
     hud.windows.inputs.push(UiInput::PillDoubleClick(

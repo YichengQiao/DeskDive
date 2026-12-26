@@ -1487,11 +1487,58 @@ impl Renderer {
                     stroke(p, &path, color, width * s);
                 }
             };
-            let action_chip = |p: &mut Pixmap, r: Rect| {
+            let action_chip = |p: &mut Pixmap, r: Rect, active_tint: bool| {
                 let chip = inset(r, px(1.), px(1.));
                 if let Some(path) = rounded(chip, chip.height as f32 * 0.5) {
-                    fill(p, &path, ACTION_CHIP_BG);
-                    stroke(p, &path, ACTION_CHIP_RIM, (1. * s).max(0.9));
+                    if active_tint {
+                        fill(p, &path, Color::rgba(139, 92, 246, 40));
+                        stroke(p, &path, Color::rgba(124, 58, 237, 156), (1. * s).max(0.9));
+                    } else {
+                        fill(p, &path, ACTION_CHIP_BG);
+                        stroke(p, &path, ACTION_CHIP_RIM, (1. * s).max(0.9));
+                    }
+                }
+            };
+            let mic_button = |p: &mut Pixmap, cx: f32, cy: f32, muted: bool| {
+                let cap_color = if muted { MUTED } else { VIOLET_ACCENT };
+                let body_color = if muted { MUTED } else { PLUM_INK };
+                segment(p, (cx, cy - 4.4 * s), (cx, cy + 0.1 * s), cap_color, 4.1);
+                let mut cradle = PathBuilder::new();
+                cradle.move_to(cx - 4.5 * s, cy - 0.1 * s);
+                cradle.cubic_to(
+                    cx - 4.5 * s,
+                    cy + 4.3 * s,
+                    cx + 4.5 * s,
+                    cy + 4.3 * s,
+                    cx + 4.5 * s,
+                    cy - 0.1 * s,
+                );
+                if let Some(arc) = cradle.finish() {
+                    stroke(p, &arc, body_color, 1.65 * s);
+                }
+                segment(p, (cx, cy + 3.4 * s), (cx, cy + 6.4 * s), body_color, 1.6);
+                segment(
+                    p,
+                    (cx - 2.6 * s, cy + 6.4 * s),
+                    (cx + 2.6 * s, cy + 6.4 * s),
+                    body_color,
+                    1.6,
+                );
+                if muted {
+                    segment(
+                        p,
+                        (cx - 5.4 * s, cy - 5.4 * s),
+                        (cx + 5.4 * s, cy + 5.4 * s),
+                        Color::rgb(252, 249, 255),
+                        3.4,
+                    );
+                    segment(
+                        p,
+                        (cx - 5.4 * s, cy - 5.4 * s),
+                        (cx + 5.4 * s, cy + 5.4 * s),
+                        DANGER_INK,
+                        1.7,
+                    );
                 }
             };
             let pencil = |p: &mut Pixmap, px_x: f32, px_y: f32, scale_k: f32, color: Color| {
@@ -1533,13 +1580,12 @@ impl Renderer {
                         s,
                     );
                 } else {
-                    action_chip(&mut p, r);
-                    pencil(
+                    action_chip(&mut p, r, !layout.muted);
+                    mic_button(
                         &mut p,
                         r.x as f32 + r.width as f32 / 2.,
                         center,
-                        0.92,
-                        PLUM_INK,
+                        layout.muted,
                     );
                 }
             }
@@ -1610,7 +1656,7 @@ impl Renderer {
                         );
                     }
                     if let Some(r) = layout.resume {
-                        action_chip(&mut p, r);
+                        action_chip(&mut p, r, false);
                         let cx = r.x as f32 + r.width as f32 / 2.;
                         let y = center;
                         let mut triangle = PathBuilder::new();
