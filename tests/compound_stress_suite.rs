@@ -6,6 +6,9 @@ pub mod fixtures;
 pub mod grounding;
 #[path = "control_support.rs"]
 pub mod support;
+#[cfg(target_os = "linux")]
+#[path = "fixtures/private_display.rs"]
+mod xvfb;
 
 use deskdive::{
     control::{ControlHandle, PauseCause, SessionState},
@@ -590,11 +593,7 @@ async fn sigkill_recovery_queue() {
         },
         process::Stdio,
     };
-    use tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-        process::Command,
-        time::timeout,
-    };
+    use tokio::{io::AsyncReadExt, process::Command, time::timeout};
     use x11rb::{
         connection::Connection,
         protocol::{
@@ -607,33 +606,10 @@ async fn sigkill_recovery_queue() {
         wrapper::ConnectionExt as _,
     };
 
-    // -displayfd lets Xvfb claim an unused display atomically. Keep an
-    // independent client connected across death so an X reset cannot hide a down.
-    let mut server = Command::new("Xvfb")
-        .args([
-            "-displayfd",
-            "1",
-            "-terminate",
-            "-nolisten",
-            "tcp",
-            "-screen",
-            "0",
-            "640x480x24",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut line = String::new();
-    timeout(
-        fixtures::WAIT,
-        BufReader::new(server.stdout.take().unwrap()).read_line(&mut line),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let display = format!(":{}", line.trim().parse::<u32>().unwrap());
+    // Keep an independent client connected across daemon deaths so an X reset
+    // cannot hide a held key or button. Never use a desktop display number.
+    let server = xvfb::start("640x480x24").expect("Xvfb is required for the recovery queue");
+    let display = format!(":{}", server.number);
     let (x, screen) = x11rb::connect(Some(&display)).unwrap();
     let root = x.setup().roots[screen].root;
     let window = x.generate_id().unwrap();
@@ -700,6 +676,10 @@ async fn sigkill_recovery_queue() {
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .kill_on_drop(true);
+            // HOME is isolated, so an authenticated Xvfb needs its explicit authority path.
+            if let Some(path) = std::env::var_os("XAUTHORITY") {
+                cmd.env("XAUTHORITY", path);
+            }
             cmd
         };
         let start = || async {
@@ -889,10 +869,9 @@ async fn sigkill_recovery_queue() {
     }
     println!("SIGKILL rounds=5 fallback_required={leaks}");
     drop(x);
-    timeout(fixtures::WAIT, server.wait())
-        .await
-        .unwrap()
-        .unwrap();
+    let (number, pid) = (server.number, server.server.id());
+    drop(server);
+    assert_ne!(xvfb::lock_owner(number), Some(pid));
 }
 
 #[tokio::test]
