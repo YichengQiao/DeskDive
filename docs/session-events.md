@@ -15,7 +15,12 @@ Every event is wrapped in `SessionEvent`:
     "mono_us": "12345"
   },
   "session_id": "session-id",
-  "fact": { }
+  "fact": {
+    "gap": {
+      "first_missing": "1",
+      "last_missing": "1"
+    }
+  }
 }
 ```
 
@@ -52,11 +57,14 @@ Every event is wrapped in `SessionEvent`:
   - Physical takeover, operator pause, companion pause, monitor loss, and `ExternalOperator` signals emit `intervention.paused { pause_id, origin }`, closed later by `session_resumed { pause_id, resume_observation }`.
   - `Soft Preemption` (`committed_redirect`, `scene_invalidated`) emits `intervention.superseded { reason, retired_origin }` with **no** `PauseId` and no `session_resumed`.
 
+A foreground agent turn ends when the process and any admitted desktop steps have settled. A capture alone cannot finish a turn. Workflow steps share a proposal ID and have distinct ordinals. A wait never implies input dispatch. A review can end the sequence early. Use the correlated result for final counts because a passive reader can miss events.
+
 ## 4. Strict privacy exclusions
 
 The event stream omits by construction:
 - Screenshot rasters, crops, and image bytes
 - Raw text commands, typed strings, and clipboard contents
+- Alias phrases and definitions, HUD speech lines, OCR rows, agent prompts and replies, and checkpoint images
 - Held key identities or keycodes
 - Free-form region labels, window titles, and verifier prose explanations
 - Untrusted `ExternalSurface` feedback payloads
@@ -70,7 +78,7 @@ Enable collection in `deskdive.toml`:
 enabled = true
 ```
 
-Stream events from the running daemon with `deskdive events`:
+Read a one-shot cursor batch of events from the running daemon with `deskdive events` (not a continuous live stream):
 
 ```sh
 # Start from sequence 0
