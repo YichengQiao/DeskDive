@@ -1,158 +1,198 @@
+---
+name: deskdive
+description: Нативное управление рабочим столом на Rust для любой ИИ-модели или coding-агента на Linux, macOS и Windows. Один бинарник до 25 MiB с паузой при вводе, локальным Confirm и stdio MCP.
+---
+
 <div align="center">
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../assets/deskdive-logo-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="../../assets/deskdive-logo-light.png">
-  <img alt="DeskDive" src="../../assets/deskdive-logo-light.png" width="300">
+  <img alt="DeskDive" src="../../assets/deskdive-logo-light.png" width="260">
 </picture>
 
-# DeskDive
+<p><strong>Один бинарник Rust до 25 MiB даёт любой ИИ-модели или coding-агенту нативное управление рабочим столом.</strong></p>
 
-**Нативное управление рабочим столом на Rust с открытым исходным кодом для Linux, macOS и Windows.**
-**Любая модель. Один бинарник ~10–14 MB. Мгновенная пауза при перехвате и локальное подтверждение.**
-
-<sub>Обновляетесь с v0.3? Изучите <a href="https://github.com/lymvista/DeskDive/discussions">руководство по обновлению и архитектуре v0.4.0 в Discussions</a>.</sub>
+<p><a href="../../README.md">English</a> | <a href="../../README.zh-CN.md">简体中文</a> | <a href="../../docs/i18n/README.de.md">Deutsch</a> | <a href="../../docs/i18n/README.ja.md">日本語</a> | <a href="../../docs/i18n/README.ko.md">한국어</a> | <a href="../../docs/i18n/README.es.md">Español</a> | <a href="../../docs/i18n/README.pt-BR.md">Português</a> | <strong>Русский</strong></p>
 
 <p>
-  <a href="../../README.md">English</a> |
-  <a href="../../README.zh-CN.md">简体中文</a> |
-  <a href="README.ja.md">日本語</a> |
-  <a href="README.ko.md">한국어</a> |
-  <a href="README.es.md">Español</a> |
-  <a href="README.pt-BR.md">Português</a> |
-  Русский
+  <a href="https://github.com/lymvista/DeskDive/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/lymvista/DeskDive?style=flat-square&amp;color=D94E28"></a>
+  <a href="https://github.com/lymvista/DeskDive/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/lymvista/DeskDive/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="../../LICENSE-MIT"><img alt="MIT / Apache-2.0" src="https://img.shields.io/badge/MIT%20%2F%20Apache--2.0-111214?style=flat-square"></a>
+  <a href="https://deskdive.dev/"><img alt="Linux · macOS · Windows" src="https://img.shields.io/badge/Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-262B36?style=flat-square"></a>
+  <a href="https://deskdive.dev/ru/"><img alt="deskdive.dev" src="https://img.shields.io/badge/deskdive.dev-D94E28?style=flat-square"></a>
 </p>
 
-<p>
-  <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.4.2"><img alt="Release v0.4.2" src="https://img.shields.io/badge/release-v0.4.2-D94E28?style=flat-square"></a>
-  <a href="../../LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
-  <img alt="Platforms" src="https://img.shields.io/badge/platform-Linux%20|%20macOS%20|%20Windows-555555?style=flat-square">
-  <a href="../../skills/deskdive/SKILL.md"><img alt="Works with Claude Code, Codex, OpenCode, Cursor" src="https://img.shields.io/badge/works%20with-Claude%20Code%20|%20Codex%20|%20OpenCode%20|%20Cursor-111214?style=flat-square"></a>
-</p>
+<img alt="DeskDive управляет Google Chrome и Excalidraw: исключение HUD, локальный Confirm и мгновенная остановка" src="../../assets/deskdive-demo.gif" width="880">
 
-<img alt="DeskDive управляет Google Chrome и Excalidraw с прозрачным HUD, шлюзом подтверждения и мгновенной остановкой" src="../../assets/deskdive-demo.gif" width="880">
-
-<sub>Живой захват X11 в Google Chrome и Excalidraw: прозрачный HUD исключается из кадров, явный запрос `Confirm action?` перед очисткой холста, отклик `Stop` `10.74 ms` и `Cancel` `15.89 ms`.</sub>
+<sub>Живой запуск: HUD скрыт на скриншотах, рискованные действия ждут локальный Confirm, а Stop срабатывает примерно за 11 ms.</sub>
 
 </div>
 
-DeskDive дает любой ИИ-модели (или вашему текущему агенту для кода) наблюдение за экраном с низкой задержкой, управление указателем и клавиатурой и клик-сквозные оверлеи без оболочки Electron и без требования CUDA. Физическое движение мыши или нажатие клавиши мгновенно ставит выполнение на паузу, а рискованные действия ждут локального клика по `Confirm`, который внешние MCP-клиенты не могут подтвердить или обойти.
+- **Контроль остаётся у вас.** Движение мыши или нажатие клавиши ставит работу на паузу и отпускает зажатые клавиши. Рискованные действия ждут локального клика в `Confirm` вне MCP.
+- **Нативная скорость без браузерного ядра.** Один компактный бинарник Rust до `25 MiB` работает напрямую с ОС, без Electron и без обязательного GPU.
+- **Встраивается в привычный стек.** Подключается к 6 хостам по stdio MCP, запускает локальные CLI или работает офлайн через `Ollama`.
 
 ---
 
-## Установка
+## Быстрый старт
 
-### Настройка через агента для кода
+### Настройка через coding-агент (рекомендуется)
 
-Вставьте этот запрос в Claude Code, Codex, OpenCode или Cursor (либо добавьте навык командой `npx skills add lymvista/DeskDive`):
+Вставьте этот запрос в Claude Code, Codex, OpenCode, Cursor, Antigravity или GitHub Copilot CLI (или выполните `npx skills add lymvista/DeskDive`):
 
 ```text
-Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor|antigravity>` without changing existing providers or environment variables.
+Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive self-check` and `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot>` without changing existing providers or environment variables.
 ```
 
-### Прямая установка
+#### Что можно попросить у агента
+
+- "Посмотри открытую вкладку браузера, найди причину наложения боковой панели на узких экранах и поправь CSS."
+- "Открой настройки локального приложения, пройди сценарий экспорта и сообщи о неработающих элементах."
+- "В режиме Guide подсвети, где настраивается прокси, ничего не нажимая."
+- "Следи за терминалом со сборкой и сообщи, когда она завершится или выдаст ошибку."
+
+### Прямая установка и проверка (без API-ключей)
 
 ```sh
-# Linux или macOS (релизные архивы Linux включают поддержку Wayland)
-curl -fsSL https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh | sh
-
-# Из исходного кода (Rust 1.89+; на Linux добавьте --features wayland)
+# Linux или macOS (архивы Linux включают поддержку Wayland)
+curl -fsSL https://deskdive.dev/install.sh | sh
+# Из исходников (v0.5.2, Rust 1.89+; для Linux добавьте --features wayland)
 cargo install --locked --git https://github.com/lymvista/DeskDive
 ```
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1 | iex
+irm https://deskdive.dev/install.ps1 | iex
 ```
 
-Официальные готовые бинарники и файл `SHA256SUMS` публикуются только в [GitHub Releases](https://github.com/lymvista/DeskDive/releases) и индексируются на [lymvista.github.io/DeskDive/ru/](https://lymvista.github.io/DeskDive/ru/). Сторонние сайты загрузок и пакеты сообщества не аффилированы с проектом и могут содержать устаревшие версии; проверяйте архивы по `SHA256SUMS` перед запуском.
+Проверьте систему до ввода ключей (`self-check` строго офлайн; `doctor` проверяет настроенные эндпоинты):
+
+```sh
+deskdive self-check
+deskdive doctor --json
+```
 
 <details>
-<summary>Прямые загрузки релиза v0.4.2 и заметки для первого запуска</summary>
+<summary>Прямые архивы v0.5.2, проверка SHA256SUMS и заметки первого запуска</summary>
 
-| Платформа | Архив (`SHA256SUMS` рядом) | Target triple |
+| Платформа | Архив (рядом `SHA256SUMS`) | Target triple |
 | --- | --- | --- |
-| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
-| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
-| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
-| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
-| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
+| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
+| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
+| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
+| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
 
-- **Windows**: бинарники пока не имеют подписи Authenticode. Сверьте хэш по [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/SHA256SUMS) и при предупреждении SmartScreen нажмите **Подробнее -> Выполнить в любом случае**.
-- **macOS**: после проверки `SHA256SUMS` снимите карантин (`xattr -d com.apple.quarantine "$(command -v deskdive)"`) и выдайте разрешения Screen Recording и Accessibility. См. [docs/macos.md](../../docs/macos.md).
-- **Linux X11 / Wayland**: релизные архивы включают `--features wayland` и собраны под `GLIBC 2.39` (Ubuntu 24.04). Пользователям KDE Plasma следует один раз выполнить `deskdive register`. См. [docs/wayland.md](../../docs/wayland.md).
+- **Windows**: Пока настраивается рабочая подпись, сборки выходят из GitHub Actions с проверкой [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/SHA256SUMS)
+- **macOS**: Пока без подписи и нотаризации. После проверки хеша выполните `xattr -d com.apple.quarantine "$(command -v deskdive)"` и выдайте права Запись экрана и Универсальный доступ. [docs/macos.md](../../docs/macos.md)
+- **Linux X11 / Wayland**: Включает `--features wayland`, база `GLIBC 2.39` (Ubuntu 24.04). В KDE Plasma один раз запустите `deskdive register`. [docs/wayland.md](../../docs/wayland.md)
+- Официальные загрузки только на GitHub Releases и `deskdive.dev`. Статус подписи: [SECURITY.md](../../SECURITY.md#current-signing-and-audit-status)
 
 </details>
 
+<sub>Обновляетесь с v0.4? Прочтите <a href="https://deskdive.dev/notes/v0-5-architecture/ru/">заметку об архитектуре и обновлении v0.5.0</a>.</sub>
+
+### Четыре сценария работы
+
+![Два способа подключения coding-агентов к DeskDive: входящий stdio MCP и запуск локальных CLI](../../assets/deskdive-agent-flow.png)
+
+1. **Инструменты рабочего стола для агента по MCP**: `deskdive connect claude-code` (также `codex`, `opencode`, `cursor`, `antigravity`, `github-copilot`; 6 инструментов, `workflow_v1` до 12 шагов).
+2. **Запуск установленного CLI из DeskDive**: `agent_shell` поддерживает 14 пресетов и `custom` (авторизация сохраняется; детали по CLI см. в [docs/host-protocol.md](../../docs/host-protocol.md#host-and-preset-compatibility-notes)).
+3. **Локальная работа с Ollama**: направьте `brain` на `http://127.0.0.1:11434`, задайте `max_session_micro_usd = 0` для блокировки платных облачных запросов и оставьте локальные `motor`/`verify` ([локальный режим](https://deskdive.dev/local-first/) · [лимиты бюджета](https://deskdive.dev/skydive-cost-math/)).
+4. **Голос, аннотации или режим Guide**: подсветка элементов без единого клика до смены режима.
+
+| Режим / политика | Поведение | Граница |
+| --- | --- | --- |
+| `Standard` | Запрашивает локальный `Confirm` для рискованных шагов | По умолчанию; MCP не может подтвердить |
+| `Reduced` | Пропускает запросы для обычных правок | Явные правила, запреты и защищённый ввод активны |
+| `Unattended` | Пропускает и встроенные критичные запросы | Только локальный запуск; пауза возвращает `Standard` |
+| `Guide` | Только наблюдение и разметка | Без ввода до смены режима |
+| `Watch` | Пассивная проверка условий (выкл. по умолчанию) | Обычная пауза может не остановить `Watch`/запись |
+
 ---
 
-## Использование
+## Проверено в 4 средах рабочего стола
 
-| Режим | Команда запуска | Описание |
-| --- | --- | --- |
-| **Автономный** | `deskdive ui`<br>`deskdive run --text-only` | Мастер настройки из 3 шагов, 8 языков интерфейса (включая немецкий и русский), консольный интерфейс из 4 экранов (`Live`, `Models`, `Activity`, `System`), опциональная локальная запись экрана, голосовые и текстовые сессии. |
-| **MCP для агентов** | `deskdive connect claude-code`<br><sub>Также: `codex`, `opencode`, `cursor`, `antigravity`</sub> | Регистрирует `deskdive mcp` без изменения текущих провайдеров (6 инструментов: `desktop_observe`, `desktop_act`, `overlay_annotate`, `session_status`, `session_resume`, `session_stop`). |
-| **CLI и локальный ACP** | `deskdive doctor --json`<br>`deskdive uplink list` | 19 команд с `--json` (`provider`, `credential`, `daemon`, `session`, `record`, `memory`, `usage`, `history`) и локальные ACP-каналы для `qwen`, `gemini`, `claude-agent-acp`, `codex-acp` и `qodercli`. |
+![Размеры официальных релизных сборок DeskDive и тайминги платформ](../../assets/deskdive-benchmarks.png)
 
-Подробные примеры находятся в [docs/cli-and-tui.md](../../docs/cli-and-tui.md) и [docs/configuration.md](../../docs/configuration.md). Для проверки системы без API-ключей выполните `deskdive doctor --json` или `deskdive self-check`.
+Официальные релизные бинарники занимают **`14.8-19.5 MiB`**, все ниже лимита `25 MiB`.
+
+| Платформа | Размер | Ключевые замеры | Текущий охват |
+| --- | --- | --- | --- |
+| **Linux X11** | `18.51 MiB` | `5.74 ms` 1080p, `10.74 ms` Stop | Захват, ввод, HUD и локальный Confirm |
+| **Linux Wayland** | `18.51 MiB` | KWin `ScreenShot2` `21.24 ms`, Sway масштаб `1.0-1.5x` | Только захват; нативный ввод ждёт железа |
+| **macOS Apple Silicon** | `14.80 MiB` | `5.6-10.6 ms p50` отпуск, Vision OCR `60.7 ms` | Нативный захват и масштаб; USB HID не проверен |
+| **Windows x64** | `19.50 MiB` | `2.6 ms` отпуск Escape, `69.1 ms` фокус UIA | Нативный захват и ввод; детали в документации |
+
+Полная таблица сборок, тестов и ограничений железа: [docs/benchmarks.md](../../docs/benchmarks.md) · [inside-deskdive](https://deskdive.dev/inside-deskdive/).
 
 ---
 
 ## Архитектура
 
-![Четырехслойная архитектура DeskDive v0.4](../../assets/deskdive-how-it-works.png)
+![Четырёхслойная архитектура DeskDive](../../assets/deskdive-how-it-works.png)
 
-DeskDive разделен на четыре слоя: точки входа (`ui`, `cli`, `mcp`, `uplink`, нативный HUD и трей), резидентный демон с единственным писателем и локальным шлюзом безопасности, 5-ролевой роутер инференса (`Speech`, `Brain`, `Decide`, `Motor`, `Verify`, где обязателен только `Brain`, а значения по умолчанию для `motor` и `verify` работают без CUDA) и четыре унифицированных бэкенда ОС (`X11`, `Wayland`, `macOS`, `Windows`). Подробнее см. в [docs/architecture.md](../../docs/architecture.md) и [инженерной заметке о v0.4.0](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ru/).
+DeskDive держит проверки безопасности вне модели. Каждый запрос от UI, CLI, MCP-хоста или локального агента проходит через единый локальный демон, который проверяет права и `Confirm`, а затем направляет его к сменным моделям и нативным бэкендам ОС. См. [docs/architecture.md](../../docs/architecture.md).
 
 ---
 
 ## Безопасность и границы данных
 
-- **Физический перехват**: сдвиг мыши за пределы мертвой зоны или нажатие любой клавиши сразу ставит автоматизацию на паузу и отпускает зажатые клавиши.
-- **Мгновенная остановка**: двойной `Escape` или кнопка `Stop` на HUD немедленно останавливают сессию.
-- **Локальный шлюз `Confirm`**: рискованные действия ждут клика `Confirm` в локальном оверлее. Клиенты MCP и синтетические события не могут подтвердить его. Если бэкенд указателя Wayland не подтверждает физическое происхождение клика, карточки подтверждения возвращают `Unavailable`.
-- **Исключение HUD**: DeskDive скрывает собственный плавающий оверлей из кадров захвата экрана.
-
-| Режим | Какие данные покидают машину | Назначение |
+| Команда / режим | Что уходит наружу | Куда |
 | --- | --- | --- |
-| `doctor` / `self-check` / `bench` | Никаких (только TCP-проверка настроенных адресов) | Локальная машина |
-| Локальный `Ollama` + Whisper + `direct` / `os` | Никаких | `127.0.0.1` / ваша локальная сеть |
-| Пошаговый API (`DeepSeek`, OpenAI-compat, Anthropic) | Скриншоты без HUD + текст запроса | Настроенный endpoint |
-| Живой голос и экран (`Gemini 4 Live`, `Qwen Omni`) | Аудио с микрофона + периодические кадры | Настроенный realtime API |
+| `deskdive self-check` | Ничего (строго офлайн) | Локально |
+| `doctor` / `doctor --auth` | Проверки / HTTP-каталог с авторизацией и WS (без медиа) | Заданные эндпоинты |
+| Локальная `Ollama` (`127.0.0.1`) | Ничего не уходит наружу (LAN уходит) | Loopback `127.0.0.1` |
+| Облачные HTTP / Realtime API | Кадры без HUD, промпты, опционально аудио | Заданный URL |
+
+Нет встроенной аналитики и отправки сбоев. Подробнее: [SECURITY.md](../../SECURITY.md) · [what-leaves-your-computer](https://deskdive.dev/what-leaves-your-computer/).
 
 ---
 
-## DeskDive и OpenAI Skydive
-
-![Сравнение DeskDive v0.4 с OpenAI Skydive](../../assets/deskdive-benchmarks.png)
+## DeskDive vs OpenAI Skydive
 
 | Параметр | DeskDive | OpenAI Skydive |
 | --- | --- | --- |
-| **Лицензия** | `MIT OR Apache-2.0` | Проприетарная |
-| **Модели** | Любая модель на 5 заменяемых ролях | Только модели OpenAI |
-| **Платформы** | Linux (X11 и Wayland), macOS, Windows | Приложение ChatGPT для macOS и Windows (без Linux) |
-| **Поставка и стоимость** | Один бинарник ~10–14 MB; $0 локально или свои ключи | ChatGPT Pro (`$100–$500/мес`) или Business Premium (`$125/мес`); акция Plus / Business Standard 1 ч/нед до 2 января 2027 |
-| **Интерфейсы** | TUI (8 языков), CLI из 19 команд (`--json`), MCP, локальный ACP | Потребительский графический клиент |
+| Лицензия | `MIT OR Apache-2.0` | Проприетарная |
+| Модели | Любая локальная или облачная модель в 5 ролях | Только модели OpenAI |
+| Платформы | Linux (X11 и Wayland), macOS, Windows | macOS и Windows ChatGPT (нет Linux) |
+| Интерфейсы | TUI (8 языков), 18/19 CLI (`--json`), MCP, `agent_shell` | Приложение для рабочего стола |
+| Поставка | Один бинарник (`<= 25 MiB`), свои ключи или локально | Подписка (см. страницы с датой) |
 
-*Данные сравнения актуальны на 20 декабря 2026 года.*
+Актуальные расчёты и ограничения: [сравнение](https://deskdive.dev/openai-skydive-alternative/) · [стоимость](https://deskdive.dev/skydive-cost-math/) · [EEA/UK/CH](https://deskdive.dev/openai-skydive-alternative-eu-uk/).
 
 ---
 
-## Проверка на 4 средах рабочего стола
+## FAQ
 
-| Среда | Размер бинарника | Ключевые замеры | Статус поддержки |
-| --- | --- | --- | --- |
-| **Linux X11** | `13.8 MiB` | Захват 1080p `5.74 ms`, отклик `Stop` `10.74 ms`, указатель Dexter `24.83 ms` | Полный захват, ввод, HUD и подтверждение; GPU-воркеры опциональны |
-| **Linux Wayland** | `13.8 MiB` | KWin `ScreenShot2` `21.24 ms`, живое переключение масштаба Sway `1.0 <-> 1.5` | Включен в релизы Linux; подтверждение остается fail-closed там, где недоступен физический источник (`--session x11` запускает XWayland) |
-| **macOS Apple Silicon** | `10.2 MiB` | Освобождение управления `5.57–10.63 ms p50` на 5 сценариях (Apple M4) | Снять карантин и выдать разрешения Screen Recording + Accessibility |
-| **Windows 10/11** | `11.4 MiB` | Многослойный HUD (`100%`/`150%` DPI), восстановление трея, запуск демона из TUI `~872 ms` | Одновременные мониторы со смешанным DPI запланированы в `v0.4.x` |
-
-Подробная методика, тесты Decider и заметки по платформам находятся в [docs/benchmarks.md](../../docs/benchmarks.md).
+- **Нужна ли GPU или платный ключ?** Нет. `self-check`, `doctor` и базовые `motor`/`verify` работают без CUDA; `Ollama` работает офлайн.
+- **Заменяет ли DeskDive мой coding-агент?** Нет. Хосты запускают `deskdive mcp`, сохраняя настройки, либо DeskDive запускает установленный CLI. Совместимость по CLI: [docs/host-protocol.md](../../docs/host-protocol.md#host-and-preset-compatibility-notes).
+- **Что работает на Wayland, macOS и Windows?** X11 полностью; Wayland только захват; macOS и Windows нативно с оговорками в [docs/benchmarks.md](../../docs/benchmarks.md).
+- **Какие данные покидают компьютер?** Локально остаются только `127.0.0.1`, `::1` и `localhost`. См. [what-leaves-your-computer](https://deskdive.dev/what-leaves-your-computer/).
+- **Может ли MCP подтвердить Confirm?** Нет. Нужен локальный клик на HUD. `Unattended` включается только локально при запуске и не отменяет запреты.
+- **Как проверить официальные сборки?** Качайте только с GitHub Releases или `deskdive.dev` и сверяйте `SHA256SUMS`: [SECURITY.md](../../SECURITY.md#current-signing-and-audit-status).
 
 ---
 
 ## Документация и сообщество
 
-- **Руководства**: [Архитектура](../../docs/architecture.md) · [Конфигурация (`v1` и миграция с `v0.3`)](../../docs/configuration.md) · [CLI, TUI и ACP](../../docs/cli-and-tui.md) · [Бенчмарки и заметки](../../docs/benchmarks.md) · [macOS](../../docs/macos.md) · [Wayland и X11](../../docs/wayland.md)
-- **Сайт и индекс для ИИ**: [Сайт (ru)](https://lymvista.github.io/DeskDive/ru/) · [Заметка об архитектуре v0.4.0 (7 языков)](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ru/) · [`llms.txt`](https://lymvista.github.io/DeskDive/llms.txt) · [`SKILL.md`](../../skills/deskdive/SKILL.md)
-- **Сообщество и правила**: [Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [GOVERNANCE.md](../../GOVERNANCE.md) · [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) · [ACCESSIBILITY.md](../../ACCESSIBILITY.md) · [SECURITY.md](../../SECURITY.md) · [Code signing policy](../../SECURITY.md#code-signing-policy) · [NOTICE](../../NOTICE) · [`MIT`](../../LICENSE-MIT) OR [`Apache-2.0`](../../LICENSE-APACHE)
+- **Руководства**: [Architecture](../../docs/architecture.md) · [Configuration](../../docs/configuration.md) · [CLI &amp; TUI](../../docs/cli-and-tui.md) · [Host Protocol](../../docs/host-protocol.md) · [Realtime](../../docs/realtime.md) · [Session Events](../../docs/session-events.md) · [Benchmarks](../../docs/benchmarks.md) · [macOS](../../docs/macos.md) · [Windows](../../docs/windows.md) · [Wayland &amp; X11](../../docs/wayland.md)
+- **Сайт и ИИ**: [deskdive.dev](https://deskdive.dev/ru/) · [v0.5.0 Note](https://deskdive.dev/notes/v0-5-architecture/ru/) · [Privacy](https://deskdive.dev/what-leaves-your-computer/) · [`latest.json`](https://deskdive.dev/latest.json) · [`llms.txt`](https://deskdive.dev/llms.txt) · [`SKILL.md`](../../skills/deskdive/SKILL.md)
+- **Сообщество**: [Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [GOVERNANCE.md](../../GOVERNANCE.md) · [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) · [ACCESSIBILITY.md](../../ACCESSIBILITY.md) · [SECURITY.md](../../SECURITY.md#current-signing-and-audit-status) · [NOTICE](../../NOTICE) · [`MIT`](../../LICENSE-MIT) OR [`Apache-2.0`](../../LICENSE-APACHE)
+
+<sub><strong>Официальный сайт и загрузки:</strong> <a href="https://deskdive.dev/">deskdive.dev</a> и <a href="https://github.com/lymvista/DeskDive/releases">GitHub Releases</a>.</sub>
+
+---
+
+## Star History
+
+Если DeskDive экономит вам время или помогает агентам работать на рабочем столе, поставьте звезду репозиторию.
+
+<a href="https://www.star-history.com/#lymvista/DeskDive&amp;Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=lymvista/DeskDive&amp;type=Date&amp;theme=dark">
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=lymvista/DeskDive&amp;type=Date">
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=lymvista/DeskDive&amp;type=Date">
+  </picture>
+</a>

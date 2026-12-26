@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::{
-    native::{Animation, Chrome, Events, PanelEvents, UiInput},
+    native::{Animation, Chrome, Events, PanelEvents, ReviewGesture, UiInput},
     render::Renderer,
     *,
 };
@@ -37,12 +37,26 @@ impl Overlay for NoopOverlay {
 #[derive(Default)]
 struct State {
     scene: Option<Scene>,
+    annotations: Option<Arc<AnnotationLayer>>,
+    pointing: Option<(i32, i32)>,
     presentation: HudPresentation,
+    review_gesture: Option<ReviewGesture>,
+    generation: u64,
     notice: Option<crate::i18n::MsgKey>,
     hides: usize,
     options: HudOptions,
     chrome: Chrome,
     live: bool,
+}
+
+impl State {
+    fn reset_review(&mut self) {
+        self.review_gesture = self
+            .scene
+            .as_ref()
+            .filter(|s| self.hides == 0 && matches!(s.pill, PillState::Reviewing(_)))
+            .map(|_| ReviewGesture::new(Instant::now(), None));
+    }
 }
 
 /// No display is needed. Pixel rendering is opt-in so control tests do not
@@ -88,10 +102,37 @@ impl FakeOverlay {
         self.state.lock().unwrap().presentation.clone()
     }
 
-    fn show(&self, scene: Scene, context: HudContext, live: bool) {
+    fn show(&self, mut scene: Scene, context: HudContext, live: bool) {
         let mut state = self.state.lock().unwrap();
+        let replaced = state.generation != context.generation_id
+            || state.live != live
+            || state.presentation != context.presentation
+            || state
+                .scene
+                .as_ref()
+                .is_none_or(|old| old.pill != scene.pill || old.bounds != scene.bounds);
+        state.generation = context.generation_id;
+        if let Some(layer) = &context.annotations {
+            scene.apply_layer(layer);
+        }
+        let display = context
+            .pointer_hint
+            .as_ref()
+            .map_or("", |hint| hint.display_id.as_str());
+        state.pointing = context
+            .pointing_ring(
+                display,
+                scene.bounds,
+                context.source_topology().unwrap_or_default(),
+            )
+            .filter(|_| scene.pill == PillState::Running)
+            .and_then(|point| point.to_pixel(scene.bounds).ok());
+        // Off-screen previews may draw the badge, but cannot attest visibility
+        // to a live subscriber through Overlay::set_frame_tap.
+        state.chrome.sharing = context.sharing() && context.allows_sharing(&scene.pill);
+        state.annotations = context.annotations;
         state.live = live;
-        state.chrome.invalidate();
+        state.chrome.set_foreground(context.foreground);
         if state
             .scene
             .as_ref()
@@ -118,6 +159,9 @@ impl FakeOverlay {
         };
         state.scene = Some(scene);
         state.presentation = context.presentation;
+        if replaced {
+            state.reset_review();
+        }
     }
 
     pub fn is_hidden(&self) -> bool {
@@ -155,12 +199,12 @@ impl FakeOverlay {
 
     /// A click-only backend supplies local bitmap coordinates.
     pub fn click(&self, x: i32, y: i32) {
-        self.down(x, y, false);
+        self.pointer(UiInput::PillClick(x, y));
     }
 
     /// Press, motion and release use global physical pixels.
     pub fn press(&self, x: i32, y: i32) {
-        self.down(x, y, true);
+        self.pointer(UiInput::Press(x, y));
     }
 
     pub fn motion(&self, x: i32, y: i32) {
@@ -177,21 +221,15 @@ impl FakeOverlay {
 
     pub fn focus_lost(&self) {
         let mut state = self.state.lock().unwrap();
+        if let Some(gesture) = &mut state.review_gesture {
+            gesture.disarm();
+        }
         state.chrome.cancel_drag();
         state.chrome.close();
     }
 
     fn pointer(&self, input: UiInput) {
-        let mut state = self.state.lock().unwrap();
-        let State {
-            options, chrome, ..
-        } = &mut *state;
-        if let Some(anchor) = chrome.pointer(&input, options) {
-            self.actions.send(PanelAction::SetHudAnchor(anchor));
-        }
-    }
-
-    fn down(&self, x: i32, y: i32, global: bool) {
+        let now = Instant::now();
         let mut state = self.state.lock().unwrap();
         if state.hides != 0 {
             return;
@@ -201,6 +239,7 @@ impl FakeOverlay {
             chrome,
             scene: Some(scene),
             presentation,
+            review_gesture,
             notice,
             live,
             ..
@@ -208,8 +247,20 @@ impl FakeOverlay {
         else {
             return;
         };
+        let (x, y) = match input {
+            UiInput::Press(x, y) | UiInput::PillClick(x, y) => (x, y),
+            UiInput::Release(x, y) if review_gesture.is_some() => (x, y),
+            _ => {
+                if let Some(anchor) = chrome.pointer(&input, options) {
+                    self.actions.send(PanelAction::SetHudAnchor(anchor));
+                }
+                return;
+            }
+        };
+        let global = !matches!(input, UiInput::PillClick(..));
+        let pressed = !matches!(input, UiInput::Release(..));
         let allowed = Chrome::allows_panel(&scene.pill, presentation);
-        if global && !allowed {
+        if global && !allowed && review_gesture.is_none() {
             return;
         }
         let mut options = options.clone();
@@ -242,13 +293,31 @@ impl FakeOverlay {
         } else {
             (x, y)
         };
-        if let Some(event) = layout.hit_test(
+        let hit = layout.hit_test(
             &scene.pill,
             local.0,
             local.1,
-            Instant::now(),
+            now,
             crate::desktop::InputSource::Physical,
-        ) {
+        );
+        if let Some(event @ OverlayEvent::ConfirmClicked(_)) = hit {
+            let Some(gesture) = review_gesture else {
+                return;
+            };
+            if !global {
+                gesture.disarm();
+            } else if gesture.edge(pressed, now, None) {
+                self.emit(event);
+            }
+            return;
+        }
+        if let Some(gesture) = review_gesture {
+            gesture.disarm();
+        }
+        if !pressed {
+            return;
+        }
+        if let Some(event) = hit {
             chrome.cancel_drag();
             chrome.close();
             self.emit(event);
@@ -266,6 +335,7 @@ impl FakeOverlay {
             options,
             chrome,
             scene: Some(scene),
+            pointing,
             presentation,
             notice,
             live,
@@ -291,20 +361,33 @@ impl FakeOverlay {
             *notice,
         );
         chrome.configure(&scene.pill, presentation, *live, options, &mut layout);
-        let canvas = renderer.annotations(scene, scene.bounds, presentation, layout.scale)?;
+        let mut canvas = renderer.annotations(scene, scene.bounds, presentation, layout.scale)?;
+        if pointing.is_some()
+            && !(chrome.model.recording.is_active() && chrome.model.recording.include_hud)
+        {
+            renderer.cues(
+                &mut canvas,
+                &native::Cues {
+                    pointing: *pointing,
+                    ..Default::default()
+                },
+                scene.bounds,
+                &layout,
+            );
+        }
         layout.muted = chrome.model.settings.muted;
         let pill = if chrome.compact {
             chrome.draw(
                 &mut layout,
                 options,
                 &scene.pill,
-                &Animation::default(),
+                (&Animation::default(), false),
                 Instant::now(),
                 &mut renderer.fonts,
             )?
         } else {
             chrome.ensure_panel_view(&layout, options, &scene.pill, &mut renderer.fonts)?;
-            renderer.pill(&scene.pill, &layout, "", None)?
+            renderer.pill_content(&scene.pill, &layout, "", None, None, chrome.foreground())?
         };
         Ok(Some(RenderedScene {
             canvas,
@@ -315,8 +398,21 @@ impl FakeOverlay {
 }
 
 impl Overlay for FakeOverlay {
+    fn set_frame_tap(&self, state: FrameTapState) -> BoxFuture<'_, ResultOf<()>> {
+        Box::pin(async move {
+            if state == FrameTapState::Sharing {
+                return Err(OverlayError::sharing_unavailable());
+            }
+            self.state.lock().unwrap().chrome.sharing = false;
+            Ok(())
+        })
+    }
+
     fn set_locale(&self, v: crate::i18n::Locale) {
         let mut s = self.state.lock().unwrap();
+        if s.options.locale != v {
+            s.reset_review();
+        }
         s.options.locale = v;
         s.chrome.invalidate();
     }
@@ -327,6 +423,9 @@ impl Overlay for FakeOverlay {
     }
     fn set_hud_anchor(&self, v: crate::config::HudAnchor) {
         let mut s = self.state.lock().unwrap();
+        if s.options.anchor != v {
+            s.reset_review();
+        }
         s.options.anchor = v;
         s.chrome.invalidate();
     }
@@ -377,16 +476,12 @@ impl Overlay for FakeOverlay {
     fn clear_trusted(&self, presentation_id: u64) -> BoxFuture<'_, Result<(), OverlayError>> {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
-            let was_agent = match &state.presentation {
-                HudPresentation::Trusted(card) if card.presentation_id() == presentation_id => {
-                    Some(matches!(card, TrustedPresentation::AgentPermission { .. }))
-                }
-                _ => None,
-            };
-            if let Some(was_agent) = was_agent {
+            if matches!(&state.presentation, HudPresentation::Trusted(card) if card.presentation_id() == presentation_id)
+            {
                 state.presentation = HudPresentation::None;
+                state.review_gesture = None;
                 if let Some(scene) = state.scene.as_mut()
-                    && (matches!(scene.pill, PillState::Reviewing(_)) || was_agent)
+                    && matches!(scene.pill, PillState::Reviewing(_))
                 {
                     scene.pill = PillState::Ready;
                 }
@@ -457,6 +552,13 @@ impl Overlay for FakeOverlay {
         })
     }
 
+    fn finish_hud(&self, scene: Scene, mut context: HudContext) -> BoxFuture<'_, ResultOf<()>> {
+        if context.annotations.is_none() && scene.shapes.is_empty() {
+            context.annotations = self.state.lock().unwrap().annotations.clone();
+        }
+        self.present_hud(scene, context)
+    }
+
     fn events(&self) -> BoxStream<'static, Result<OverlayEvent, OverlayError>> {
         self.events.stream()
     }
@@ -464,6 +566,7 @@ impl Overlay for FakeOverlay {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
             state.chrome.cancel_drag();
+            state.review_gesture = None;
             state.hides += 1;
             Ok(())
         })
@@ -471,7 +574,12 @@ impl Overlay for FakeOverlay {
     fn restore_after_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
-            state.hides = state.hides.saturating_sub(1);
+            if state.hides > 0 {
+                state.hides -= 1;
+                if state.hides == 0 {
+                    state.reset_review();
+                }
+            }
             Ok(())
         })
     }

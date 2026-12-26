@@ -2,7 +2,7 @@
 //! sent only after the platform call completes, including server round trips.
 
 use crate::{
-    desktop::InputSource,
+    desktop::{InputSource, NativeEventOrder},
     i18n::{I18nCatalog, MsgKey},
 };
 use std::{
@@ -36,6 +36,7 @@ const SPEECH_EXPANSION: Duration = Duration::from_millis(160);
 pub(super) use super::{DrawUpdate, Surfaces};
 
 mod platform;
+pub(super) mod voice_display;
 pub(super) use platform::*;
 mod chrome;
 use super::panel::QuickPanel;
@@ -58,6 +59,21 @@ pub(super) struct ImeEdit {
 #[allow(dead_code)] // Each backend produces a subset of the portable input events.
 pub(super) enum UiInput {
     Click(i32, i32, InputSource, Instant),
+    /// Unpaired evidence only. The HUD must match physical edges on the
+    /// same live button before emitting a ReviewActivation.
+    ReviewEdge {
+        presentation_id: u64,
+        local: (i32, i32),
+        pressed: bool,
+        source: InputSource,
+        received_at: Instant,
+        order: crate::desktop::NativeEventOrder,
+    },
+    ConfirmRelease {
+        presentation_id: u64,
+        pressed_at: Instant,
+        released_at: Instant,
+    },
     RootClick {
         source: InputSource,
         local: (i32, i32),
@@ -89,6 +105,96 @@ pub(super) enum UiInput {
     Escape,
     FocusLost,
     Redraw,
+}
+
+/// Bound to one acknowledged review and button rectangle. Only the fake
+/// surface has no native clock. Never project either device clock onto Instant.
+pub(super) struct ReviewGesture {
+    eligible_at: Instant,
+    server_time: Option<u32>,
+    down: Option<(Instant, Option<NativeEventOrder>)>,
+}
+
+impl ReviewGesture {
+    pub(super) fn new(shown: Instant, server_time: Option<u32>) -> Self {
+        Self {
+            eligible_at: shown + LAYOUT_SETTLE,
+            server_time,
+            down: None,
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.down = None;
+    }
+
+    /// Call only for a physical hit on the live affirmative button. Every
+    /// release consumes the press, including a mismatched release.
+    pub(super) fn edge(
+        &mut self,
+        pressed: bool,
+        received_at: Instant,
+        order: Option<NativeEventOrder>,
+    ) -> bool {
+        use NativeEventOrder::{MacOs, X11};
+        let down = self.down.take();
+        if pressed {
+            let settled = match order {
+                Some(X11 {
+                    server_time_ms,
+                    source_id,
+                    ..
+                }) => {
+                    source_id != 0
+                        && self.server_time.is_none_or(|shown| {
+                            (server_time_ms.wrapping_sub(shown) as i32)
+                                >= LAYOUT_SETTLE.as_millis() as i32
+                        })
+                }
+                Some(MacOs {
+                    timestamp_ns,
+                    source_id,
+                }) => timestamp_ns != 0 && source_id >= 0,
+                None => true,
+            };
+            if settled && received_at >= self.eligible_at {
+                self.down = Some((received_at, order));
+            }
+            return false;
+        }
+        let Some((pressed_at, start)) = down else {
+            return false;
+        };
+        if received_at < pressed_at {
+            return false;
+        }
+        match (start, order) {
+            (
+                Some(MacOs {
+                    timestamp_ns: a,
+                    source_id: from,
+                }),
+                Some(MacOs {
+                    timestamp_ns: b,
+                    source_id: to,
+                }),
+            ) => from == to && b > a,
+            (
+                Some(X11 {
+                    server_time_ms: a,
+                    source_id: from,
+                    hierarchy_generation: old,
+                }),
+                Some(X11 {
+                    server_time_ms: b,
+                    source_id: to,
+                    hierarchy_generation: new,
+                }),
+            ) => from == to && old == new && (b.wrapping_sub(a) as i32) > 0,
+            (None, None) => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -123,7 +229,10 @@ impl Events {
 enum Command {
     Replay(HistorySteps),
     CancelReplay,
+    #[cfg(not(target_os = "macos"))]
+    SuppressVoice,
     ClearTrusted(u64),
+    FrameTap(FrameTapState),
     Present(Scene, Option<HudContext>),
     Reserved(PresentationTicket, Scene, HudContext),
     Finish(Scene, HudContext),
@@ -153,12 +262,21 @@ struct Shared {
     actions: PanelEvents,
     wake_pending: Arc<std::sync::atomic::AtomicBool>,
     notice_hidden: Arc<std::sync::atomic::AtomicBool>,
+    tap_connection: Arc<Mutex<Option<crate::surface::LocalConnection>>>,
     slot: PresentationSlot,
     trusted: Arc<Mutex<Option<TrustedPresentation>>>,
     minimum_generation: Arc<AtomicU64>,
     feedback: Arc<Mutex<FeedbackInbox>>,
     trail: Arc<Mutex<MotionTrail>>,
     diagnostics: Arc<Mutex<Option<(f32, CaptureStrategy)>>>,
+}
+
+impl Shared {
+    fn revoke_tap(&self) {
+        if let Some(connection) = self.tap_connection.lock().unwrap().take() {
+            connection.revoke();
+        }
+    }
 }
 
 pub struct NativeOverlay {
@@ -168,6 +286,12 @@ pub struct NativeOverlay {
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
     supports_confirmation: bool,
     worker: Option<thread::JoinHandle<()>>,
+}
+
+impl OverlayError {
+    pub(super) fn sharing_unavailable() -> Self {
+        Self::Unavailable("Sharing indicator unavailable".into())
+    }
 }
 
 fn closed() -> OverlayError {
@@ -188,12 +312,12 @@ impl NativeOverlay {
     }
 
     pub fn with_options(options: HudOptions) -> ResultOf<Self> {
-        Self::start(Windows::new, options)
+        Self::start(Windows::new, options, true)
     }
 
     #[cfg(all(target_os = "linux", feature = "wayland"))]
     pub(super) fn with_wayland_options(options: HudOptions) -> ResultOf<Self> {
-        Self::start(wayland::Windows::new, options)
+        Self::start(wayland::Windows::new, options, false)
     }
 
     fn trigger_waker(&self) {
@@ -218,6 +342,7 @@ impl NativeOverlay {
     fn start<S: Surfaces + 'static>(
         create: impl FnOnce() -> ResultOf<S> + Send + 'static,
         options: HudOptions,
+        _recording_display: bool,
     ) -> ResultOf<Self> {
         type Startup = (Option<Arc<dyn Fn() + Send + Sync>>, bool);
         let (ready, started) = mpsc::sync_channel::<ResultOf<Startup>>(1);
@@ -254,6 +379,25 @@ impl NativeOverlay {
                     let _ = ready.send(Err(e));
                     return;
                 }
+                #[cfg(not(target_os = "macos"))]
+                voice_display::register((weak.clone(), waker.as_ref().map(Arc::downgrade)));
+                #[cfg(target_os = "macos")]
+                let voice_waker = waker.clone().filter(|_| _recording_display).map(|wake| {
+                    voice_display::ack::register(
+                        wake,
+                        crate::recording::macos::register_voice_display,
+                    )
+                });
+                #[cfg(target_os = "linux")]
+                let voice_waker = waker
+                    .clone()
+                    .filter(|_| _recording_display && crate::session::x11_session())
+                    .map(|wake| {
+                        voice_display::ack::register(
+                            wake,
+                            crate::recording::linux::register_voice_display,
+                        )
+                    });
                 let wake_tx = weak.clone();
                 let wake_os = waker.clone();
                 hud.windows.set_wake(Arc::new(move || {
@@ -277,6 +421,10 @@ impl NativeOverlay {
                 let has_waker = waker.is_some();
                 let mut waiting = Vec::<Reply>::new();
                 loop {
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    if let Some(wake) = &voice_waker {
+                        voice_display::ack::poll(&mut hud, wake);
+                    }
                     let request = match rx.try_recv() {
                         Ok(req) => Ok(req),
                         Err(mpsc::TryRecvError::Disconnected) => {
@@ -341,6 +489,7 @@ impl NativeOverlay {
                         }
                     }
                 }
+                hud.shared.revoke_tap();
                 hud.shared.notice_hidden.store(true, Ordering::Release);
                 let _ = hud.windows.set_editing(false);
             })
@@ -423,11 +572,19 @@ impl Overlay for NativeOverlay {
     }
 
     fn supports_confirmation(&self) -> bool {
-        self.supports_confirmation
+        self.supports_confirmation && self.is_visible_surface()
     }
 
     fn is_visible_surface(&self) -> bool {
         !self.shared.notice_hidden.load(Ordering::Acquire)
+    }
+
+    fn bind_frame_tap(&self, connection: crate::surface::LocalConnection) {
+        *self.shared.tap_connection.lock().unwrap() = Some(connection);
+    }
+
+    fn set_frame_tap(&self, state: FrameTapState) -> BoxFuture<'_, ResultOf<()>> {
+        self.request(Command::FrameTap(state))
     }
 
     fn toggle_quick_panel(&self) {
@@ -464,6 +621,9 @@ impl Overlay for NativeOverlay {
         if cue.generation_id < self.shared.minimum_generation.load(Ordering::Acquire) {
             return;
         }
+        if matches!(cue.kind, HudCueKind::Partial(_)) {
+            return;
+        }
         if let HudCueKind::Pointer { at } = cue.kind {
             let Ok(mut trail) = self.shared.trail.try_lock() else {
                 return;
@@ -472,9 +632,8 @@ impl Overlay for NativeOverlay {
             if !trail.has_samples() {
                 return;
             }
-        } else if matches!(&cue.kind, HudCueKind::Partial(text) if text.trim().is_empty()) {
-            // A retraction has no later sample to repair a missed update. Keep
-            // it ordered by the same generation and sequence as the transcript.
+        } else if matches!(&cue.kind, HudCueKind::Voice(_)) {
+            // Preserve final lines and retirements, even under contention.
             self.shared.feedback.lock().unwrap().push(cue);
         } else if let Ok(mut inbox) = self.shared.feedback.try_lock() {
             inbox.push(cue);
@@ -533,10 +692,9 @@ struct Hud<S> {
     pending_remap: bool,
     displayed: Option<layout::InteractiveLayout>,
     prior_stops: Vec<PriorStop>,
-    confirm_armed_at: Option<Instant>,
+    review_gesture: Option<ReviewGesture>,
     pill_presented_time: Option<u32>,
     pill_presented_instant: Option<Instant>,
-    confirm_presented_time: Option<u32>,
     desired_editing: bool,
     focused_editing: bool,
     // Local draft only. The accepted command lives in context.
@@ -544,11 +702,20 @@ struct Hud<S> {
     marked: Option<ImeEdit>,
     shared: Shared,
     context: HudContext,
+    pointing_source: Option<Rect>,
+    // Explicit tap commands outlive ordinary Owner status refreshes.
+    tap: Option<FrameTapState>,
+    cleared: Option<Arc<AnnotationLayer>>,
+    topology: u64,
+    topology_stale: bool,
     animation: Animation,
+    voice_revision: Option<u64>,
     expanding_since: Option<Instant>,
     replay: Option<VisualReplay>,
     fading: bool,
     canvas: Option<Canvas>,
+    #[cfg(windows)]
+    canvas_generation: u64,
     passive: Option<Pixmap>,
     canvas_presentation: HudPresentation,
     replay_visible: bool,
@@ -606,10 +773,9 @@ impl<S: Surfaces> Hud<S> {
             pending_remap: false,
             displayed: None,
             prior_stops: Vec::new(),
-            confirm_armed_at: None,
+            review_gesture: None,
             pill_presented_time: None,
             pill_presented_instant: None,
-            confirm_presented_time: None,
             desired_editing: false,
             focused_editing: false,
             command: String::new(),
@@ -620,11 +786,19 @@ impl<S: Surfaces> Hud<S> {
             options,
             shared,
             context: HudContext::default(),
+            pointing_source: None,
+            tap: None,
+            cleared: None,
+            topology: 0,
+            topology_stale: false,
             animation: Animation::default(),
+            voice_revision: None,
             expanding_since: None,
             replay: None,
             fading: false,
             canvas: None,
+            #[cfg(windows)]
+            canvas_generation: 0,
             passive: None,
             canvas_presentation: HudPresentation::None,
             replay_visible: false,
@@ -636,6 +810,57 @@ impl<S: Surfaces> Hud<S> {
             deferred: false,
             captures: vec![],
         }
+    }
+
+    fn bind_scene(&mut self, mut scene: Scene, mut context: HudContext) -> Scene {
+        self.pointing_source = context.pointing_cue.map(|_| scene.bounds);
+        if !context.allows_sharing(&scene.pill)
+            || matches!(
+                context.frame_tap,
+                FrameTapState::Revoked | FrameTapState::Available
+            )
+        {
+            self.tap = self.tap.map(|_| FrameTapState::Revoked);
+            if context.sharing() {
+                context.frame_tap = FrameTapState::Revoked;
+            }
+        } else if let Some(state) = self.tap {
+            context.frame_tap = state;
+        }
+        if let Some(layer) = &context.annotations {
+            scene.apply_layer(layer);
+            if let Some(cleared) = &self.cleared {
+                // The Owner may resend the same layer, or append to its prefix.
+                if cleared.owner == layer.owner
+                    && cleared.lifecycle == layer.lifecycle
+                    && cleared.topology_revision == layer.topology_revision
+                    && cleared.source_bounds == layer.source_bounds
+                    && (cleared.source_observation == layer.source_observation
+                        || scene.shapes.len() > cleared.shapes.len())
+                    && scene.shapes.starts_with(&cleared.shapes)
+                {
+                    scene.shapes.drain(..cleared.shapes.len());
+                } else {
+                    self.cleared = None;
+                }
+            }
+        } else if context.presentation == HudPresentation::None {
+            self.cleared = None;
+        }
+        self.chrome.set_foreground(context.foreground.take());
+        let line = context.voice_line.take();
+        if self.context.generation_id != context.generation_id {
+            self.voice_revision = None;
+        } else if line.is_some() {
+            // A duplicate or stale status refresh must neither extend the
+            // original expiry nor replace a newer feedback revision.
+            context.voice_line = self.context.voice_line.take();
+        }
+        self.context = context;
+        if let Some(line) = line {
+            self.update_voice(line);
+        }
+        scene
     }
 
     fn present_context(&mut self, scene: Scene, context: Option<HudContext>) -> ResultOf<()> {
@@ -690,9 +915,6 @@ impl<S: Surfaces> Hud<S> {
                 .reset(running.then_some(context.generation_id));
         }
         let exclusive = !matches!(context.presentation, HudPresentation::None);
-        if exclusive {
-            self.animation.partial.clear();
-        }
         if exclusive
             || !matches!(
                 scene.pill,
@@ -701,7 +923,7 @@ impl<S: Surfaces> Hud<S> {
         {
             self.replay = None;
         }
-        self.context = context;
+        let scene = self.bind_scene(scene, context);
         if let Err(error) = self.present(scene, true) {
             if exclusive {
                 // Discard the retained frame before releasing the ticket. A
@@ -727,6 +949,33 @@ impl<S: Surfaces> Hud<S> {
     fn request(&mut self, command: Command) -> ResultOf<()> {
         match command {
             Command::Wake => Ok(()),
+            #[cfg(not(target_os = "macos"))]
+            Command::SuppressVoice => self.clear_for_recording(),
+            Command::FrameTap(state) => {
+                if state == FrameTapState::Sharing
+                    && (self.hidden != 0
+                        || self
+                            .scene
+                            .as_ref()
+                            .is_some_and(|scene| !self.context.allows_sharing(&scene.pill)))
+                {
+                    return Err(OverlayError::sharing_unavailable());
+                }
+                // Acquire initial geometry before retaining a Sharing request.
+                let scene = match self.scene.clone() {
+                    Some(scene) => scene,
+                    None if state == FrameTapState::Sharing => self.ready_scene()?,
+                    None => return Ok(()),
+                };
+                self.tap = Some(state);
+                self.context.frame_tap = state;
+                if !self.context.sharing() && !self.chrome.sharing {
+                    return Ok(());
+                }
+                // Each explicit activation needs a fresh visibility barrier.
+                self.chrome.sharing = false;
+                self.present(scene, false)
+            }
             Command::SkinReady => {
                 if self.chrome.loaded() {
                     self.redraw_chrome()?;
@@ -781,13 +1030,15 @@ impl<S: Surfaces> Hud<S> {
                     return Ok(());
                 }
                 let rec_changed = self.chrome.model.recording != v.recording;
+                let review_changed = self.chrome.model.review != v.review;
                 let rec_active_changed =
                     self.chrome.model.recording.is_active() != v.recording.is_active();
                 if mute_changed {
                     self.accept_pending(self.context.generation_id);
-                    self.animation.partial.clear();
+                    self.context.voice_line = None;
                 }
                 self.chrome.model = *v;
+                let voice_cleared = self.retire_voice(Instant::now());
                 self.chrome.invalidate();
                 if rec_active_changed {
                     // present() already paints and acknowledges this layout in one frame.
@@ -796,7 +1047,12 @@ impl<S: Surfaces> Hud<S> {
                 if rec_changed && let Some(layout) = &mut self.layout {
                     layout.update_recording(&self.chrome.model.recording);
                 }
-                if self.chrome.open || mute_changed || rec_changed {
+                if self.chrome.open
+                    || mute_changed
+                    || rec_changed
+                    || voice_cleared
+                    || review_changed
+                {
                     self.redraw_chrome()?;
                 }
                 Ok(())
@@ -829,16 +1085,7 @@ impl<S: Surfaces> Hud<S> {
                     ));
                 }
                 if self.scene.is_none() {
-                    self.live = true;
-                    self.present(
-                        Scene {
-                            revision: 0,
-                            bounds: self.windows.workspace()?,
-                            shapes: vec![],
-                            pill: PillState::Ready,
-                        },
-                        true,
-                    )?;
+                    self.present_ready()?;
                 }
                 let replay = VisualReplay::new(
                     steps,
@@ -866,12 +1113,11 @@ impl<S: Surfaces> Hud<S> {
                 if let HudPresentation::Trusted(card) = &self.context.presentation
                     && card.presentation_id() == id
                 {
-                    let was_agent = matches!(card, TrustedPresentation::AgentPermission { .. });
                     self.context.presentation = HudPresentation::None;
                     *self.shared.trusted.lock().unwrap() = None;
                     self.shared.slot.dismiss(None);
                     if let Some(mut scene) = self.scene.clone() {
-                        if matches!(scene.pill, PillState::Reviewing(_)) || was_agent {
+                        if matches!(scene.pill, PillState::Reviewing(_)) {
                             scene.pill = PillState::Ready;
                         }
                         self.present(scene, true)?;
@@ -888,7 +1134,7 @@ impl<S: Surfaces> Hud<S> {
                 self.shared.slot.dismiss(None);
                 Ok(())
             }
-            Command::Finish(scene, context) => {
+            Command::Finish(scene, mut context) => {
                 self.retired = false;
                 self.replay = None;
                 self.accept_pending(self.context.generation_id);
@@ -898,7 +1144,10 @@ impl<S: Surfaces> Hud<S> {
                     .lock()
                     .unwrap()
                     .drain(context.generation_id);
-                self.context = context;
+                if context.annotations.is_none() && scene.shapes.is_empty() {
+                    context.annotations = self.context.annotations.clone();
+                }
+                let scene = self.bind_scene(scene, context);
                 self.present(scene, true)?;
                 *self.shared.trusted.lock().unwrap() = None;
                 self.shared.slot.dismiss(None);
@@ -956,8 +1205,11 @@ impl<S: Surfaces> Hud<S> {
             self.mapped = false;
             self.pending_remap = true;
             if !visible {
+                self.review_gesture = None;
                 self.pill_presented_instant = None;
+                self.shared.revoke_tap();
                 self.shared.notice_hidden.store(true, Ordering::Release);
+                self.windows.confirmation_hit(None);
                 self.windows.review_scroll_hit(None);
             }
             self.windows.set_visible(visible)?;
@@ -995,7 +1247,9 @@ impl<S: Surfaces> Hud<S> {
     }
 
     fn confirm_ready(&self, now: Instant) -> bool {
-        self.confirm_armed_at.is_none_or(|until| now >= until)
+        self.review_gesture
+            .as_ref()
+            .is_none_or(|g| now >= g.eligible_at)
     }
 
     /// Commit only what the user can see. Hidden or failed frames cannot
@@ -1011,6 +1265,7 @@ impl<S: Surfaces> Hud<S> {
             .interactive(&self.scene.as_ref().unwrap().pill);
         // A new generation, monitor or mapping can reuse identical rectangles.
         if self.displayed != Some(next) || self.pill_presented_instant.is_none() {
+            let remapped = self.pill_presented_instant.is_none();
             let old_presented_at = self.pill_presented_time;
             self.pill_presented_time = self.windows.presentation_time()?;
             let now = Instant::now();
@@ -1035,16 +1290,14 @@ impl<S: Surfaces> Hud<S> {
                     drained: false,
                 });
             }
-            if next.confirm.is_none() && next.permission_id.is_none() {
-                self.confirm_armed_at = None;
-                self.confirm_presented_time = None;
-            } else if self.displayed.is_none_or(|old| {
-                old.confirm != next.confirm
-                    || old.review != next.review
-                    || next.permission_id.is_some()
-            }) {
-                self.confirm_armed_at = Some(until);
-                self.confirm_presented_time = self.pill_presented_time;
+            if next.confirm.is_none() {
+                self.review_gesture = None;
+            } else if remapped
+                || self
+                    .displayed
+                    .is_none_or(|old| old.confirm != next.confirm || old.review != next.review)
+            {
+                self.review_gesture = Some(ReviewGesture::new(now, self.pill_presented_time));
             }
             self.displayed = Some(next);
         }
@@ -1053,6 +1306,9 @@ impl<S: Surfaces> Hud<S> {
             self.chrome.resolved_style(self.options.style) == HudStyle::TrayOnly,
             Ordering::Release,
         );
+        if self.shared.notice_hidden.load(Ordering::Acquire) {
+            self.shared.revoke_tap();
+        }
         let hit = if self.retired {
             None
         } else {
@@ -1062,16 +1318,20 @@ impl<S: Surfaces> Hud<S> {
                 self.layout.as_ref().unwrap(),
             )
         };
-        if let Some(hit) = hit
-            && matches!(
-                self.context.presentation,
-                HudPresentation::Trusted(TrustedPresentation::AgentPermission { .. })
-            )
-        {
-            self.windows.permission_scroll_hit(hit);
-        } else {
-            self.windows.review_scroll_hit(hit);
-        }
+        self.windows.review_scroll_hit(hit);
+        let button = match (
+            &self.scene.as_ref().unwrap().pill,
+            next.confirm,
+            self.review_gesture.as_ref().map(|g| g.eligible_at),
+        ) {
+            (PillState::Reviewing(prompt), Some((button, _)), Some(armed))
+                if !self.retired && prompt.deadline > Instant::now() =>
+            {
+                Some((prompt, button, armed - LAYOUT_SETTLE))
+            }
+            _ => None,
+        };
+        self.windows.confirmation_hit(button);
         Ok(())
     }
 
@@ -1084,7 +1344,7 @@ impl<S: Surfaces> Hud<S> {
         // unmapped. Canvas::update repairs only the affected regions.
         let now = Instant::now();
         let full = self.deferred;
-        let retired = self.retire_cues();
+        let retired = self.retire_cues() | self.retire_voice(now);
         let changed = self.live && !self.retired && self.accept_pending(self.context.generation_id);
         self.pending_remap |= !self.mapped;
         let due = self.chrome.motion.next.is_some_and(|at| now >= at);
@@ -1104,47 +1364,108 @@ impl<S: Surfaces> Hud<S> {
         self.acknowledge_layout()
     }
 
-    fn accept_pending(&mut self, generation: u64) -> bool {
-        let pending = self.shared.feedback.lock().unwrap().drain(generation);
-        let Some(scene) = &self.scene else {
+    fn update_voice(&mut self, line: VoiceLine) -> bool {
+        if line.generation != self.context.generation_id
+            || self
+                .voice_revision
+                .is_some_and(|last| line.revision <= last)
+        {
+            return false;
+        }
+        self.voice_revision = Some(line.revision);
+        let now = Instant::now();
+        let previous = self.context.voice_line.take();
+        if line.expires_at <= now || self.voice_blocked() {
+            return previous.is_some();
+        }
+        if previous.is_none() && !self.chrome.compact && line.label(self.options.locale).is_some() {
+            self.expanding_since = Some(now);
+            self.next_frame = now + FRAME;
+        }
+        self.context.voice_line = Some(line);
+        true
+    }
+
+    fn voice_blocked(&self) -> bool {
+        !self.live
+            || self.retired
+            || self.chrome.model.settings.muted
+            || self.chrome.model.recording.state
+                == crate::recording::RecordingState::ProtectedPaused
+            || self.context.sharing()
+            || self.context.presentation != HudPresentation::None
+            || self.context.pause_cause.is_some()
+            || self.handoff_active()
+            || voice_display::suppressed()
+    }
+
+    fn handoff_active(&self) -> bool {
+        self.chrome
+            .model
+            .review
+            .is_some_and(|r| r.handoff_ready.is_some())
+            || self
+                .context
+                .review
+                .is_some_and(|r| r.handoff_ready.is_some())
+            || matches!(
+                self.context.notice,
+                Some(
+                    MsgKey::PolicyProtectedEntry
+                        | MsgKey::HandoffPendingNotice
+                        | MsgKey::HandoffReadyNotice
+                        | MsgKey::HandoffStopFailedNotice
+                )
+            )
+    }
+
+    fn retire_voice(&mut self, now: Instant) -> bool {
+        let Some(line) = &self.context.voice_line else {
             return false;
         };
+        let eligible = self.scene.as_ref().is_some_and(|scene| match scene.pill {
+            PillState::Listening => true,
+            PillState::Ready | PillState::Running => line.phase != VoicePhase::Draft,
+            _ => false,
+        });
+        if eligible && line.expires_at > now && !self.voice_blocked() {
+            return false;
+        }
+        self.context.voice_line = None;
+        self.expanding_since = None;
+        true
+    }
+
+    fn accept_pending(&mut self, generation: u64) -> bool {
+        let (pending, voice_revision) = {
+            let mut inbox = self.shared.feedback.lock().unwrap();
+            (inbox.drain(generation), inbox.voice_revision)
+        };
         let mut repaint = false;
-        for mut cue in pending {
-            repaint |= match &mut cue.kind {
-                HudCueKind::Partial(text) => {
-                    if scene.pill != PillState::Listening
-                        || self.chrome.model.settings.muted
-                        || self.context.presentation != HudPresentation::None
-                    {
-                        continue;
+        for cue in pending {
+            if let HudCueKind::Voice(line) = cue.kind {
+                repaint |= match line {
+                    Some(line) => self.update_voice(line),
+                    None => {
+                        self.voice_revision = self.voice_revision.max(voice_revision);
+                        self.context.voice_line.take().is_some()
                     }
-                    if text.contains(char::is_control) || text.trim() != text {
-                        *text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                    }
-                    if *text == self.animation.partial {
-                        continue;
-                    }
-                    if self.animation.partial.is_empty() && !self.chrome.compact {
-                        let now = Instant::now();
-                        self.expanding_since = Some(now);
-                        self.next_frame = now + FRAME;
-                    }
-                    true
-                }
-                HudCueKind::Phase(_) | HudCueKind::ActionFinished => true,
-                _ => false,
-            };
-            self.animation.accept(
-                &scene.pill,
-                cue,
-                self.windows.supports_partial_canvas_updates(),
-            );
+                };
+                continue;
+            }
+            if let Some(scene) = &self.scene {
+                repaint |= matches!(cue.kind, HudCueKind::Phase(_) | HudCueKind::ActionFinished);
+                self.animation.accept(
+                    &scene.pill,
+                    cue,
+                    self.windows.supports_partial_canvas_updates(),
+                );
+            }
         }
         repaint
     }
 
-    fn layout(&mut self, scene: &Scene) -> ResultOf<PillLayout> {
+    fn layout(&mut self, scene: &Scene, workspace: Rect) -> ResultOf<PillLayout> {
         let mut displays = self.windows.displays()?;
         for m in &mut displays {
             m.scale_factor = match self.options.scale {
@@ -1155,10 +1476,25 @@ impl<S: Surfaces> Hud<S> {
         displays
             .sort_by(|a, b| (a.bounds.x, a.bounds.y, &a.id).cmp(&(b.bounds.x, b.bounds.y, &b.id)));
         if displays != self.renderer.displays {
+            // A dock or taskbar change alone does not invalidate source pixels.
+            self.topology_stale |= !self.renderer.displays.is_empty()
+                && !displays.iter().map(|m| (&m.id, m.bounds)).eq(self
+                    .renderer
+                    .displays
+                    .iter()
+                    .map(|m| (&m.id, m.bounds)));
             self.pill_presented_instant = None;
             self.chrome.cancel_drag();
             self.replay = None;
             self.canvas = None;
+        }
+        // Revision numbers belong to the Owner. A local output change invalidates
+        // the old binding until the Owner supplies a newer revision.
+        if let Some(revision) = self.context.source_topology()
+            && revision > self.topology
+        {
+            self.topology = revision;
+            self.topology_stale = false;
         }
         let chosen = self
             .options
@@ -1170,7 +1506,7 @@ impl<S: Surfaces> Hud<S> {
             .cloned()
             .unwrap_or(crate::desktop::MonitorInfo {
                 id: String::new(),
-                bounds: self.workspace,
+                bounds: workspace,
                 scale_factor: 1.0,
                 primary: true,
                 work_area: None,
@@ -1187,7 +1523,12 @@ impl<S: Surfaces> Hud<S> {
             PillState::Paused => self
                 .context
                 .pause_cause
-                .map(crate::control::PauseCause::message_key),
+                .map(crate::control::PauseCause::message_key)
+                .or_else(|| {
+                    self.context
+                        .error_pause
+                        .then_some(crate::i18n::MsgKey::StatusPausedError)
+                }),
             PillState::Running => self.context.notice,
             _ => None,
         };
@@ -1198,26 +1539,67 @@ impl<S: Surfaces> Hud<S> {
                 options.clone(),
                 &self.context.presentation,
                 &mut self.renderer.fonts,
-                self.windows.supports_confirmation(),
+                self.windows.supports_text_entry(),
                 notice,
             )
         };
         let face = layout(notice);
         // A long explanation must not cost the operator the Resume target.
         if scene.pill == PillState::Paused && notice.is_some() && face.resume.is_none() {
+            if self.context.error_pause && self.context.pause_cause.is_none() {
+                let compact = layout(Some(crate::i18n::MsgKey::StatusPausedErrorShort));
+                if compact.resume.is_some() {
+                    return Ok(compact);
+                }
+            }
             return Ok(layout(None));
         }
         Ok(face)
     }
 
     fn present(&mut self, scene: Scene, authoritative: bool) -> ResultOf<()> {
+        let sharing = self.context.sharing();
+        let activating = sharing && !self.chrome.sharing;
+        if activating && self.hidden != 0 {
+            self.context.frame_tap = FrameTapState::Revoked;
+            return Err(OverlayError::sharing_unavailable());
+        }
+        self.chrome.sharing = sharing;
+        let result = self.draw_scene(scene, authoritative).and_then(|()| {
+            if activating {
+                self.windows.confirm_pill_visible()?;
+            }
+            Ok(())
+        });
+        if result.is_err() || !sharing && self.tap == Some(FrameTapState::Revoked) {
+            self.shared.revoke_tap();
+        }
+        if sharing && result.is_err() {
+            // A failed map or barrier must never leave LIVE queued for a retry.
+            self.tap = self.tap.map(|_| FrameTapState::Revoked);
+            self.context.frame_tap = FrameTapState::Revoked;
+            self.chrome.sharing = false;
+            if let Some(scene) = self.scene.clone() {
+                let _ = self.draw_scene(scene, false);
+            }
+        }
+        result
+    }
+
+    fn draw_scene(&mut self, scene: Scene, authoritative: bool) -> ResultOf<()> {
         let workspace = self.windows.workspace()?;
-        let mut layout = self.layout(&scene)?;
+        let mut layout = self.layout(&scene, workspace)?;
         self.windows.review_scroll_hit(None);
         self.chrome.invalidate();
         let mut options = self.options.clone();
         if layout.notice.is_some()
-            || (scene.pill == PillState::Paused && self.context.pause_cause.is_some())
+            || self.context.review.is_some_and(|r| {
+                r.local_resume_required
+                    || r.require_verified_non_protected_entry
+                    || r.review_policy != crate::control::ReviewPolicy::Standard
+            })
+            || (scene.pill == PillState::Paused
+                && (self.context.pause_cause.is_some() || self.context.error_pause))
         {
             options.style = HudStyle::Pill;
         }
@@ -1228,6 +1610,9 @@ impl<S: Surfaces> Hud<S> {
             &options,
             &mut layout,
         );
+        if self.live && !self.chrome.compact {
+            layout.reserve_review(&self.context, &mut self.renderer.fonts);
+        }
         if self.canvas_presentation == self.context.presentation
             && let Some(previous) = self.layout.as_ref().and_then(|l| l.card.as_ref())
             && let Some(card) = &mut layout.card
@@ -1309,6 +1694,8 @@ impl<S: Surfaces> Hud<S> {
             return false;
         }
         self.retired = true;
+        self.review_gesture = None;
+        self.windows.confirmation_hit(None);
         self.windows.review_scroll_hit(None);
         self.chrome.cancel_drag();
         if self.desired_editing {
@@ -1320,13 +1707,23 @@ impl<S: Surfaces> Hud<S> {
         self.shared.feedback.lock().unwrap().drain(minimum);
         self.shared.trail.lock().unwrap().reset(None);
         self.animation = Animation::default();
+        self.replay = None;
         self.context.command = None;
+        self.chrome.set_foreground(None);
+        self.context.voice_line = None;
         self.context.presentation = HudPresentation::None;
         true
     }
 
     fn paint(&mut self, now: Instant, repaint: bool, full: bool) -> ResultOf<()> {
         let retired = self.retire_cues();
+        let handoff = self.handoff_active();
+        if handoff {
+            self.animation = Animation::default();
+            self.replay = None;
+            self.shared.trail.lock().unwrap().reset(None);
+        }
+        let repaint = self.retire_voice(now) || repaint;
         let expired = self.animation.expire_phase(now);
         if expired && self.chrome.compact {
             self.chrome.motion.request_frame(now);
@@ -1359,15 +1756,36 @@ impl<S: Surfaces> Hud<S> {
         } else if !self.retired {
             self.shared.trail.lock().unwrap().paint(now, &mut cues);
         }
-        // The local canvas is updated after splitting off passive annotations.
+        // A physical hold wins, including when an old hint points at a
+        // different output. The Pill's dock never supplies cue coordinates.
+        let recording = &self.chrome.model.recording;
+        let captures_canvas = recording.is_active()
+            && recording.include_hud
+            && !(cfg!(windows) && self.windows.capture_excluded().unwrap_or(false));
         if !self.retired
+            && !handoff
             && *state == PillState::Running
-            && self.context.presentation == HudPresentation::None
-            && let Some(point) = self.context.pointing_cue
+            && !captures_canvas
+            && let Some((display, bounds)) = if let Some(bounds) = self.pointing_source {
+                Some(("", bounds))
+            } else {
+                self.context
+                    .pointer_hint
+                    .as_ref()
+                    .filter(|_| !self.topology_stale)
+                    .and_then(|hint| {
+                        self.renderer
+                            .displays
+                            .iter()
+                            .find(|d| d.id == hint.display_id)
+                    })
+                    .map(|d| (d.id.as_str(), d.bounds))
+            }
+            && let Some(point) = self.context.pointing_ring(display, bounds, self.topology)
         {
             cues.pointing = Some(
                 point
-                    .to_pixel(scene.bounds)
+                    .to_pixel(bounds)
                     .map_err(|e| OverlayError::Backend(e.to_string()))?,
             );
         }
@@ -1408,19 +1826,27 @@ impl<S: Surfaces> Hud<S> {
                 self.layout.as_mut().unwrap(),
                 &self.options,
                 state,
-                &self.animation,
+                (&self.animation, self.context.voice_line.is_some()),
                 now,
                 &mut self.renderer.fonts,
             )?);
         }
         let layout = self.layout.as_mut().unwrap();
         let moving = self.chrome.drag_position().is_some();
-        if self.animation.partial.is_empty() || compact || moving {
+        let voice = self.context.voice_line.as_ref();
+        let has_text = voice
+            .and_then(|line| line.label(self.options.locale))
+            .is_some();
+        if !has_text || compact || moving {
             self.expanding_since = None;
         }
         if repaint && !compact {
             layout.muted = self.chrome.model.settings.muted;
-            let reflow = *state == PillState::Listening && layout.card.is_none() && !moving;
+            let reflow = matches!(
+                state,
+                PillState::Ready | PillState::Running | PillState::Listening
+            ) && layout.card.is_none()
+                && !moving;
             if reflow {
                 // Measure from the quiet face at the destination dock. Speech can
                 // grow left of Stop only where the new work area has room.
@@ -1428,7 +1854,7 @@ impl<S: Surfaces> Hud<S> {
             }
             self.chrome.place_pill(layout, &self.options);
             if reflow {
-                let fraction = if self.animation.partial.is_empty() {
+                let fraction = if !has_text {
                     0.
                 } else if let Some(start) = self.expanding_since {
                     let t = now.saturating_duration_since(start).as_secs_f32()
@@ -1464,13 +1890,16 @@ impl<S: Surfaces> Hud<S> {
                         self.command.as_str()
                     }
                 }
-                PillState::Listening => &self.animation.partial,
                 _ => "",
             };
-            self.pill = Some(
-                self.renderer
-                    .pill(state, layout, text, self.animation.phase())?,
-            );
+            self.pill = Some(self.renderer.pill_content(
+                state,
+                layout,
+                text,
+                self.animation.phase(),
+                voice,
+                self.chrome.foreground(),
+            )?);
         }
         let canvas = self.canvas.as_mut().unwrap();
         let damage = canvas.update(
@@ -1483,6 +1912,28 @@ impl<S: Surfaces> Hud<S> {
         let pill = self.pill.as_ref().unwrap();
         let panel_dirty = self.last_panel_gen != Some(self.chrome.panel_gen);
         if full || repaint || panel_dirty || !damage.is_empty() {
+            let visible = canvas.has_ink()
+                || (!self.replay_visible
+                    && Renderer::has_annotations(scene, &self.canvas_presentation));
+            let (upload, damage) = if !full && damage.is_empty() {
+                (None, Some(damage.as_slice()))
+            } else if visible {
+                (Some(canvas.image()), (!full).then_some(damage.as_slice()))
+            } else {
+                (None, None)
+            };
+            #[cfg(windows)]
+            let recording_tiles = {
+                if full {
+                    self.canvas_generation = self.canvas_generation.wrapping_add(1);
+                }
+                hud_snapshot::recording_tiles(
+                    self.workspace,
+                    self.canvas_generation,
+                    visible.then(|| canvas.recording_pixels()),
+                    damage,
+                )
+            };
             let face = if matches!(state, PillState::Reviewing(_))
                 || matches!(self.context.presentation, HudPresentation::Trusted(_))
             {
@@ -1509,10 +1960,23 @@ impl<S: Surfaces> Hud<S> {
                 },
                 radius_px: p.radius_px,
             });
+            #[cfg(windows)]
+            super::win32::stage_annotations(
+                scene,
+                self.workspace,
+                handoff
+                    || self.retired
+                    || self.replay_visible
+                    || self.canvas_presentation != HudPresentation::None,
+            );
             if let Err(error) = self.windows.draw_with_annotations(
                 DrawUpdate {
-                    canvas: (full || !damage.is_empty()).then_some(&canvas.pixels),
-                    damage: (!full).then_some(&damage),
+                    canvas: upload,
+                    #[cfg(windows)]
+                    recording_canvas: upload.map(|_| canvas.recording_pixels()),
+                    #[cfg(windows)]
+                    recording_tiles,
+                    damage,
                     workspace: self.workspace,
                     pill_bounds: layout.bounds,
                     pill,
@@ -1581,13 +2045,29 @@ impl<S: Surfaces> Hud<S> {
     fn emit(&mut self, event: OverlayEvent) -> ResultOf<()> {
         if matches!(
             event,
-            OverlayEvent::StopClicked | OverlayEvent::BeginEdit | OverlayEvent::ResumeClicked
+            OverlayEvent::StopClicked | OverlayEvent::CancelClicked(_)
+        ) && let Some(gesture) = &mut self.review_gesture
+        {
+            gesture.disarm();
+        }
+        if matches!(
+            event,
+            OverlayEvent::StopClicked
+                | OverlayEvent::BeginEdit
+                | OverlayEvent::ResumeClicked { .. }
         ) {
             self.chrome.cancel_drag();
             self.chrome.close();
         }
         match event {
             OverlayEvent::StopClicked => {
+                if self.context.voice_line.take().is_some() {
+                    self.deferred = true;
+                }
+                if self.context.sharing() {
+                    self.tap = Some(FrameTapState::Revoked);
+                    self.context.frame_tap = FrameTapState::Revoked;
+                }
                 if self.replay.take().is_some() {
                     self.deferred = true;
                 }
@@ -1624,12 +2104,6 @@ impl<S: Surfaces> Hud<S> {
         let predates = queued_before_marker
             || delta_ms.is_some_and(|d| d < 0)
             || (time.is_none() && self.pill_presented_instant.is_some_and(|p| captured_at < p));
-        let confirm_settled = self.confirm_ready(captured_at)
-            && time
-                .zip(self.confirm_presented_time)
-                .is_none_or(|(event, presented)| {
-                    (event.wrapping_sub(presented) as i32) >= LAYOUT_SETTLE.as_millis() as i32
-                });
         let hits_stop = |(button, screen): (Rect, Rect)| match root {
             Some((x, y)) => screen.contains(x, y) && button.contains(local.0, local.1),
             None => button.contains(local.0, local.1),
@@ -1678,11 +2152,8 @@ impl<S: Surfaces> Hud<S> {
         if !active || predates || point != local || !current {
             return Ok(());
         }
-        if matches!(
-            event,
-            Some(OverlayEvent::ConfirmClicked(_) | OverlayEvent::AgentPermissionDecided { .. })
-        ) && !confirm_settled
-        {
+        // Click and RootClick carry a down only, never a trusted activation.
+        if matches!(event, Some(OverlayEvent::ConfirmClicked(_))) {
             return Ok(());
         }
         if let Some(event) = event {
@@ -1698,7 +2169,7 @@ impl<S: Surfaces> Hud<S> {
 
     fn poll(&mut self) -> ResultOf<()> {
         let inputs = self.windows.poll()?;
-        let retired = self.retire_cues();
+        let retired = self.retire_cues() | self.retire_voice(Instant::now());
         let Some(scene) = &self.scene else {
             return Ok(());
         };
@@ -1711,6 +2182,7 @@ impl<S: Surfaces> Hud<S> {
             && self.expired_presentation != Some(prompt.presentation_id)
         {
             self.expired_presentation = Some(prompt.presentation_id);
+            self.windows.confirmation_hit(None);
             self.windows.review_scroll_hit(None);
             self.emit(OverlayEvent::CancelClicked(prompt.review_id))?;
         }
@@ -1755,8 +2227,72 @@ impl<S: Surfaces> Hud<S> {
                     // A scale change invalidates pointer coordinates, not the
                     // focused editor's pending text or composition.
                     active &= self.desired_editing && self.focused_editing;
+                    if let Some(gesture) = &mut self.review_gesture {
+                        gesture.disarm();
+                    }
                     self.chrome.cancel_drag();
                     redraw = true;
+                }
+                UiInput::ReviewEdge {
+                    presentation_id,
+                    local,
+                    pressed,
+                    source,
+                    received_at,
+                    order,
+                } => {
+                    let Some(gesture) = &mut self.review_gesture else {
+                        continue;
+                    };
+                    if active
+                        && source == InputSource::Physical
+                        && received_at <= now
+                        && let PillState::Reviewing(prompt) = &state
+                        && prompt.presentation_id == presentation_id
+                        && now < prompt.deadline
+                        && self
+                            .displayed
+                            .and_then(|d| d.confirm)
+                            .is_some_and(|(button, _)| button.contains(local.0, local.1))
+                    {
+                        if gesture.edge(pressed, received_at, Some(order)) {
+                            self.emit(OverlayEvent::ConfirmClicked(ReviewActivation {
+                                review_id: prompt.review_id,
+                                presentation_id,
+                                verified_origin: true,
+                                released_at: received_at,
+                            }))?;
+                        }
+                    } else {
+                        gesture.disarm();
+                    }
+                }
+                UiInput::ConfirmRelease {
+                    presentation_id,
+                    pressed_at,
+                    released_at,
+                } => {
+                    // The hook already matched both physical edges to the HWND and
+                    // client rectangle. Recheck the presentation at dispatch time.
+                    if active
+                        && self.windows.confirms_on_release()
+                        && let PillState::Reviewing(prompt) = &state
+                        && prompt.presentation_id == presentation_id
+                        && self
+                            .review_gesture
+                            .as_ref()
+                            .is_some_and(|g| pressed_at >= g.eligible_at)
+                        && pressed_at <= released_at
+                        && released_at <= now
+                        && now < prompt.deadline
+                    {
+                        self.emit(OverlayEvent::ConfirmClicked(ReviewActivation {
+                            review_id: prompt.review_id,
+                            presentation_id,
+                            verified_origin: true,
+                            released_at,
+                        }))?;
+                    }
                 }
                 UiInput::Click(x, y, source, captured_at) => {
                     self.click(
@@ -1809,8 +2345,13 @@ impl<S: Surfaces> Hud<S> {
                             Some(OverlayEvent::StopClicked) => {
                                 self.emit(OverlayEvent::StopClicked)?
                             }
-                            Some(OverlayEvent::ResumeClicked) if active => {
-                                self.emit(OverlayEvent::ResumeClicked)?
+                            Some(OverlayEvent::BeginEdit)
+                                if active && self.windows.supports_text_entry() =>
+                            {
+                                self.emit(OverlayEvent::BeginEdit)?
+                            }
+                            Some(event @ OverlayEvent::ResumeClicked { .. }) if active => {
+                                self.emit(event)?
                             }
                             None if active => {
                                 self.chrome
@@ -1823,6 +2364,7 @@ impl<S: Surfaces> Hud<S> {
                 }
                 UiInput::FocusLost => {
                     active = false;
+                    self.review_gesture = None;
                     self.pill_presented_instant = None;
                     self.chrome.cancel_drag();
                     self.chrome.close();
@@ -1836,6 +2378,16 @@ impl<S: Surfaces> Hud<S> {
                 _ if !active => {}
                 UiInput::PanelClick(x, y) if self.last_panel_gen == Some(panel_gen) => {
                     if let Some(action) = self.chrome.panel_click(x, y) {
+                        if matches!(
+                            action,
+                            PanelAction::Stop
+                                | PanelAction::Quit
+                                | PanelAction::Pause
+                                | PanelAction::ResetSession
+                                | PanelAction::ToggleMute
+                        ) {
+                            repaint |= self.context.voice_line.take().is_some();
+                        }
                         self.shared.actions.send(action);
                     }
                 }
@@ -1924,7 +2476,24 @@ impl<S: Surfaces> Hud<S> {
             prior.drained = true;
         }
         self.prior_stops.retain(|p| !p.drained || now < p.expires);
-        if redraw {
+        if !redraw
+            && self.hover_enabled()
+            && let Some(layer) = &self.context.annotations
+            && let Some(cursor) = layer.hover_point(
+                self.windows.pointer_position().ok().flatten(),
+                self.topology,
+            )
+            && let Some(scene) = &self.scene
+            && self.canvas.as_ref().is_some_and(|canvas| {
+                canvas.annotation_hit(self.passive.as_ref(), scene, self.workspace, cursor)
+            })
+        {
+            self.cleared = Some(layer.clone());
+            let mut scene = scene.clone();
+            scene.shapes.clear();
+            return self.present(scene, false);
+        }
+        if redraw || self.chrome.sharing != self.context.sharing() {
             return self.present(self.scene.clone().unwrap(), false);
         }
         if self.hidden != 0 {
@@ -1934,14 +2503,19 @@ impl<S: Surfaces> Hud<S> {
         self.refresh(now, state, countdown, repaint)
     }
 
-    fn present_ready(&mut self) -> ResultOf<()> {
-        let scene = Scene {
+    fn ready_scene(&mut self) -> ResultOf<Scene> {
+        let bounds = self.windows.workspace()?;
+        self.live = true;
+        Ok(Scene {
             revision: 0,
-            bounds: self.windows.workspace()?,
+            bounds,
             shapes: vec![],
             pill: PillState::Ready,
-        };
-        self.live = true;
+        })
+    }
+
+    fn present_ready(&mut self) -> ResultOf<()> {
+        let scene = self.ready_scene()?;
         self.present(scene, true)
     }
 
@@ -1966,6 +2540,23 @@ impl<S: Surfaces> Hud<S> {
         self.acknowledge_layout()
     }
 
+    fn hover_enabled(&self) -> bool {
+        self.mapped
+            && self.hidden == 0
+            && !self.deferred
+            && !self.topology_stale
+            && self.replay.is_none()
+            && self.context.presentation == HudPresentation::None
+            && self.context.annotations.as_ref().is_some_and(|layer| {
+                layer.lifecycle == AnnotationLifecycle::ClearOnHover
+                    && layer.topology_revision == Some(self.topology)
+            })
+            && self.scene.as_ref().is_some_and(|scene| {
+                !scene.shapes.is_empty()
+                    && !matches!(scene.pill, PillState::Reviewing(_) | PillState::Terminated)
+            })
+    }
+
     fn wait_duration(&self, now: Instant) -> Option<Duration> {
         let mut wait = self.windows.poll_interval();
         let mut until = |at: Instant| {
@@ -1975,8 +2566,13 @@ impl<S: Surfaces> Hud<S> {
         let Some(scene) = &self.scene else {
             return wait;
         };
+        if let Some(line) = &self.context.voice_line {
+            until(line.expires_at);
+        }
         for at in self
-            .confirm_armed_at
+            .review_gesture
+            .as_ref()
+            .map(|g| g.eligible_at)
             .into_iter()
             .chain(self.prior_stops.iter().map(|p| p.expires))
         {
@@ -1994,6 +2590,9 @@ impl<S: Surfaces> Hud<S> {
             );
         }
         if self.hidden == 0 {
+            if self.hover_enabled() {
+                until(now + FRAME);
+            }
             if self.pending_remap || self.deferred {
                 until(now + FRAME);
             }
@@ -2067,14 +2666,12 @@ impl<S: Surfaces> Hud<S> {
             self.deferred = false;
             self.countdown = countdown;
         }
-        if self.pending_remap
-            && let Err(error) = self.set_mapped(true)
-        {
+        if self.pending_remap && self.set_mapped(true).is_err() {
             // A transient map failure must not terminate the polling worker.
-            tracing::debug!(%error, "HUD remap still pending");
+            tracing::debug!("HUD remap still pending");
         }
-        if let Err(error) = self.acknowledge_layout() {
-            tracing::debug!(%error, "HUD presentation acknowledgement still pending");
+        if self.acknowledge_layout().is_err() {
+            tracing::debug!("HUD presentation acknowledgement still pending");
         }
         Ok(())
     }

@@ -1,4 +1,7 @@
 //! End-to-end DashScope wire tests over loopback.
+#[path = "control_support.rs"]
+pub mod support;
+
 use deskdive::{
     control::{Action, BlockOutcome, ExecutionMode, PointingCue, ResultMsg, Update},
     desktop::{NormPoint, Observation, Rect},
@@ -72,6 +75,24 @@ async fn handshake(listener: &TcpListener) -> (Socket, Value) {
     .await;
     (ws, setup)
 }
+
+async fn finish_calls(ws: &mut Socket, response: Option<&str>) {
+    send(
+        ws,
+        json!({"type":"response.done","response":{"id":response,"status":"completed"}}),
+    )
+    .await;
+}
+
+fn profile(listener: &TcpListener) -> ProfileConfig {
+    ProfileConfig {
+        adapter: "qwen-omni-realtime".into(),
+        model: Some("qwen3.8-omni-flash-realtime".into()),
+        endpoint: Some(format!("ws://{}", listener.local_addr().unwrap())),
+        ..Default::default()
+    }
+}
+
 struct Client {
     brain: Arc<dyn Brain>,
     input: UnboundedSender<BrainInput>,
@@ -87,18 +108,7 @@ impl Client {
         mode: ExecutionMode,
         budget: Option<BudgetGuard>,
     ) -> Self {
-        let profile = ProfileConfig {
-            adapter: "qwen-omni-realtime".into(),
-            model: Some("qwen3.8-omni-flash-realtime".into()),
-            endpoint: Some(format!("ws://{}", listener.local_addr().unwrap())),
-            thinking: None,
-            reasoning_effort: None,
-            api_key_env: None,
-            cache: None,
-            timeout_secs: None,
-            vision_max_edge: None,
-        };
-        let brain = brain::build(&profile, Some("loopback")).unwrap();
+        let brain = brain::build(&profile(listener), Some("loopback")).unwrap();
         let ctx = Ctx {
             budget,
             execution_mode: mode,
@@ -214,7 +224,12 @@ async fn dashscope_pointing_respects_audio_order_and_retires_with_the_turn() {
     let first = read(&mut ws).await;
     assert_eq!(first["type"], clean["type"]);
     assert_ne!(first["image"], clean["image"]);
-    assert_eq!(client.next().await, receipt);
+    // A decorated frame has no legacy clean-evidence receipt.
+    assert!(
+        timeout(Duration::from_millis(50), client.events.next())
+            .await
+            .is_err()
+    );
     point(Some(NormPoint { x: 0.75, y: 0.5 }));
     point(None);
     let moved = read(&mut ws).await;
@@ -223,7 +238,7 @@ async fn dashscope_pointing_respects_audio_order_and_retires_with_the_turn() {
     assert_ne!(moved["image"], clean["image"]);
     assert_eq!(read(&mut ws).await, clean);
     assert_eq!(client.next().await, receipt);
-    assert_eq!(client.next().await, receipt);
+    assert!(client.events.try_recv().is_err());
     assert_eq!(source.frame.as_raw(), &original);
 
     send(
@@ -310,6 +325,83 @@ async fn dashscope_waits_for_microphone_and_commits_only_sent_images() {
 }
 
 #[tokio::test]
+async fn negotiated_image_prerequisites_never_invent_microphone_packets() {
+    use deskdive::models::ImagePrerequisite;
+
+    for (prerequisite, declaration) in [
+        (ImagePrerequisite::None, "none"),
+        (ImagePrerequisite::AudioSent, "audio_sent"),
+        (ImagePrerequisite::AudioOrTextSent, "audio_or_text_sent"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = Client::open(&listener, ExecutionMode::Standard);
+        let (mut ws, setup) = setup_request(&listener).await;
+        send(
+            &mut ws,
+            json!({"type":"session.updated","session":{
+                "turn_detection":setup["turn_detection"],
+                "capabilities":{"image_prerequisite":declaration}
+            }}),
+        )
+        .await;
+        let epoch = client.epoch().await;
+        client.offer_screen();
+        let delivered = BrainEvent::FrameDelivery {
+            epoch,
+            delivery: FrameDelivery::Sent(9),
+        };
+        if prerequisite == ImagePrerequisite::None {
+            assert_eq!(read(&mut ws).await["type"], "input_image_buffer.append");
+            assert_eq!(client.next().await, delivered);
+        } else {
+            assert!(
+                timeout(Duration::from_millis(80), ws.next()).await.is_err(),
+                "{declaration}"
+            );
+            assert!(client.events.try_recv().is_err());
+        }
+
+        client
+            .input
+            .unbounded_send(BrainInput::Text("Describe the screen".into()))
+            .unwrap();
+        assert_eq!(
+            read(&mut ws).await["item"]["content"][0]["text"],
+            "Describe the screen"
+        );
+        if prerequisite == ImagePrerequisite::AudioOrTextSent {
+            assert_eq!(read(&mut ws).await["type"], "input_image_buffer.append");
+            assert_eq!(client.next().await, delivered);
+        }
+        assert_eq!(read(&mut ws).await["type"], "response.create");
+        assert!(
+            timeout(Duration::from_millis(80), ws.next()).await.is_err(),
+            "{declaration}"
+        );
+        if prerequisite == ImagePrerequisite::AudioSent {
+            assert_eq!(client.brain.usage().images_sent, 0);
+            client
+                .input
+                .unbounded_send(BrainInput::Audio(vec![]))
+                .unwrap();
+            assert!(timeout(Duration::from_millis(80), ws.next()).await.is_err());
+            client
+                .input
+                .unbounded_send(BrainInput::Audio(vec![1, -1]))
+                .unwrap();
+            assert_eq!(
+                read(&mut ws).await,
+                json!({"type":"input_audio_buffer.append","audio":"AQD//w=="})
+            );
+            assert_eq!(read(&mut ws).await["type"], "input_image_buffer.append");
+            assert_eq!(client.next().await, delivered);
+        }
+        assert_eq!(client.brain.usage().images_sent, 1);
+        assert!(timeout(Duration::from_millis(80), ws.next()).await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn guide_rejects_actuation_and_returns_structured_results_before_rotation() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = Client::open(&listener, ExecutionMode::Guide);
@@ -346,6 +438,7 @@ async fn guide_rejects_actuation_and_returns_structured_results_before_rotation(
         ),
     ] {
         send(&mut ws,json!({"type":"response.function_call_arguments.done","call_id":id,"name":name,"arguments":if name=="text"{r#"{"text":"danger"}"#}else{"{}"}})).await;
+        finish_calls(&mut ws, None).await;
         if let Some(result) = &result {
             let BrainEvent::Update { envelope, .. } = client.next().await else {
                 panic!()
@@ -441,8 +534,9 @@ async fn tool_response_completion_cannot_retire_the_follow_up_and_retirement_for
         })
         .unwrap();
     assert_eq!(read(&mut ws).await["item"]["call_id"], "call");
-    assert_eq!(read(&mut ws).await["type"], "response.create");
+    assert!(timeout(Duration::from_millis(80), ws.next()).await.is_err());
     send(&mut ws,json!({"type":"response.done","response":{"status":"completed","output":[{"type":"function_call","call_id":"call"}],"usage":{"input_tokens":5}}})).await;
+    assert_eq!(read(&mut ws).await["type"], "response.create");
     assert!(
         timeout(Duration::from_millis(100), client.events.next())
             .await
@@ -532,18 +626,41 @@ async fn spending_limit_blocks_tool_results_corrections_and_response_creation() 
         };
         spent.store(true, Ordering::SeqCst);
         match request {
-            "result" => client.input.unbounded_send(BrainInput::ToolResult {
-                command_id: "check".into(),
-                result: ResultMsg::Planned { observation_id: 7, preview: None },
-            }).unwrap(),
-            "correction" => send(&mut ws, json!({"type":"response.function_call_arguments.done","call_id":"bad","name":"text","arguments":"{}"})).await,
-            "text" => client.input.unbounded_send(BrainInput::Text("new request".into())).unwrap(),
-            "audio" => client.input.unbounded_send(BrainInput::Audio(vec![1, -1])).unwrap(),
+            "result" => client
+                .input
+                .unbounded_send(BrainInput::ToolResult {
+                    command_id: "check".into(),
+                    result: ResultMsg::Planned {
+                        observation_id: 7,
+                        preview: None,
+                    },
+                })
+                .unwrap(),
+            "correction" => {
+                send(&mut ws, json!({"type":"response.function_call_arguments.done","call_id":"bad","name":"text","arguments":"{}"})).await;
+                finish_calls(&mut ws, None).await;
+            }
+            "text" => client
+                .input
+                .unbounded_send(BrainInput::Text("new request".into()))
+                .unwrap(),
+            "audio" => client
+                .input
+                .unbounded_send(BrainInput::Audio(vec![1, -1]))
+                .unwrap(),
             "video" => client.offer_screen(),
-            "pointing" => client.input.unbounded_send(BrainInput::Pointing {
-                epoch, observation: source.unwrap(), scene_revision: 3,
-                cue: PointingCue { observation_id: 9, point: Some(NormPoint { x: 0.5, y: 0.5 }) },
-            }).unwrap(),
+            "pointing" => client
+                .input
+                .unbounded_send(BrainInput::Pointing {
+                    epoch,
+                    observation: source.unwrap(),
+                    scene_revision: 3,
+                    cue: PointingCue {
+                        observation_id: 9,
+                        point: Some(NormPoint { x: 0.5, y: 0.5 }),
+                    },
+                })
+                .unwrap(),
             "speech" => send(&mut ws, json!({"type":"input_audio_buffer.speech_stopped"})).await,
             "eof" => client.input.close_channel(),
             _ => unreachable!(),
@@ -574,10 +691,12 @@ async fn malformed_tool_exhaustion_stops_before_another_correction_or_response()
     let bad = json!({"type":"response.function_call_arguments.done","call_id":"bad","name":"text","arguments":"{}"});
     for _ in 0..2 {
         send(&mut ws, bad.clone()).await;
+        finish_calls(&mut ws, None).await;
         assert_eq!(read(&mut ws).await["item"]["call_id"], "bad");
         assert_eq!(read(&mut ws).await["type"], "response.create");
     }
     send(&mut ws, bad).await;
+    finish_calls(&mut ws, None).await;
     assert!(
         matches!(client.events.next().await, Some(Err(ModelError::Protocol(message))) if message.contains("3 consecutive"))
     );
@@ -782,15 +901,201 @@ async fn qwen_call_cannot_replay_after_result_before_response_done() {
         })
         .unwrap();
     assert_eq!(read(&mut ws).await["item"]["call_id"], "a");
-    assert_eq!(read(&mut ws).await["type"], "response.create");
+    assert!(
+        timeout(Duration::from_millis(100), ws.next())
+            .await
+            .is_err()
+    );
     send(&mut ws, call).await;
     send(&mut ws, json!({"type":"response.done","response":{"id":"tool","status":"completed","output":[{"type":"function_call","call_id":"a"}]}})).await;
+    assert_eq!(read(&mut ws).await["type"], "response.create");
     send(
         &mut ws,
         json!({"type":"response.done","response":{"id":"answer","status":"completed"}}),
     )
     .await;
     assert_eq!(client.next().await, BrainEvent::Finished);
+}
+
+#[tokio::test]
+async fn fragmented_call_uses_its_output_item_and_cannot_run_on_failure_or_cancellation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let (mut ws, _) = handshake(&listener).await;
+    client.epoch().await;
+    for (id, status) in [("cancel", "cancelled"), ("ok", "completed")] {
+        send(
+            &mut ws,
+            json!({"type":"response.created","response":{"id":id}}),
+        )
+        .await;
+        send(&mut ws,json!({"type":"response.output_item.added","response_id":id,
+            "item":{"type":"function_call","name":"text","id":"item","call_id":"fragment","arguments":""}})).await;
+        for delta in [r#"{"te"#, r#"xt":"do "#, r#"not move"}"#] {
+            send(&mut ws,json!({"type":"response.function_call_arguments.delta","response_id":id,"item_id":"item","delta":delta})).await;
+        }
+        send(
+            &mut ws,
+            json!({"type":"response.function_call_arguments.done","response_id":id,
+            "item_id":"item","call_id":"fragment"}),
+        )
+        .await;
+        assert!(
+            timeout(Duration::from_millis(60), client.events.next())
+                .await
+                .is_err()
+        );
+        send(
+            &mut ws,
+            json!({"type":"response.done","response":{"id":id,"status":status,
+            "output":[{"type":"function_call","id":"item","call_id":"fragment"}]}}),
+        )
+        .await;
+        if status == "cancelled" {
+            assert_eq!(client.next().await, BrainEvent::Interrupted);
+        } else {
+            assert!(
+                matches!(client.next().await,BrainEvent::Update{update:Update::Ready(Action::Text(text)),..} if text=="do not move")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn untagged_arguments_cannot_survive_barge_in_to_another_completion() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let (mut ws, _) = handshake(&listener).await;
+    client.epoch().await;
+    for packet in [
+        json!({"type":"response.created"}),
+        json!({"type":"response.function_call_arguments.done","call_id":"old","name":"text","arguments":r#"{"text":"stale"}"#}),
+        json!({"type":"input_audio_buffer.speech_started"}),
+        json!({"type":"response.created"}),
+        json!({"type":"response.done","response":{"status":"completed"}}),
+    ] {
+        send(&mut ws, packet).await;
+    }
+    assert_eq!(client.next().await, BrainEvent::Interrupted);
+    assert_eq!(client.next().await, BrainEvent::Finished);
+}
+
+#[tokio::test]
+async fn speech_can_interrupt_a_request_before_the_first_model_packet() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let (mut ws, _) = handshake(&listener).await;
+    client.epoch().await;
+    client
+        .input
+        .unbounded_send(BrainInput::Text("describe".into()))
+        .unwrap();
+    assert_eq!(read(&mut ws).await["item"]["role"], "user");
+    assert_eq!(read(&mut ws).await["type"], "response.create");
+    send(&mut ws, json!({"type":"input_audio_buffer.speech_started"})).await;
+    assert_eq!(client.next().await, BrainEvent::Interrupted);
+    client
+        .input
+        .unbounded_send(BrainInput::Audio(vec![42; 320]))
+        .unwrap();
+    assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
+    send(&mut ws, json!({"type":"input_audio_buffer.speech_stopped"})).await;
+    assert!(
+        timeout(Duration::from_millis(100), ws.next())
+            .await
+            .is_err()
+    );
+    send(
+        &mut ws,
+        json!({"type":"response.created","response":{"id":"late"}}),
+    )
+    .await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::time::resume();
+    assert!(
+        timeout(Duration::from_millis(50), client.events.next())
+            .await
+            .is_err()
+    );
+    assert!(timeout(Duration::from_millis(50), ws.next()).await.is_err());
+    send(&mut ws,json!({"type":"response.done","response":{"id":"late","status":"completed","output":[
+        {"type":"function_call","call_id":"revoked","name":"text","arguments":r#"{"text":"old"}"#}
+    ]}})).await;
+    assert_eq!(read(&mut ws).await["type"], "response.create");
+    send(
+        &mut ws,
+        json!({"type":"response.created","response":{"id":"fresh"}}),
+    )
+    .await;
+    send(
+        &mut ws,
+        json!({"type":"response.text.delta","response_id":"fresh","delta":"ok"}),
+    )
+    .await;
+    finish_calls(&mut ws, Some("fresh")).await;
+    assert_eq!(client.next().await, BrainEvent::TextDelta("ok".into()));
+    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert!(timeout(Duration::from_millis(50), ws.next()).await.is_err());
+}
+
+#[tokio::test]
+async fn superseded_request_closes_on_missing_terminal() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let (mut ws, _) = handshake(&listener).await;
+    client.epoch().await;
+    client
+        .input
+        .unbounded_send(BrainInput::Text("describe".into()))
+        .unwrap();
+    assert_eq!(read(&mut ws).await["item"]["role"], "user");
+    assert_eq!(read(&mut ws).await["type"], "response.create");
+    send(&mut ws, json!({"type":"input_audio_buffer.speech_started"})).await;
+    assert_eq!(client.next().await, BrainEvent::Interrupted);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(9)).await;
+    tokio::time::resume();
+    assert!(
+        timeout(Duration::from_secs(1), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .is_close()
+    );
+}
+
+#[tokio::test]
+async fn early_inspect_result_does_not_trigger_after_a_newer_turn() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let (mut ws, _) = handshake(&listener).await;
+    client.epoch().await;
+    send(
+        &mut ws,
+        json!({"type":"response.created","response":{"id":"first"}}),
+    )
+    .await;
+    send(&mut ws,json!({"type":"response.function_call_arguments.done","response_id":"first","call_id":"read","name":"inspect","arguments":"{}"})).await;
+    let BrainEvent::Update { envelope, .. } = client.next().await else {
+        panic!()
+    };
+    client
+        .input
+        .unbounded_send(BrainInput::ToolResult {
+            command_id: envelope.command_id,
+            result: ResultMsg::Planned {
+                observation_id: 1,
+                preview: None,
+            },
+        })
+        .unwrap();
+    assert_eq!(read(&mut ws).await["item"]["call_id"], "read");
+    send(&mut ws, json!({"type":"input_audio_buffer.speech_started"})).await;
+    assert_eq!(client.next().await, BrainEvent::Interrupted);
+    finish_calls(&mut ws, Some("first")).await;
+    assert!(timeout(Duration::from_millis(80), ws.next()).await.is_err());
 }
 
 #[tokio::test]
@@ -1014,6 +1319,7 @@ async fn budget_rotation_keeps_completed_text_and_tool_outcomes_only() {
         })
         .unwrap();
     assert_eq!(read(&mut ws).await["item"]["call_id"], "check");
+    finish_calls(&mut ws, Some("keep")).await;
     assert_eq!(read(&mut ws).await["type"], "response.create");
     send(
         &mut ws,
@@ -1077,6 +1383,12 @@ async fn dashscope_text_turn_sends_the_screen_before_each_response() {
             "name":"click","arguments":r#"{"target":"SAVE","count":1}"#}),
     )
     .await;
+    assert!(
+        timeout(Duration::from_millis(80), client.events.next())
+            .await
+            .is_err()
+    );
+    finish_calls(&mut ws, None).await;
     let BrainEvent::Update {
         envelope,
         update: Update::Ready(Action::Click { count: 1, .. }),
@@ -1099,11 +1411,20 @@ async fn dashscope_text_turn_sends_the_screen_before_each_response() {
             }),
         })
         .unwrap();
-    client.offer_frame(10, image::Rgba([255; 4]));
     let reply = read(&mut ws).await;
     assert_eq!(reply["type"], "conversation.item.create");
     assert_eq!(reply["item"]["type"], "function_call_output");
     assert_eq!(reply["item"]["call_id"], "save");
+    client.offer_frame(9, image::Rgba([0; 4]));
+    client
+        .input
+        .unbounded_send(BrainInput::Audio(vec![1, -1]))
+        .unwrap();
+    assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
+    send(&mut ws, json!({"type":"input_audio_buffer.speech_stopped"})).await;
+    assert!(timeout(Duration::from_millis(80), ws.next()).await.is_err());
+    assert!(client.events.try_recv().is_err());
+    client.offer_frame(10, image::Rgba([255; 4]));
     let after = read(&mut ws).await;
     assert_eq!(after["type"], "input_image_buffer.append");
     assert_ne!(after["image"], before["image"]);
@@ -1118,6 +1439,196 @@ async fn dashscope_text_turn_sends_the_screen_before_each_response() {
     .await;
     assert_eq!(client.next().await, BrainEvent::Finished);
     assert!(ws.next().await.unwrap().unwrap().is_close());
+}
+
+#[tokio::test]
+async fn owner_rebinds_the_warm_response_and_retires_the_old_desktop_job() {
+    use deskdive::{
+        control::{SessionState, start_control},
+        models::{ModelBundle, ModelCapabilities, NoopDecider, speech},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let brain = brain::build(&profile(&listener), Some("loopback")).unwrap();
+    let io = Arc::new(support::Harness::default());
+    let owner = start_control(
+        support::config(),
+        io.clone(),
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            brain,
+            speech: speech::build(
+                &ProfileConfig {
+                    adapter: "passthrough".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: ModelCapabilities {
+                speech_input: true,
+                brain_audio_input: true,
+                brain_video: true,
+                ..Default::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let mic = io.microphones.lock().unwrap()[0].clone();
+    mic.unbounded_send(vec![2048; 4800]).unwrap();
+    let (mut ws, _) = handshake(&listener).await;
+    assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
+    assert_eq!(read(&mut ws).await["type"], "input_image_buffer.append");
+    let previous = owner.status().await.unwrap();
+    send(&mut ws, json!({"type":"input_audio_buffer.speech_stopped"})).await;
+    assert_eq!(read(&mut ws).await["type"], "response.create");
+    send(
+        &mut ws,
+        json!({"type":"response.created","response":{"id":"old"}}),
+    )
+    .await;
+    send(&mut ws, json!({"type":"response.function_call_arguments.done","response_id":"old","call_id":"blocked","name":"text","arguments":r#"{"text":"slow"}"#})).await;
+    finish_calls(&mut ws, Some("old")).await;
+    timeout(Duration::from_secs(2), async {
+        while !io.trace.lock().unwrap().contains(&"holding") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let old_job = io.tokens.lock().unwrap()[0].clone();
+    send(&mut ws, json!({"type":"input_audio_buffer.speech_started"})).await;
+    timeout(Duration::from_secs(2), old_job.cancelled())
+        .await
+        .unwrap();
+    let current = owner.status().await.unwrap();
+    assert_eq!(current.state, SessionState::Running);
+    assert!(current.generation_id > previous.generation_id);
+    assert!(io.applied.lock().unwrap().is_empty());
+    mic.unbounded_send(vec![3000; 4800]).unwrap();
+    assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
+    send(&mut ws, json!({"type":"input_audio_buffer.speech_stopped"})).await;
+    assert_eq!(read(&mut ws).await["type"], "response.create");
+    for packet in [
+        json!({"type":"response.created","response":{"id":"old"}}),
+        json!({"type":"response.created","response":{"id":"fresh"}}),
+        json!({"type":"response.function_call_arguments.done","response_id":"old","call_id":"late-click","name":"click","arguments":"{"}),
+        json!({"type":"response.audio.delta","response_id":"old","delta":"invalid-base64"}),
+        json!({"type":"response.done","response":{"id":"old","status":"cancelled"}}),
+        json!({"type":"response.function_call_arguments.done","response_id":"fresh","call_id":"inspect-current","name":"inspect","arguments":"{}"}),
+    ] {
+        send(&mut ws, packet).await;
+    }
+    let result = read(&mut ws).await;
+    assert_eq!(result["item"]["call_id"], "inspect-current");
+    finish_calls(&mut ws, Some("fresh")).await;
+    let output: Value = serde_json::from_str(result["item"]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(output["status"], "executed");
+    let next = read(&mut ws).await;
+    if next["type"] == "input_image_buffer.append" {
+        assert_eq!(read(&mut ws).await["type"], "response.create");
+    } else {
+        assert_eq!(next["type"], "response.create");
+    }
+    assert_eq!(
+        owner.status().await.unwrap().generation_id,
+        current.generation_id
+    );
+    assert_eq!(io.microphones.lock().unwrap().len(), 1);
+    assert!(io.applied.lock().unwrap().is_empty());
+    assert!(old_job.is_cancelled());
+    assert!(
+        timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err()
+    );
+    owner.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn barge_in_retires_the_click_continuation_even_if_speech_stops_later() {
+    use deskdive::{control::Evidence, models::Verdict};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let (mut ws, _) = handshake(&listener).await;
+    client.epoch().await;
+    client
+        .input
+        .unbounded_send(BrainInput::Text("Click once".into()))
+        .unwrap();
+    assert_eq!(
+        read(&mut ws).await["item"]["content"][0]["text"],
+        "Click once"
+    );
+    assert_eq!(read(&mut ws).await["type"], "response.create");
+    send(
+        &mut ws,
+        json!({"type":"response.created","response":{"id":"old"}}),
+    )
+    .await;
+    send(&mut ws, json!({"type":"response.function_call_arguments.done","response_id":"old","call_id":"click","name":"click","arguments":r#"{"target":"SAVE","count":1}"#})).await;
+    finish_calls(&mut ws, Some("old")).await;
+    assert!(
+        matches!(client.next().await, BrainEvent::Update { envelope, update: Update::Ready(Action::Click { count: 1, .. }) } if envelope.command_id == "click")
+    );
+    let result = BrainInput::ToolResult {
+        command_id: "click".into(),
+        result: ResultMsg::Verified(Evidence {
+            observation_id: 10,
+            verdict: Verdict::Confirmed {
+                reason: "saved".into(),
+            },
+            elapsed: Duration::ZERO,
+        }),
+    };
+    client.input.unbounded_send(result.clone()).unwrap();
+    assert_eq!(read(&mut ws).await["item"]["call_id"], "click");
+    assert!(timeout(Duration::from_millis(50), ws.next()).await.is_err());
+    send(&mut ws, json!({"type":"input_audio_buffer.speech_started"})).await;
+    assert_eq!(client.next().await, BrainEvent::Interrupted);
+    send(&mut ws, json!({"type":"input_audio_buffer.speech_stopped"})).await;
+    client.input.unbounded_send(result).unwrap();
+    // The cancelled continuation's timer and its duplicate local result may
+    // both fire without creating another response or retrying the action.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(1100)).await;
+    tokio::time::resume();
+    assert!(
+        timeout(Duration::from_millis(100), ws.next())
+            .await
+            .is_err()
+    );
+    assert!(client.events.try_recv().is_err());
+
+    client
+        .input
+        .unbounded_send(BrainInput::Audio(vec![3, -3]))
+        .unwrap();
+    assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
+    send(&mut ws, json!({"type":"input_audio_buffer.speech_stopped"})).await;
+    assert_eq!(read(&mut ws).await["type"], "response.create");
+    for packet in [
+        json!({"type":"response.created","response":{"id":"old"}}),
+        json!({"type":"response.created","response":{"id":"fresh"}}),
+        json!({"type":"response.function_call_arguments.done","response_id":"old","call_id":"late","name":"click","arguments":"{"}),
+        json!({"type":"response.done","response":{"id":"old","status":"cancelled"}}),
+        json!({"type":"response.text.delta","response_id":"fresh","delta":"redirect"}),
+        json!({"type":"response.done","response":{"id":"fresh","status":"completed"}}),
+    ] {
+        send(&mut ws, packet).await;
+    }
+    assert_eq!(
+        client.next().await,
+        BrainEvent::TextDelta("redirect".into())
+    );
+    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.brain.usage().retries, 0);
+    assert!(timeout(Duration::from_millis(80), ws.next()).await.is_err());
 }
 
 #[tokio::test]
@@ -1156,6 +1667,7 @@ async fn dashscope_text_without_a_screen_responds_immediately() {
         })
         .unwrap();
     assert_eq!(read(&mut ws).await["item"]["call_id"], "check");
+    finish_calls(&mut ws, None).await;
     assert_eq!(read(&mut ws).await["type"], "response.create");
     client
         .input

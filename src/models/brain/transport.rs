@@ -13,13 +13,14 @@ use reqwest::{
 use serde_json::Value;
 use tokio::{net::TcpStream, sync::mpsc, time::sleep_until};
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, client_async_tls,
+    MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
     tungstenite::{
         Error as WsError, Message, client::IntoClientRequest, error::ProtocolError,
         protocol::frame::coding::CloseCode,
     },
 };
 use url::Url;
+use zeroize::Zeroizing;
 
 use super::trace;
 use crate::config::PublicHttpHeaders;
@@ -60,9 +61,18 @@ where
     F: Future<Output = Result<(), ModelError>> + Send + 'static,
 {
     let (tx, rx) = mpsc::channel(8);
+    // Keep legacy unbound adapter streams compatible. Only Owner-bound
+    // exchanges need typed numeric rejection details for the terminal reply.
+    let bound = crate::models::exchange::ExchangeContext::current().is_some();
     let work = run(Events(tx.clone()));
     let driver = async move {
         if let Err(error) = work.await {
+            let error = match error {
+                ModelError::Http { message, .. } if !bound => ModelError::Transport(message),
+                ModelError::Rpc { message, .. } if !bound => ModelError::Protocol(message),
+                ModelError::Io { message, .. } if !bound => ModelError::Transport(message.into()),
+                other => other,
+            };
             let _ = tx.send(Err(error)).await;
         }
     }
@@ -89,13 +99,31 @@ where
 
 pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+fn transport_error(
+    message: &'static str,
+    mut error: &(dyn std::error::Error + 'static),
+) -> ModelError {
+    loop {
+        if let Some(os_error) = error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error)
+        {
+            return ModelError::Io { os_error, message };
+        }
+        let Some(source) = error.source() else {
+            return ModelError::Transport(message.into());
+        };
+        error = source;
+    }
+}
+
 pub(in crate::models) async fn connect_tcp(url: &Url) -> Result<TcpStream, ModelError> {
     let (preferred, other) = resolve_tcp(url)
         .await
-        .map_err(|_| ModelError::Transport("DNS lookup failed for WebSocket endpoint".into()))?;
+        .map_err(|e| transport_error("DNS lookup failed for WebSocket endpoint", &e))?;
     connect_addresses(&preferred, &other)
         .await
-        .map_err(|_| ModelError::Transport("Cannot reach WebSocket endpoint".into()))
+        .map_err(|e| transport_error("Cannot reach WebSocket endpoint", &e))
 }
 
 async fn resolve_tcp(url: &Url) -> io::Result<(Vec<SocketAddr>, Vec<SocketAddr>)> {
@@ -178,26 +206,94 @@ pub fn parse_endpoint(endpoint: &str) -> Result<Url, ModelError> {
     Ok(base)
 }
 
+// Schannel does not read SSL_CERT_FILE. Keep its system roots and verification
+// defaults, and give HTTP and WebSocket handshakes the same extra anchors.
+#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+fn native_connector(url: &Url) -> Result<Option<native_tls::TlsConnector>, ModelError> {
+    if !matches!(url.scheme(), "https" | "wss") {
+        return Ok(None);
+    }
+    let Some(path) = std::env::var_os("SSL_CERT_FILE") else {
+        return Ok(None);
+    };
+    let invalid = || ModelError::Config("Cannot load certificates from SSL_CERT_FILE".into());
+    let pem = std::fs::read_to_string(path).map_err(|_| invalid())?;
+    let roots = native_tls::Certificate::stack_from_pem(pem.as_bytes()).map_err(|_| invalid())?;
+    if roots.is_empty() {
+        return Err(invalid());
+    }
+    let mut builder = native_tls::TlsConnector::builder();
+    for root in roots {
+        builder.add_root_certificate(root);
+    }
+    builder.build().map(Some).map_err(|_| invalid())
+}
+
+/// Use reqwest's system matcher, but never interpret a malformed selected
+/// proxy as permission to send a diagnostic directly.
+pub(in crate::models) fn http_proxied(url: &Url) -> Result<bool, ModelError> {
+    use hyper_util::client::proxy::matcher::Matcher;
+    use std::env;
+
+    let invalid = || ModelError::Config("Invalid HTTP proxy".into());
+    let key = match url.scheme() {
+        "http" => "HTTP_PROXY",
+        "https" => "HTTPS_PROXY",
+        _ => return Err(ModelError::Config("Invalid HTTP endpoint".into())),
+    };
+    let uri = url.as_str().parse().map_err(|_| invalid())?;
+    let variable = |name: &str| {
+        env::var_os(name)
+            .or_else(|| env::var_os(name.to_ascii_lowercase()))
+            .filter(|s| !s.is_empty())
+    };
+    if env::var_os("REQUEST_METHOD").is_none()
+        && let Some(raw) = variable(key).or_else(|| variable("ALL_PROXY"))
+        && Matcher::builder()
+            .all(raw.into_string().map_err(|_| invalid())?)
+            .build()
+            .intercept(&uri)
+            .is_none()
+    {
+        return Err(invalid());
+    }
+    Ok(Matcher::from_system().intercept(&uri).is_some())
+}
+
 impl Transport {
     pub fn new(
         endpoint: &str,
         key: Option<&str>,
         header: &'static str,
     ) -> Result<Self, ModelError> {
+        Self::build(endpoint, key, header, Client::builder())
+    }
+
+    fn build(
+        endpoint: &str,
+        key: Option<&str>,
+        header: &'static str,
+        client: reqwest::ClientBuilder,
+    ) -> Result<Self, ModelError> {
         let base = parse_endpoint(endpoint)?;
         let mut headers = HeaderMap::new();
         if let Some(key) = key {
-            let raw = if header == "authorization" {
+            let raw = Zeroizing::new(if header == "authorization" {
                 format!("Bearer {key}")
             } else {
                 key.to_owned()
-            };
+            });
             let mut value = HeaderValue::from_str(&raw)
                 .map_err(|_| ModelError::Config("Invalid API key format".into()))?;
             value.set_sensitive(true);
             headers.insert(header, value);
         }
-        let client = Client::builder()
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        let client = match native_connector(&base)? {
+            Some(connector) => client.use_preconfigured_tls(connector),
+            None => client,
+        };
+        let client = client
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| ModelError::Transport("Cannot initialize HTTP client".into()))?;
@@ -217,6 +313,51 @@ impl Transport {
         Ok(transport)
     }
 
+    pub(in crate::models) fn is_local(&self) -> bool {
+        crate::models::catalog::is_local_host(&self.base)
+    }
+
+    pub(in crate::models) fn is_direct_http_loopback(&self) -> bool {
+        crate::models::catalog::is_direct_http_loopback(&self.base)
+    }
+
+    /// Derive the origin from the upgrade URL. A redirect must not carry
+    /// the bearer credential to a different resource.
+    pub(in crate::models) async fn realtime_capabilities(&self) -> Result<Value, ModelError> {
+        let mut url = self.base.clone();
+        let scheme = match url.scheme() {
+            "ws" => "http",
+            "wss" => "https",
+            _ => return Err(ModelError::Config("Expected a WebSocket endpoint".into())),
+        };
+        url.set_scheme(scheme).map_err(|_| invalid_response())?;
+        url.set_query(None);
+        url.set_path("/v1/realtime/capabilities");
+        let response = self
+            .with_headers(self.client.get(url))
+            .send()
+            .await
+            .map_err(|e| transport_error("Realtime capability request failed", &e))?;
+        if !response.status().is_success() {
+            return Err(http_error(response).await);
+        }
+        const LIMIT: usize = 64 * 1024;
+        let mut body = Vec::new();
+        let mut reader = response
+            .bytes_stream()
+            .map_err(io::Error::other)
+            .into_async_read()
+            .take((LIMIT + 1) as u64);
+        reader
+            .read_to_end(&mut body)
+            .await
+            .map_err(|e| transport_error("Realtime capability response failed", &e))?;
+        if body.len() > LIMIT {
+            return Err(invalid_response());
+        }
+        serde_json::from_slice(&body).map_err(|_| invalid_response())
+    }
+
     pub fn websocket(&self) -> bool {
         matches!(self.base.scheme(), "ws" | "wss")
     }
@@ -233,14 +374,41 @@ impl Transport {
     }
 
     pub fn post(&self, path: &str) -> RequestBuilder {
-        let mut request = self
-            .client
-            .post(self.url(path))
-            .headers(self.headers.clone());
+        self.with_headers(self.client.post(self.url(path)))
+    }
+
+    fn with_headers(&self, request: RequestBuilder) -> RequestBuilder {
+        let mut request = request.headers(self.headers.clone());
         for (name, value) in self.public_http_headers.iter() {
             request = request.header(name, value);
         }
         request
+    }
+
+    pub(crate) fn catalog_request(
+        url: &Url,
+        key: Option<&str>,
+        adapter: &str,
+        headers: &PublicHttpHeaders,
+    ) -> Result<RequestBuilder, ModelError> {
+        http_proxied(url)?;
+        let header = match adapter {
+            "anthropic" => "x-api-key",
+            "gemini-http" => "x-goog-api-key",
+            _ => "authorization",
+        };
+        let mut transport = Self::build(
+            url.as_str(),
+            key,
+            header,
+            Client::builder().retry(reqwest::retry::never()),
+        )?;
+        transport.public_http_headers.clone_from(headers);
+        let mut request = transport.with_headers(transport.client.get(url.clone()));
+        if adapter == "anthropic" {
+            request = request.header("anthropic-version", "2023-06-01");
+        }
+        Ok(request)
     }
 
     pub async fn connect(&self, path: &str) -> Result<Socket, ModelError> {
@@ -293,15 +461,29 @@ async fn ws_attempt(
             false,
         )
     })?;
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    let connector = native_connector(&url)
+        .map_err(|error| (error, false))?
+        .map(tokio_tungstenite::Connector::NativeTls);
+    #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+    let connector = None;
     let socket = proxy::connect(&url).await.map_err(|error| (error, false))?;
     let _ = socket.set_nodelay(true);
     // Keep the original authority for TLS verification, SNI and the upgrade.
-    client_async_tls(request, socket)
+    client_async_tls_with_config(request, socket, None, connector)
         .await
         .map(|(ws, _)| ws)
         .map_err(|error| {
+            let status = match &error {
+                WsError::Http(response) => Some(response.status().as_u16()),
+                _ => None,
+            };
             let (message, retryable) = handshake_error(error);
-            (ModelError::Transport(message), retryable)
+            let error = match status {
+                Some(status) => ModelError::Http { status, message },
+                None => ModelError::Transport(message),
+            };
+            (error, retryable)
         })
 }
 
@@ -389,15 +571,24 @@ fn check_error(value: &Value, prefix: &str) -> Result<(), ModelError> {
     } else {
         return Ok(());
     };
-    Err(ModelError::Protocol(provider_message(prefix, error)))
+    let message = provider_message(prefix, error);
+    Err(
+        match error["code"].as_i64().and_then(|v| i32::try_from(v).ok()) {
+            Some(code) => ModelError::Rpc { code, message },
+            None => ModelError::Protocol(message),
+        },
+    )
 }
 
 async fn http_error(response: reqwest::Response) -> ModelError {
     let code = response.status().as_u16();
     let status = format!("HTTP {code}");
-    // The transcription streaming probe matches these exact strings to retry.
+    // The transcription streaming probe needs only the status to retry.
     if matches!(code, 400 | 422 | 501) && response.url().path().ends_with("/audio/transcriptions") {
-        return ModelError::Transport(status);
+        return ModelError::Http {
+            status: code,
+            message: status,
+        };
     }
     let mut body = Vec::new();
     let mut reader = response
@@ -410,9 +601,15 @@ async fn http_error(response: reqwest::Response) -> ModelError {
             serde_json::from_slice(&body)
         })
     {
-        return ModelError::Transport(provider_message(&status, &value["error"]));
+        return ModelError::Http {
+            status: code,
+            message: provider_message(&status, &value["error"]),
+        };
     }
-    ModelError::Transport(status)
+    ModelError::Http {
+        status: code,
+        message: status,
+    }
 }
 
 fn ws_error(_: WsError) -> ModelError {
@@ -449,7 +646,10 @@ pub(in crate::models) async fn receive_live(
             Some(status @ 100..=599) => format!("Provider rejected the request ({status})"),
             _ => "Provider rejected the request".to_owned(),
         };
-        return Err(ModelError::Protocol(message));
+        return Err(match code.and_then(|v| i32::try_from(v).ok()) {
+            Some(code) => ModelError::Rpc { code, message },
+            None => ModelError::Protocol(message),
+        });
     }
     Ok(value)
 }
@@ -475,6 +675,9 @@ async fn receive_packet(socket: &mut Socket) -> Result<Option<Value>, ModelError
             Message::Ping(_) => socket.flush().await.map_err(ws_error)?,
             msg if msg.is_text() || msg.is_binary() => {
                 let data = msg.into_data();
+                if data.is_empty() {
+                    continue;
+                }
                 let value = trace::json("websocket", None, data.len(), || {
                     serde_json::from_slice(&data)
                 })
@@ -562,7 +765,7 @@ impl Records {
             request_ms = started.elapsed().as_millis(),
             "HTTP request to headers"
         );
-        let response = response.map_err(|_| ModelError::Transport("HTTP request failed".into()))?;
+        let response = response.map_err(|e| transport_error("HTTP request failed", &e))?;
         trace::http_status(response.status().as_u16());
         if !response.status().is_success() {
             let limited = response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS;
@@ -662,6 +865,7 @@ mod test_support {
             .arg("--exact")
             .arg(format!("{module}::{test}"))
             .arg("--include-ignored")
+            .args(["--test-threads=1", "-q"])
             .env_remove("REQUEST_METHOD");
         for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
             command.env_remove(key).env_remove(key.to_ascii_lowercase());
@@ -690,7 +894,136 @@ mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::{check_child, isolated_test, request_head};
     use super::*;
+
+    #[tokio::test]
+    async fn routed_probe_and_watcher_follow_http_proxy_bypass() {
+        use crate::{
+            config::{EnvFileStore, ProviderConfig},
+            diagnostics::{ModelEvidence, ProbeFailure, RoutedProbeError, probe, probe_routed},
+            models::{CapabilityRole, Catalog},
+        };
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        const CASE: &str = "DESKDIVE_HTTP_PROBE";
+        if let Ok(case) = std::env::var(CASE) {
+            let endpoint = std::env::var("PROBE_ORIGIN").unwrap();
+            let mut provider = ProviderConfig {
+                kind: "ollama".into(),
+                model: Some("selected".into()),
+                endpoint: Some(endpoint.clone()),
+                ..Default::default()
+            };
+            let route = Catalog::builtin()
+                .resolve_provider("observer", &provider, CapabilityRole::Decide)
+                .unwrap();
+            assert_eq!(route.is_free_loopback(), case == "bypass");
+            let transport = Transport::new(&endpoint, None, "authorization").unwrap();
+            assert_eq!(transport.is_direct_http_loopback(), case == "bypass");
+            probe(&Url::parse(&endpoint).unwrap()).await.unwrap();
+            provider.kind = "openai-compat".into();
+            provider.api_key_env = Some("PROBE_KEY".into());
+            provider.http_headers = toml::from_str("x-project = 'active'").unwrap();
+            if case == "refused" {
+                provider.endpoint = Some(endpoint.replacen("http:", "https:", 1));
+            }
+            let result = probe_routed(&provider, &EnvFileStore::new("unused")).await;
+            if matches!(case.as_str(), "invalid" | "refused") {
+                assert!(matches!(
+                    result,
+                    Err(RoutedProbeError::Request(ProbeFailure::Http))
+                ));
+            } else {
+                let report = result.unwrap();
+                assert_eq!(report.status, 200);
+                assert_eq!(report.authenticated, Some(true));
+                assert_eq!(report.catalog, Some(true));
+                assert_eq!(report.model, ModelEvidence::Listed);
+            }
+            return;
+        }
+
+        for case in ["proxy", "bypass", "invalid", "refused"] {
+            let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}/prefix/v1beta/", origin.local_addr().unwrap());
+            let mut child = isolated_test(
+                module_path!(),
+                "routed_probe_and_watcher_follow_http_proxy_bypass",
+            );
+            child
+                .env(CASE, case)
+                .env("PROBE_ORIGIN", &endpoint)
+                .env("PROBE_KEY", "test-value")
+                .env(
+                    "ALL_PROXY",
+                    format!("http://user:private@{}", proxy.local_addr().unwrap()),
+                );
+            if case == "bypass" {
+                child.env("NO_PROXY", "127.0.0.1");
+            } else if case == "invalid" {
+                child.env("HTTP_PROXY", "unsupported://user:private@127.0.0.1");
+            }
+            let serve = async {
+                let (mut socket, _) = origin.accept().await.unwrap();
+                let head = request_head(&mut socket).await.to_ascii_lowercase();
+                assert!(head.starts_with("get /prefix/v1beta/ "));
+                assert!(!head.contains("authorization:") && !head.contains("x-project:"));
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                if case == "invalid" {
+                    return;
+                }
+                if case == "refused" {
+                    let (mut tunnel, _) = proxy.accept().await.unwrap();
+                    let head = request_head(&mut tunnel).await.to_ascii_lowercase();
+                    assert!(head.starts_with("connect ") && !head.contains("test-value"));
+                    tunnel
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .unwrap();
+                    return;
+                }
+                let proxied = case == "proxy";
+                let target = if proxied { &proxy } else { &origin };
+                let (mut socket, _) = target.accept().await.unwrap();
+                let head = request_head(&mut socket).await.to_ascii_lowercase();
+                let path = if proxied {
+                    &endpoint
+                } else {
+                    "/prefix/v1beta/"
+                };
+                assert!(head.starts_with(&format!("get {path}models ")));
+                assert_eq!(head.contains("\r\nproxy-authorization: basic "), proxied);
+                assert!(head.contains("\r\nauthorization: bearer test-value"));
+                assert!(head.contains("\r\nx-project: active"));
+                let body = r#"{"data":[{"id":"selected"}]}"#;
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::join!(serve, check_child(&mut child))
+            })
+            .await
+            .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), origin.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn happy_eyeballs_uses_one_deadline_and_no_delay_on_fast_failure() {
@@ -725,13 +1058,19 @@ mod tests {
 
     #[test]
     fn debug_redacts_http_and_websocket_headers() {
-        for header in ["authorization", "x-goog-api-key", "x-api-key"] {
+        for (header, expected) in [
+            ("authorization", "Bearer not-a-real-credential"),
+            ("x-goog-api-key", "not-a-real-credential"),
+            ("x-api-key", "not-a-real-credential"),
+        ] {
             let client = Transport::new(
                 "https://example.test/private-route",
                 Some("not-a-real-credential"),
                 header,
             )
             .unwrap();
+            assert_eq!(client.headers[header], expected);
+            assert!(client.headers[header].is_sensitive());
             assert!(!format!("{client:?}").contains("not-a-real-credential"));
             assert!(!format!("{client:?}").contains("private-route"));
         }

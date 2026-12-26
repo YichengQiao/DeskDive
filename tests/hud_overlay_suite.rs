@@ -25,12 +25,436 @@ async fn until(mut done: impl FnMut() -> bool) {
 }
 
 #[test]
+fn private_voice_is_optional_bounded_localized_and_redacted() {
+    use deskdive::i18n::{I18nCatalog, MsgKey};
+    use unicode_segmentation::UnicodeSegmentation;
+    assert!(HudContext::default().voice_line.is_none());
+    let cluster = "👩🏽‍💻";
+    let line = VoiceLine::final_command(1, 2, &format!("secret{}", cluster.repeat(97)));
+    let label = line.label(Locale::En).unwrap();
+    assert_eq!(label.graphemes(true).count(), 96);
+    assert_eq!(label, cluster.repeat(96));
+    assert!(!format!("{line:?}").contains(cluster));
+    let draft = VoiceLine::draft(1, 3, Some("open\r\n  calendar"));
+    assert_eq!(draft.label(Locale::En), Some("open calendar"));
+    assert!(VoiceLine::draft(1, 4, None).label(Locale::En).is_none());
+    let ignored = VoiceLine::ignored(1, 5, MsgKey::SpeechGateClosed);
+    for locale in Locale::ALL {
+        assert_eq!(
+            ignored.label(locale),
+            Some(I18nCatalog::new(locale).text(MsgKey::SpeechGateClosed))
+        );
+    }
+}
+
+#[test]
 fn annotation_sharing_is_opt_in_and_a_noop_surface_cannot_attest_a_still_notice() {
     use deskdive::config::UiSettings;
     assert!(!UiSettings::default().share_annotations);
     let ui: UiSettings = toml::from_str("share_annotations = true").unwrap();
     assert!(ui.share_annotations);
     assert!(!NoopOverlay::new().is_visible_surface());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn attached_hud_auto_reports_resident_visibility_even_with_local_headless_flag() {
+    use deskdive::{
+        config::AppConfig,
+        daemon::{DaemonServer, spawn_ipc_server},
+        i18n::{I18nCatalog, MsgKey},
+        telemetry::JsonlLedger,
+    };
+    use std::process::Stdio;
+    use tokio::{io::AsyncWriteExt, process::Command};
+
+    for visible in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".config/deskdive");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = root.join("deskdive.toml");
+        std::fs::write(&config, "version=1\n").unwrap();
+        let app = AppConfig::from_file(&config).unwrap();
+        let io = Arc::new(Harness::default());
+        let overlay: Arc<dyn Overlay> = if visible {
+            Arc::new(FakeOverlay::new())
+        } else {
+            Arc::new(NoopOverlay::new())
+        };
+        let control = io.start_with_overlay((&app).into(), overlay.clone()).await;
+        let server = DaemonServer::new(
+            control.clone(),
+            overlay,
+            &config,
+            &app,
+            JsonlLedger::new(root.join("logs")).unwrap(),
+        )
+        .unwrap();
+        let task = spawn_ipc_server(
+            deskdive::runtime_scope::RuntimePaths::resolve()
+                .unwrap()
+                .root
+                .join("deskdive.sock"),
+            server.clone(),
+        )
+        .unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_deskdive"));
+        cmd.args(["--hud", "auto", "--locale", "de", "mcp"])
+            .env("HOME", dir.path())
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if visible {
+            cmd.arg("--headless");
+        }
+        let mut client = cmd.spawn().unwrap();
+        client.stdin.take().unwrap().write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"session_status\"}}\n").await.unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(10), client.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        server.cancellation_token().cancel();
+        task.await.unwrap().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let data = &response["result"]["structuredContent"];
+        assert_eq!(
+            data["session_id"],
+            control.status().await.unwrap().session_id
+        );
+        assert_eq!(data["supervision"]["hud_visible"], visible, "{response}");
+        assert_eq!(
+            data["supervision"]["confirmation_available"], visible,
+            "{response}"
+        );
+        let warning = I18nCatalog::new(Locale::De).text(MsgKey::HudAutoHidden);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            stderr.lines().any(|line| line == warning),
+            !visible,
+            "{stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn guide_layer_retains_source_geometry_on_finish_repaint_and_append() {
+    let overlay = FakeOverlay::with_options(HudOptions {
+        scale: Some(1.),
+        ..Default::default()
+    });
+    let source = Rect {
+        x: -401,
+        y: 180,
+        width: 401,
+        height: 301,
+    };
+    let normalized = NormalizedRect {
+        top_left: NormPoint { x: 0.1, y: 0.2 },
+        bottom_right: NormPoint { x: 0.6, y: 0.8 },
+    };
+    let resolved = normalized.resolve(source).unwrap();
+    assert_eq!(
+        resolved,
+        OverlayShape::Box {
+            bounds: Rect {
+                x: -361,
+                y: 240,
+                width: 201,
+                height: 181,
+            },
+        }
+    );
+    for invalid in [
+        NormPoint { x: 0.1, y: 0.8 },
+        NormPoint { x: 0.6, y: 0.2 },
+        NormPoint { x: 1.1, y: 0.8 },
+        NormPoint {
+            x: f64::NAN,
+            y: 0.8,
+        },
+    ] {
+        assert!(
+            NormalizedRect {
+                bottom_right: invalid,
+                ..normalized
+            }
+            .resolve(source)
+            .is_err()
+        );
+    }
+    let layer = Arc::new(AnnotationLayer {
+        owner: AnnotationOwner::Client(deskdive::host::ClientId(uuid::Uuid::new_v4())),
+        source_observation: Some(ObservationRef {
+            surface_id: 1,
+            observation_id: 17.try_into().unwrap(),
+        }),
+        source_bounds: source,
+        topology_revision: Some(7),
+        shapes: vec![
+            resolved,
+            OverlayShape::Circle {
+                center: NormPoint { x: 0.8, y: 0.5 },
+                radius_px: 12.,
+            },
+        ],
+        lifecycle: AnnotationLifecycle::UntilCleared,
+    });
+    let mut context = HudContext {
+        annotations: Some(layer.clone()),
+        ..Default::default()
+    };
+    let mut scene = companion_scene(PillState::Running);
+    scene.bounds = Rect {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    overlay
+        .present_hud(scene.clone(), context.clone())
+        .await
+        .unwrap();
+    let marks = overlay.render().unwrap().unwrap().canvas;
+    assert_eq!((marks.width(), marks.height()), (401, 301));
+    assert!(marks.pixel(40, 150).unwrap().alpha() > 0);
+    assert!(marks.pixel(240, 150).unwrap().alpha() > 0);
+    assert!(marks.pixel(332, 150).unwrap().alpha() > 0);
+
+    scene.pill = PillState::Ready;
+    overlay
+        .finish_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    overlay.set_locale(Locale::Ja);
+    assert_eq!(overlay.scene().unwrap().bounds, source);
+    assert_eq!(overlay.scene().unwrap().shapes, layer.shapes);
+    assert_eq!(
+        overlay.render().unwrap().unwrap().canvas.data(),
+        marks.data()
+    );
+
+    scene.bounds = companion_scene(PillState::Ready).bounds;
+    overlay
+        .present_hud(scene.clone(), context.clone())
+        .await
+        .unwrap();
+    assert_eq!(overlay.scene().unwrap().bounds, source);
+    assert_eq!(
+        overlay.render().unwrap().unwrap().canvas.data(),
+        marks.data()
+    );
+
+    let legacy = OverlayShape::Box {
+        bounds: Rect {
+            x: -110,
+            y: 400,
+            width: 30,
+            height: 40,
+        },
+    };
+    Arc::make_mut(context.annotations.as_mut().unwrap())
+        .shapes
+        .push(legacy.clone());
+    overlay.present_hud(scene.clone(), context).await.unwrap();
+    let appended = overlay.scene().unwrap();
+    assert_eq!(appended.bounds, source);
+    assert_eq!(&appended.shapes[..2], layer.shapes.as_slice());
+    assert_eq!(appended.shapes[2], legacy);
+    let pixels = overlay.render().unwrap().unwrap().canvas;
+    assert_eq!(pixels.pixel(40, 150), marks.pixel(40, 150));
+    assert_eq!(pixels.pixel(332, 150), marks.pixel(332, 150));
+    assert!(pixels.pixel(291, 240).unwrap().alpha() > 0);
+    overlay
+        .present_hud(scene, HudContext::default())
+        .await
+        .unwrap();
+    assert!(overlay.scene().unwrap().shapes.is_empty());
+    assert!(
+        overlay
+            .render()
+            .unwrap()
+            .unwrap()
+            .canvas
+            .pixels()
+            .iter()
+            .all(|p| p.alpha() == 0)
+    );
+}
+
+#[tokio::test]
+async fn scoped_guide_turn_keeps_annotations_after_finish_without_execution_grant() {
+    use deskdive::{host::LocalHost, mcp::Dispatcher};
+    use serde_json::{Value, json};
+
+    let left = Rect {
+        x: -401,
+        y: 180,
+        width: 401,
+        height: 301,
+    };
+    let right = Rect {
+        x: 0,
+        y: 0,
+        width: 601,
+        height: 501,
+    };
+    let desktop = Arc::new(
+        FakeDesktop::with_monitors(vec![
+            MonitorInfo {
+                id: "left".into(),
+                bounds: left,
+                primary: false,
+                work_area: None,
+                scale_factor: 1.,
+            },
+            MonitorInfo {
+                id: "right".into(),
+                bounds: right,
+                primary: true,
+                work_area: None,
+                scale_factor: 1.,
+            },
+        ])
+        .unwrap(),
+    );
+    let hud = Arc::new(Recorder::default());
+    let control = hud.start_with(desktop.clone(), hud.io.clone()).await;
+    control
+        .set_execution_mode(ExecutionMode::Guide)
+        .await
+        .unwrap();
+    let host = LocalHost::new(control.clone());
+    let mcp = Dispatcher::new(&host);
+    let call = async |id, name: &str, args: Value| {
+        mcp.dispatch(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":name,"arguments":args}}))
+            .await
+            .unwrap()
+    };
+    let begin = call(
+        1,
+        "desktop_act",
+        json!({"request_id":"1","action":{"begin_turn":{}}}),
+    )
+    .await;
+    let turn = begin["result"]["structuredContent"]["state"]["begun"]["turn_id"].clone();
+    assert!(turn.is_string(), "{begin}");
+    assert_eq!(control.status().await.unwrap().grant_owner, None);
+    let observe = call(
+        2,
+        "desktop_observe",
+        json!({"monitor_id":"left","max_size":[80,60]}),
+    )
+    .await;
+    assert_eq!(observe["result"]["isError"], false, "{observe}");
+    let draw = call(
+        3,
+        "overlay_annotate",
+        json!({"request_id":"2","shapes":[
+            {"normalized_rect":{"top_left":{"x":0.1,"y":0.2},"bottom_right":{"x":0.6,"y":0.8}}},
+            {"box":{"bounds":{"x":-110,"y":400,"width":30,"height":40}}},
+            {"circle":{"center":{"x":0.8,"y":0.5},"radius_px":12.0}}
+        ]}),
+    )
+    .await;
+    assert_eq!(
+        draw["result"]["structuredContent"]["status"], "executed",
+        "{draw}"
+    );
+    let (scene, context) = hud.last();
+    let original = context.annotations.unwrap();
+    assert_eq!(scene.bounds, left);
+    assert_eq!(original.source_bounds, left);
+    assert!(matches!(original.owner, AnnotationOwner::Client(_)));
+    assert!(original.source_observation.is_some());
+    assert!(original.topology_revision.is_some());
+    assert_eq!(original.lifecycle, AnnotationLifecycle::UntilCleared);
+    assert_eq!(
+        original.shapes[0],
+        OverlayShape::Box {
+            bounds: Rect {
+                x: -361,
+                y: 240,
+                width: 201,
+                height: 181
+            }
+        }
+    );
+    assert_eq!(
+        original.shapes[1],
+        OverlayShape::Box {
+            bounds: Rect {
+                x: -110,
+                y: 400,
+                width: 30,
+                height: 40
+            }
+        }
+    );
+    assert_eq!(control.status().await.unwrap().grant_owner, None);
+    desktop.inject_physical(InputKind::Motion { dx: 100., dy: 100. });
+    tokio::task::yield_now().await;
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    let finish = call(
+        4,
+        "desktop_act",
+        json!({"request_id":"3","action":{"finish":{"turn_id":turn}}}),
+    )
+    .await;
+    assert_eq!(
+        finish["result"]["structuredContent"]["state"], "completed",
+        "{finish}"
+    );
+    assert_eq!(hud.last().0.pill, PillState::Ready);
+    assert_eq!(hud.last().1.annotations.as_deref(), Some(original.as_ref()));
+    assert_eq!(control.status().await.unwrap().grant_owner, None);
+    let observe = call(5, "desktop_observe", json!({"monitor_id":"right"})).await;
+    assert_eq!(observe["result"]["isError"], false, "{observe}");
+    control.set_muted(true).await.unwrap();
+    assert_eq!(hud.last().0.bounds, left);
+    assert_eq!(hud.last().1.annotations.as_deref(), Some(original.as_ref()));
+    let append = call(
+        6,
+        "overlay_annotate",
+        json!({"request_id":"4","shapes":[
+            {"circle":{"center":{"x":0.5,"y":0.5},"radius_px":10.0}}
+        ]}),
+    )
+    .await;
+    assert_eq!(
+        append["result"]["structuredContent"]["status"], "executed",
+        "{append}"
+    );
+    let (scene, context) = hud.last();
+    let appended = context.annotations.unwrap();
+    assert_eq!(appended.owner, original.owner);
+    assert_eq!(appended.topology_revision, original.topology_revision);
+    assert_eq!(appended.shapes.len(), 4);
+    assert_eq!(control.status().await.unwrap().grant_owner, None);
+    assert_eq!(&appended.shapes[..2], &original.shapes[..2]);
+    assert_eq!(appended.source_bounds, scene.bounds);
+    for (shape, expected) in appended.shapes[2..].iter().zip([(-81, 330), (300, 250)]) {
+        let OverlayShape::Circle { center, .. } = shape else {
+            panic!("{shape:?}")
+        };
+        assert_eq!(center.to_pixel(scene.bounds).unwrap(), expected);
+    }
+    let blocked = call(
+        7,
+        "desktop_act",
+        json!({"request_id":"5","action":{"move":{"target":{"point":{"x":0.5,"y":0.5}}}}}),
+    )
+    .await;
+    assert_eq!(blocked["result"]["isError"], true, "{blocked}");
+    assert!(submit(&control, Update::StillExport).await.is_err());
+    assert_eq!(control.status().await.unwrap().grant_owner, None);
+    assert!(desktop.recorded().is_empty());
+    assert!(hud.io.applied.lock().unwrap().is_empty());
+    control.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -74,13 +498,13 @@ async fn accepted_editor_command_survives_annotations_and_retires_with_the_turn(
 #[tokio::test]
 async fn partials_only_replace_listening_text_and_only_the_final_reaches_the_brain() {
     let hud = Recorder::listening(false);
-    let control = hud.start().await;
+    let control = hud.start_with_voice_transcript().await;
     let listening = control.status().await.unwrap();
     for text in ["scroll down", "", "open in"] {
         hud.recognition.push(Ok(SpeechEvent::Partial(text.into())));
     }
     until(|| hud.partials().len() == 3).await;
-    assert_eq!(hud.partials(), ["scroll down", "", "open in"]);
+    assert_eq!(hud.partials(), ["scroll down", "", ""]);
     assert_eq!(control.status().await.unwrap(), listening);
     assert_eq!(hud.shown.lock().unwrap().len(), 1);
     assert!(hud.io.brains.lock().unwrap().is_empty());
@@ -89,7 +513,7 @@ async fn partials_only_replace_listening_text_and_only_the_final_reaches_the_bra
     hud.recognition
         .push(Ok(SpeechEvent::Final("open inbox".into())));
     until(|| hud.io.brain_inputs.lock().unwrap().len() == 2).await;
-    assert_eq!(hud.last().1.command.as_deref(), Some("open inbox"));
+    assert!(hud.last().1.command.is_none());
     assert_eq!(hud.last().0.pill, PillState::Running);
     hud.recognition
         .push(Ok(SpeechEvent::Partial("ignored".into())));
@@ -100,7 +524,7 @@ async fn partials_only_replace_listening_text_and_only_the_final_reaches_the_bra
     tokio::time::timeout(Duration::from_secs(2), mic.cancelled())
         .await
         .unwrap();
-    assert_eq!(hud.partials(), ["scroll down", "", "open in", ""]);
+    assert_eq!(hud.partials(), ["scroll down", "", "", ""]);
     let inputs = hud.io.brain_inputs.lock().unwrap();
     assert!(
         matches!(inputs.as_slice(), [BrainInput::Text(text), BrainInput::Observation {..}] if text == "open inbox")
@@ -400,9 +824,9 @@ async fn typing_and_printable_key_sequences_never_become_shortcut_badges() {
 }
 
 #[tokio::test]
-async fn instant_speech_final_is_shown_once_and_clears_on_listening() {
+async fn uncertain_speech_never_enters_a_retained_hud_command() {
     let hud = Recorder::listening(false);
-    let _control = hud.start().await;
+    let _control = hud.start_with_voice_transcript().await;
     hud.recognition
         .push(Ok(SpeechEvent::Partial("scroll".into())));
     hud.recognition
@@ -410,10 +834,10 @@ async fn instant_speech_final_is_shown_once_and_clears_on_listening() {
     until(|| hud.shown.lock().unwrap().len() >= 3).await;
     assert!(hud.io.brains.lock().unwrap().is_empty());
     assert_eq!(hud.io.applied.lock().unwrap().len(), 1);
-    assert_eq!(hud.partials(), ["scroll", ""]);
+    assert_eq!(hud.partials(), ["", ""]);
     let shown = hud.shown.lock().unwrap();
     assert_eq!(shown[1].0.pill, PillState::Running);
-    assert_eq!(shown[1].1.command.as_deref(), Some("scroll down"));
+    assert!(shown[1].1.command.is_none());
     assert_eq!(shown[2].0.pill, PillState::Listening);
     assert!(shown[2].1.command.is_none());
 }
@@ -432,7 +856,14 @@ async fn duplex_onset_has_no_transcript_and_the_final_owns_the_next_generation()
         .push(Ok(SpeechEvent::Final("check the inbox".into())));
     until(|| hud.io.brains.lock().unwrap().len() == 2).await;
     let (_, accepted) = hud.last();
-    assert_eq!(accepted.command.as_deref(), Some("check the inbox"));
+    assert!(accepted.command.is_none());
+    assert!(
+        hud.cues
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|cue| !matches!(cue.kind, HudCueKind::Voice(_) | HudCueKind::Partial(_)))
+    );
     assert!(accepted.generation_id > onset.generation_id);
     let cues = hud.cues.lock().unwrap().clone();
     assert_eq!(cues.last().unwrap().generation_id, accepted.generation_id);
@@ -444,7 +875,7 @@ async fn duplex_onset_has_no_transcript_and_the_final_owns_the_next_generation()
 #[tokio::test]
 async fn stopping_clears_an_active_transcript_before_queued_partials_can_replace_it() {
     let hud = Recorder::listening(false);
-    let control = hud.start().await;
+    let control = hud.start_with_voice_transcript().await;
     hud.recognition
         .push(Ok(SpeechEvent::Partial("inbox".into())));
     until(|| !hud.cues.lock().unwrap().is_empty()).await;
@@ -454,7 +885,7 @@ async fn stopping_clears_an_active_transcript_before_queued_partials_can_replace
     }
     control.stop().await.unwrap();
     assert_eq!(hud.last().0.pill, PillState::Terminated);
-    assert_eq!(hud.partials(), ["inbox", ""]);
+    assert_eq!(hud.partials(), ["", ""]);
     assert!(hud.io.brains.lock().unwrap().is_empty());
 }
 
@@ -517,6 +948,353 @@ fn closed_pill() -> impl Fn() -> Vec<u8> {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn native_guide_hover_clear_requires_the_actual_cursor_on_a_mark() {
+    use x11rb::{connection::Connection, image::Image, protocol::xproto::ConnectionExt};
+    if !isolated_x11("native_guide_hover_clear_requires_the_actual_cursor_on_a_mark") {
+        return;
+    }
+    let (conn, screen) = x11rb::connect(None).unwrap();
+    let root = conn.setup().roots[screen].root;
+    let warp = |x, y| {
+        conn.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, x, y)
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    let pixel = |x, y| {
+        Image::get(&conn, root, x, y, 1, 1)
+            .unwrap()
+            .0
+            .get_pixel(0, 0)
+    };
+    let overlay = NativeOverlay::with_options(HudOptions {
+        scale: Some(1.),
+        ..Default::default()
+    })
+    .unwrap();
+    let scene = companion_scene(PillState::Ready);
+    let source = Rect {
+        x: 100,
+        y: 200,
+        width: 401,
+        height: 301,
+    };
+    let point = (140, 350);
+    let layer = Arc::new(AnnotationLayer {
+        owner: AnnotationOwner::Session,
+        source_observation: Some(ObservationRef {
+            surface_id: 1,
+            observation_id: 17.try_into().unwrap(),
+        }),
+        source_bounds: source,
+        topology_revision: Some(7),
+        shapes: vec![
+            NormalizedRect {
+                top_left: NormPoint { x: 0.1, y: 0.2 },
+                bottom_right: NormPoint { x: 0.6, y: 0.8 },
+            }
+            .resolve(source)
+            .unwrap(),
+        ],
+        lifecycle: AnnotationLifecycle::ClearOnHover,
+    });
+    assert_eq!(layer.hover_point(None, 7), None);
+    assert_eq!(layer.hover_point(Some(point), 8), None);
+    assert_eq!(layer.hover_point(Some((501, 350)), 7), None);
+    assert_eq!(layer.hover_point(Some(point), 7), Some(point));
+    assert_eq!(
+        AnnotationLayer {
+            lifecycle: AnnotationLifecycle::UntilCleared,
+            ..(*layer).clone()
+        }
+        .hover_point(Some(point), 7),
+        None
+    );
+    let mut context = HudContext {
+        annotations: Some(layer),
+        ..Default::default()
+    };
+    warp(50, 150);
+    overlay
+        .present_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    let clean = pixel(140, 350);
+    overlay
+        .present_hud(scene.clone(), context.clone())
+        .await
+        .unwrap();
+    let mark = pixel(140, 350);
+    assert_ne!(mark, clean);
+    overlay.feedback(HudCue {
+        generation_id: 0,
+        seq: 1,
+        at: tokio::time::Instant::now(),
+        kind: HudCueKind::Pointer { at: point },
+    });
+    overlay.clear_trusted(0).await.unwrap();
+    assert_eq!(pixel(140, 350), mark);
+    // Being inside the source display alone is not a hit on an annotation.
+    warp(120, 220);
+    overlay.clear_trusted(0).await.unwrap();
+    assert_eq!(pixel(140, 350), mark);
+    warp(240, 350);
+    until(|| pixel(140, 350) == clean).await;
+    warp(50, 150);
+    overlay
+        .finish_hud(scene.clone(), context.clone())
+        .await
+        .unwrap();
+    overlay.set_locale(Locale::De);
+    overlay.clear_trusted(0).await.unwrap();
+    assert_eq!(pixel(140, 350), clean);
+    Arc::make_mut(context.annotations.as_mut().unwrap())
+        .shapes
+        .push(OverlayShape::Box {
+            bounds: Rect {
+                x: 410,
+                y: 400,
+                width: 40,
+                height: 40,
+            },
+        });
+    let clean_append = pixel(410, 420);
+    overlay.present_hud(scene, context).await.unwrap();
+    assert_ne!(pixel(410, 420), clean_append);
+    assert_eq!(pixel(140, 350), clean);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_hud_uses_selected_monitor_and_falls_back_when_it_disappears() {
+    use clap::Parser;
+    use deskdive::{cli::Cli, config::AppConfig};
+    use x11rb::{
+        connection::Connection,
+        protocol::{
+            randr::{self, ConnectionExt as _},
+            xproto::{ConnectionExt as _, MapState},
+        },
+    };
+    if !isolated_x11("native_hud_uses_selected_monitor_and_falls_back_when_it_disappears") {
+        return;
+    }
+    let (conn, screen) = x11rb::connect(None).unwrap();
+    let root = &conn.setup().roots[screen];
+    let half = root.width_in_pixels / 2;
+    let mut secondary = 0;
+    for (id, x) in [("capture", 0), ("hud", half)] {
+        let atom = conn
+            .intern_atom(false, id.as_bytes())
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        conn.randr_set_monitor(
+            root.root,
+            randr::MonitorInfo {
+                name: atom,
+                primary: false,
+                automatic: false,
+                x: x as i16,
+                y: 0,
+                width: half,
+                height: root.height_in_pixels,
+                width_in_millimeters: 160,
+                height_in_millimeters: 200,
+                outputs: vec![],
+            },
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        if id == "hud" {
+            secondary = atom;
+        }
+    }
+    let app = AppConfig::from_toml_str(
+        "version=1\n[control]\nmonitor_id='capture'\n[ui]\nhud_monitor='hud'",
+    )
+    .unwrap();
+    let cli = Cli::try_parse_from([
+        "deskdive",
+        "--hud-scale",
+        "1",
+        "--hud-anchor",
+        "top-left",
+        "mcp",
+    ])
+    .unwrap();
+    let overlay = NativeOverlay::with_options(cli.hud_options(&app)).unwrap();
+    let scene = companion_scene(PillState::Ready);
+    overlay
+        .present_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    let pill = || {
+        conn.query_tree(root.root)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .children
+            .into_iter()
+            .filter_map(|id| {
+                let geometry = conn.get_geometry(id).unwrap().reply().unwrap();
+                let attrs = conn.get_window_attributes(id).unwrap().reply().unwrap();
+                (geometry.height == 44 && attrs.map_state == MapState::VIEWABLE).then_some(geometry)
+            })
+            .next()
+            .unwrap()
+    };
+    let actual = pill();
+    assert!(actual.x >= half as i16 && actual.x as u16 + actual.width <= root.width_in_pixels);
+    assert_eq!(
+        ControlConfig::from(&app).capture.monitor_id.as_deref(),
+        Some("capture")
+    );
+    conn.randr_delete_monitor(root.root, secondary)
+        .unwrap()
+        .check()
+        .unwrap();
+    overlay
+        .present_hud(scene, HudContext::default())
+        .await
+        .unwrap();
+    // The disappearing selected output must resolve to an enumerated fallback.
+    let fallback = pill();
+    assert!(fallback.x >= 0 && fallback.x as u16 + fallback.width <= root.width_in_pixels);
+    assert!(fallback.x < half as i16);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_frame_tap_ack_attests_visible_badge_and_revokes_it() {
+    use deskdive::{
+        config::HudStyle,
+        host::ClientId,
+        surface::{ConnectionScope, LocalConnection, SurfaceBindingRef, local::ConnectionBinding},
+        tray::TrayAvailability,
+    };
+    use x11rb::{connection::Connection, image::Image};
+    if !isolated_x11("native_frame_tap_ack_attests_visible_badge_and_revokes_it") {
+        return;
+    }
+    let (conn, screen) = x11rb::connect(None).unwrap();
+    let root = &conn.setup().roots[screen];
+    let badge = || {
+        let image = Image::get(&conn, root.root, 0, 0, root.width_in_pixels, 100)
+            .unwrap()
+            .0;
+        // Paused chrome also uses amber ink. Require the wide solid badge
+        // background rather than a single amber pixel in a status glyph.
+        (0..100).any(|y| {
+            let mut run = 0;
+            (0..root.width_in_pixels).any(|x| {
+                run = if image.get_pixel(x, y) & 0xffffff == 0xffd394 {
+                    run + 1
+                } else {
+                    0
+                };
+                run >= 30
+            })
+        })
+    };
+    let overlay = NativeOverlay::with_options(HudOptions {
+        style: HudStyle::TrayOnly,
+        scale: Some(1.),
+        locale: Locale::En,
+        ..Default::default()
+    })
+    .unwrap();
+    overlay.set_tray_availability(TrayAvailability::Available);
+    let scene = companion_scene(PillState::Ready);
+    overlay
+        .present_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    assert!(!overlay.is_visible_surface());
+    assert!(!badge());
+    let binding = |id| {
+        LocalConnection::new(ConnectionBinding {
+            instance_id: uuid::Uuid::new_v4(),
+            session_id: "test-session".into(),
+            registration_id: ClientId(uuid::Uuid::new_v4()),
+            surface: SurfaceBindingRef {
+                surface_id: 1,
+                binding_generation: 1,
+            },
+            connection_id: id,
+            scope: ConnectionScope::FrameTap,
+        })
+    };
+    overlay.set_frame_tap(FrameTapState::Sharing).await.unwrap();
+    assert!(overlay.is_visible_surface() && badge());
+    overlay
+        .finish_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    assert!(badge());
+    overlay.set_frame_tap(FrameTapState::Revoked).await.unwrap();
+    assert!(!overlay.is_visible_surface() && !badge());
+
+    // Hidden capture cannot ACK a live badge, including after the restore.
+    overlay.hide_for_capture().await.unwrap();
+    assert!(overlay.set_frame_tap(FrameTapState::Sharing).await.is_err());
+    overlay.restore_after_capture().await.unwrap();
+    overlay
+        .present_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    assert!(!overlay.is_visible_surface() && !badge());
+    // The daemon only binds a subscriber when the overlay is already visible.
+    overlay.set_hud_style(HudStyle::Pill);
+    overlay
+        .present_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    let connection = binding(1);
+    overlay.bind_frame_tap(connection.clone());
+    overlay.set_frame_tap(FrameTapState::Sharing).await.unwrap();
+    assert!(badge() && connection.accepts(connection.binding()));
+    overlay.set_frame_tap(FrameTapState::Revoked).await.unwrap();
+    assert!(!badge() && !connection.accepts(connection.binding()));
+    let review = ReviewPrompt {
+        review_id: 1,
+        presentation_id: 1,
+        details: ReviewDetails::from_summary("Review"),
+        deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+    };
+    for (id, state) in [
+        (2, PillState::Paused),
+        (3, PillState::Reviewing(review)),
+        (4, PillState::Terminated),
+    ] {
+        overlay
+            .present_hud(scene.clone(), HudContext::default())
+            .await
+            .unwrap();
+        let connection = binding(id);
+        overlay.bind_frame_tap(connection.clone());
+        overlay.set_frame_tap(FrameTapState::Sharing).await.unwrap();
+        assert!(badge());
+        overlay
+            .present_hud(
+                Scene {
+                    pill: state,
+                    ..scene.clone()
+                },
+                HudContext::default(),
+            )
+            .await
+            .unwrap();
+        assert!(!badge());
+        assert!(!connection.accepts(connection.binding()));
+        assert!(overlay.set_frame_tap(FrameTapState::Sharing).await.is_err());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn native_panel_updates_redraw_the_closed_pill_and_restore_tray_only() {
     use deskdive::{config::HudStyle, tray::TrayAvailability};
     if !isolated_x11("native_panel_updates_redraw_the_closed_pill_and_restore_tray_only") {
@@ -567,8 +1345,8 @@ async fn native_panel_updates_redraw_the_closed_pill_and_restore_tray_only() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn native_speech_preview_expands_once_and_clears_without_a_new_scene() {
-    if !isolated_x11("native_speech_preview_expands_once_and_clears_without_a_new_scene") {
+async fn native_voice_line_expands_once_and_clears_without_a_new_scene() {
+    if !isolated_x11("native_voice_line_expands_once_and_clears_without_a_new_scene") {
         return;
     }
     let overlay = NativeOverlay::with_options(HudOptions {
@@ -587,7 +1365,7 @@ async fn native_speech_preview_expands_once_and_clears_without_a_new_scene() {
             generation_id: 0,
             seq,
             at: tokio::time::Instant::now(),
-            kind: HudCueKind::Partial(text.into()),
+            kind: HudCueKind::Voice(Some(VoiceLine::draft(0, seq, Some(text)))),
         })
     };
     partial(1, "open\nthe inbox");
@@ -612,8 +1390,31 @@ async fn native_speech_preview_expands_once_and_clears_without_a_new_scene() {
     partial(5, "latest");
     overlay.clear_trusted(0).await.unwrap();
     assert!(quiet != pixels());
+    let dir = tempfile::tempdir().unwrap();
+    let recording = deskdive::recording::RecordingController::with_backend(
+        deskdive::config::RecordingSettings {
+            output_dir: Some(dir.path().display().to_string()),
+            include_hud: true,
+            ..Default::default()
+        },
+        None,
+        None,
+        Arc::new(deskdive::recording::FakeRecordingBackend::default()),
+    );
+    recording.start().await.unwrap();
+    assert!(
+        quiet == pixels(),
+        "recording began before the clear was displayed"
+    );
+    partial(6, "suppressed");
+    overlay.clear_trusted(0).await.unwrap();
+    assert!(quiet == pixels());
+    recording.stop().await.unwrap();
+    partial(7, "after recording");
+    overlay.clear_trusted(0).await.unwrap();
+    assert!(quiet != pixels());
     overlay.invalidate_feedback(0);
-    partial(6, "retired");
+    partial(8, "retired");
     overlay.clear_trusted(0).await.unwrap();
     assert!(quiet == pixels());
 }
@@ -669,7 +1470,7 @@ async fn native_feedback_contention_does_not_starve_presentations() {
                     generation_id: 1,
                     seq,
                     at: tokio::time::Instant::now(),
-                    kind: HudCueKind::Partial("live".into()),
+                    kind: HudCueKind::Voice(Some(VoiceLine::draft(1, seq, Some("live")))),
                 });
             };
             send();
@@ -689,7 +1490,7 @@ async fn native_feedback_contention_does_not_starve_presentations() {
         generation_id: 1,
         seq: u64::MAX,
         at: tokio::time::Instant::now(),
-        kind: HudCueKind::Partial(String::new()),
+        kind: HudCueKind::Voice(None),
     });
     overlay.clear_trusted(0).await.unwrap();
     let cleared = pixels();
@@ -856,82 +1657,6 @@ async fn dry_run_draws_distinct_numbered_badges_and_a_label_without_confirm() {
     }
 }
 
-#[tokio::test]
-async fn agent_permission_paints_only_offered_actions_and_dismisses_cleanly() {
-    use deskdive::daemon::{AgentPermissionDecision, AgentPermissionRequest, JobRef};
-    use futures::{FutureExt, StreamExt};
-    let hud = FakeOverlay::new();
-    let mut events = hud.events();
-    let scene = Scene {
-        revision: 1,
-        bounds: Rect {
-            x: 0,
-            y: 0,
-            width: 280,
-            height: 400,
-        },
-        pill: PillState::Running,
-        shapes: vec![],
-    };
-    let mut request = AgentPermissionRequest {
-        job_ref: JobRef(uuid::Uuid::new_v4()),
-        request_id: "req".into(),
-        title: "Run tests".into(),
-        allow_once: Some("once".into()),
-        reject_once: None,
-    };
-    for presentation_id in [1, 2] {
-        let card = TrustedPresentation::AgentPermission {
-            presentation_id,
-            uplink_name: "codex".into(),
-            request: request.clone(),
-        };
-        hud.present_trusted(scene.clone(), HudContext::default(), card)
-            .await
-            .unwrap();
-        assert!(
-            hud.present_dry_run(scene.clone(), HudContext::default(), vec![])
-                .await
-                .is_err()
-        );
-        let frame = hud.render().unwrap().unwrap();
-        let click_button = |r: Rect, decision| {
-            let x = r.x + r.width as i32 / 2;
-            let y = r.y + r.height as i32 / 2;
-            assert_eq!(frame.pill.pixel(x as u32, y as u32).unwrap().alpha(), 255);
-            hud.click(x, y);
-            OverlayEvent::AgentPermissionDecided {
-                presentation_id,
-                decision,
-            }
-        };
-        assert_eq!(frame.layout.confirm.is_some(), presentation_id == 1);
-        if let Some(allow) = frame.layout.confirm {
-            let expected = click_button(
-                allow,
-                AgentPermissionDecision::AllowOnce {
-                    option_id: "once".into(),
-                },
-            );
-            assert_eq!(
-                events.next().now_or_never().unwrap().unwrap().unwrap(),
-                expected
-            );
-        }
-        let expected = click_button(
-            frame.layout.cancel.unwrap(),
-            AgentPermissionDecision::Cancelled,
-        );
-        assert_eq!(
-            events.next().now_or_never().unwrap().unwrap().unwrap(),
-            expected
-        );
-        hud.present(scene.clone()).await.unwrap();
-        assert!(hud.active_trusted().is_none());
-        request.allow_once = None;
-    }
-}
-
 #[test]
 fn overlay_edge_grip_tracks_all_six_docks_at_fractional_dpi() {
     use deskdive::config::HudAnchor::*;
@@ -1030,42 +1755,28 @@ async fn overlay_companion_opens_without_resume_and_yields_to_trusted_cards() {
         Some(Some(PanelAction::Resume))
     );
     assert!(!overlay.panel_open());
-    for card in [
-        TrustedPresentation::DesktopReview {
-            prompt: ReviewPrompt {
-                review_id: 8,
-                presentation_id: 7,
-                details: deskdive::overlay::ReviewDetails::from_summary("Review"),
-                deadline: tokio::time::Instant::now() + Duration::from_secs(60),
-            },
-            preview: None,
+    let card = TrustedPresentation::DesktopReview {
+        prompt: ReviewPrompt {
+            review_id: 8,
+            presentation_id: 7,
+            details: deskdive::overlay::ReviewDetails::from_summary("Review"),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(60),
         },
-        TrustedPresentation::AgentPermission {
-            presentation_id: 9,
-            uplink_name: "codex".into(),
-            request: deskdive::daemon::AgentPermissionRequest {
-                job_ref: deskdive::daemon::JobRef(uuid::Uuid::new_v4()),
-                request_id: "request".into(),
-                title: "Read".into(),
-                allow_once: Some("yes".into()),
-                reject_once: None,
-            },
-        },
-    ] {
-        overlay.click(48, 48);
-        assert!(overlay.panel_open());
-        overlay
-            .present_trusted(paused.clone(), HudContext::default(), card)
-            .await
-            .unwrap();
-        assert!(!overlay.panel_open());
-        assert!(overlay.panel_targets().is_empty());
-        assert!(actions.next().now_or_never().is_none());
-        overlay
-            .present_hud(paused.clone(), HudContext::default())
-            .await
-            .unwrap();
-    }
+        preview: None,
+    };
+    overlay.click(48, 48);
+    assert!(overlay.panel_open());
+    overlay
+        .present_trusted(paused.clone(), HudContext::default(), card)
+        .await
+        .unwrap();
+    assert!(!overlay.panel_open());
+    assert!(overlay.panel_targets().is_empty());
+    assert!(actions.next().now_or_never().is_none());
+    overlay
+        .present_hud(paused.clone(), HudContext::default())
+        .await
+        .unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1146,12 +1857,14 @@ async fn overlay_custom_art_cannot_change_trusted_decisions() {
     assert!((15..46).any(|y| (18..66).any(|x| frame.pill.pixel(x, y).unwrap().green() > 190)));
     custom.click(40, 38);
     assert!(events.next().now_or_never().is_none());
+    tokio::time::advance(Duration::from_millis(250)).await;
     for (button, expected) in [
         (
             frame.layout.confirm,
             OverlayEvent::ConfirmClicked(ReviewActivation {
                 review_id: 42,
                 presentation_id: 41,
+                released_at: tokio::time::Instant::now(),
                 verified_origin: true,
             }),
         ),
@@ -1159,7 +1872,13 @@ async fn overlay_custom_art_cannot_change_trusted_decisions() {
         (frame.layout.stop, OverlayEvent::StopClicked),
     ] {
         let b = button.unwrap();
-        custom.click(b.x + (b.width / 2) as i32, b.y + (b.height / 2) as i32);
+        let x = frame.layout.bounds.x + b.x + (b.width / 2) as i32;
+        let y = frame.layout.bounds.y + b.y + (b.height / 2) as i32;
+        custom.press(x, y);
+        if matches!(expected, OverlayEvent::ConfirmClicked(_)) {
+            assert!(events.next().now_or_never().is_none());
+            custom.release(x, y);
+        }
         assert_eq!(
             events.next().now_or_never().unwrap().unwrap().unwrap(),
             expected
@@ -1179,16 +1898,16 @@ async fn overlay_localized_decision_regions_scale_with_the_display() {
                 ..Default::default()
             });
             let scene = companion_scene(PillState::Running);
-            let card = TrustedPresentation::AgentPermission {
-                presentation_id: 3,
-                uplink_name: "codex".into(),
-                request: deskdive::daemon::AgentPermissionRequest {
-                    job_ref: deskdive::daemon::JobRef(uuid::Uuid::new_v4()),
-                    request_id: "request".into(),
-                    title: "保存当前文档 · Guardar el documento actual".into(),
-                    allow_once: Some("once".into()),
-                    reject_once: None,
+            let card = TrustedPresentation::DesktopReview {
+                prompt: ReviewPrompt {
+                    review_id: 3,
+                    presentation_id: 3,
+                    details: ReviewDetails::from_summary(
+                        "保存当前文档 · Guardar el documento actual",
+                    ),
+                    deadline: tokio::time::Instant::now() + Duration::from_secs(60),
                 },
+                preview: None,
             };
             hud.present_trusted(scene, HudContext::default(), card)
                 .await
@@ -1315,9 +2034,8 @@ async fn pill_stop_stays_live_at_all_six_fractional_scale_docks() {
     }
 }
 
-#[tokio::test]
-async fn pill_cancellation_stop_and_acp_takeover_discard_the_pending_release() {
-    use deskdive::daemon::{AgentPermissionDecision, AgentPermissionRequest, JobRef};
+#[tokio::test(start_paused = true)]
+async fn pill_cancellation_stop_and_review_discard_the_pending_release() {
     use futures::{FutureExt, StreamExt};
     let hud = FakeOverlay::new();
     let mut actions = hud.panel_actions();
@@ -1350,16 +2068,14 @@ async fn pill_cancellation_stop_and_acp_takeover_discard_the_pending_release() {
     hud.release(30, 540);
 
     start();
-    let card = TrustedPresentation::AgentPermission {
-        presentation_id: 9,
-        uplink_name: "codex".into(),
-        request: AgentPermissionRequest {
-            job_ref: JobRef(uuid::Uuid::new_v4()),
-            request_id: "req".into(),
-            title: "Run tests".into(),
-            allow_once: Some("once".into()),
-            reject_once: None,
+    let card = TrustedPresentation::DesktopReview {
+        prompt: ReviewPrompt {
+            review_id: 9,
+            presentation_id: 9,
+            details: ReviewDetails::from_summary("Run tests"),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(60),
         },
+        preview: None,
     };
     hud.present_trusted(scene, HudContext::default(), card.clone())
         .await
@@ -1378,16 +2094,21 @@ async fn pill_cancellation_stop_and_acp_takeover_discard_the_pending_release() {
     assert!(!hud.panel_open());
     assert!(events.next().now_or_never().is_none());
     assert!(actions.next().now_or_never().is_none());
-    hud.click(allow.x + 10, allow.y + 10);
-    assert_eq!(
+    tokio::time::advance(Duration::from_millis(250)).await;
+    let x = review.bounds.x + allow.x + 10;
+    let y = review.bounds.y + allow.y + 10;
+    hud.press(x, y);
+    assert!(events.next().now_or_never().is_none());
+    hud.release(x, y);
+    assert!(matches!(
         events.next().now_or_never().unwrap().unwrap().unwrap(),
-        OverlayEvent::AgentPermissionDecided {
+        OverlayEvent::ConfirmClicked(ReviewActivation {
+            review_id: 9,
             presentation_id: 9,
-            decision: AgentPermissionDecision::AllowOnce {
-                option_id: "once".into()
-            },
-        }
-    );
+            verified_origin: true,
+            ..
+        })
+    ));
 }
 
 #[tokio::test]
@@ -1443,6 +2164,75 @@ fn gesture(overlay: &FakeOverlay, target: panel::PanelTarget) {
     overlay.click_panel(r.x + r.width as i32 / 2, r.y + r.height as i32 / 2);
 }
 
+#[tokio::test]
+async fn destination_and_reply_are_bound_to_the_owner_and_do_not_authorize_tools() {
+    use deskdive::{
+        config::PromptTarget,
+        daemon::{IpcResponse, ShellStatus},
+        overlay::panel::PanelTarget,
+    };
+    let (select, mut choices) = tokio::sync::mpsc::channel(1);
+    let status = ShellStatus {
+        selected: Some("work".into()),
+        phase: "idle".into(),
+        attachment: "retired".into(),
+        error: None,
+    };
+    let response = |text: &str, error| IpcResponse::Shell {
+        outcome: Some(CommandOutcome::Completed),
+        text: Some(text.into()),
+        error,
+    };
+    let mut text = "reply".repeat(6553);
+    text.push_str("👩🏽‍💻");
+    let reply = AssistantReply::from_response(&response(&text, None)).unwrap();
+    assert_eq!(reply.text().len(), 32765);
+    assert!(!format!("{reply:?}").contains("reply"));
+    assert!(
+        AssistantReply::from_response(&response("unsafe", Some("tool arguments".into()))).is_none()
+    );
+    let hud = FakeOverlay::new();
+    let scene = companion_scene(PillState::Ready);
+    let present = |reply| {
+        hud.present_hud(
+            scene.clone(),
+            HudContext {
+                foreground: Some(Foreground::new(&status, select.clone(), reply)),
+                ..Default::default()
+            },
+        )
+    };
+    present(None).await.unwrap();
+    let before = hud.render().unwrap().unwrap();
+    present(Some(
+        AssistantReply::from_response(&response("done", None)).unwrap(),
+    ))
+    .await
+    .unwrap();
+    let after = hud.render().unwrap().unwrap();
+    assert_eq!(before.layout.stop, after.layout.stop);
+    assert!(before.pill.data() != after.pill.data());
+    hud.toggle_quick_panel();
+    hud.render().unwrap();
+    gesture(&hud, PanelTarget::Assistant);
+    hud.render().unwrap();
+    gesture(&hud, PanelTarget::Back);
+    hud.render().unwrap();
+    gesture(&hud, PanelTarget::Destination);
+    hud.render().unwrap();
+    gesture(&hud, PanelTarget::SelectTarget(PromptTarget::LocalBrain));
+    assert_eq!(choices.try_recv().unwrap(), PromptTarget::LocalBrain);
+    assert!(choices.try_recv().is_err());
+    hud.render().unwrap();
+    gesture(&hud, PanelTarget::Destination);
+    hud.render().unwrap();
+    gesture(&hud, PanelTarget::SelectTarget(PromptTarget::AgentShell));
+    assert!(
+        choices.try_recv().is_err(),
+        "target was changed without Owner confirmation"
+    );
+}
+
 fn recording_panel(state: RecordingState, seconds: u64) -> panel::QuickPanel {
     panel::QuickPanel {
         recording: RecordingStatus {
@@ -1457,6 +2247,109 @@ fn recording_panel(state: RecordingState, seconds: u64) -> panel::QuickPanel {
 fn ink(p: &tiny_skia::Pixmap, x: u32, y: u32) -> [u8; 4] {
     let c = p.pixel(x, y).unwrap();
     [c.red(), c.green(), c.blue(), c.alpha()]
+}
+
+#[tokio::test]
+async fn frame_tap_badge_is_localized_and_offscreen_rendering_cannot_ack_sharing() {
+    use deskdive::{
+        config::FrameTapSettings,
+        i18n::{I18nCatalog, MsgKey},
+    };
+    assert!(!FrameTapSettings::default().enabled);
+    assert!(!HudContext::default().sharing());
+    let overlay = FakeOverlay::with_options(HudOptions {
+        scale: Some(1.),
+        ..Default::default()
+    });
+    let scene = companion_scene(PillState::Ready);
+    assert!(
+        NoopOverlay::new()
+            .set_frame_tap(FrameTapState::Sharing)
+            .await
+            .is_err()
+    );
+    let amber = |p: &tiny_skia::Pixmap| {
+        p.pixels()
+            .iter()
+            .any(|c| [c.red(), c.green(), c.blue()] == [255, 211, 148])
+    };
+    let mut glyphs = Vec::new();
+    for (locale, expected) in Locale::ALL.into_iter().zip([
+        "LIVE", "实时", "共有", "공유", "VIVO", "VIVO", "ЭФИР", "LIVE", "CANLI",
+    ]) {
+        assert_eq!(
+            I18nCatalog::new(locale).text(MsgKey::FrameTapLiveBadge),
+            expected
+        );
+        overlay.set_locale(locale);
+        overlay
+            .present_hud(scene.clone(), HudContext::default())
+            .await
+            .unwrap();
+        let quiet = overlay.render().unwrap().unwrap();
+        assert!(!amber(&quiet.pill));
+        assert!(overlay.set_frame_tap(FrameTapState::Sharing).await.is_err());
+        assert_eq!(
+            overlay.render().unwrap().unwrap().pill.data(),
+            quiet.pill.data()
+        );
+        overlay
+            .present_hud(
+                scene.clone(),
+                HudContext {
+                    frame_tap: FrameTapState::Sharing,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let live = overlay.render().unwrap().unwrap();
+        assert!(amber(&live.pill), "{locale:?}");
+        assert_eq!(live.pill.height(), quiet.pill.height());
+        assert_eq!(live.layout.stop, quiet.layout.stop);
+        assert_eq!(live.canvas.data(), quiet.canvas.data());
+        // Only the badge region is compared, so a localized status line cannot
+        // accidentally satisfy the glyph assertion.
+        let mut glyph = Vec::new();
+        for y in live.pill.height() - 21..live.pill.height() - 5 {
+            for x in 14..62 {
+                glyph.push(ink(&live.pill, x, y));
+            }
+        }
+        // Accept anti-aliased dark ink over the amber badge across platform font rasterizers.
+        assert!(
+            glyph.iter().any(|c| c[0] < 120 && c[1] < 120 && c[2] < 120),
+            "{locale:?}"
+        );
+        glyphs.push(glyph);
+        overlay.set_frame_tap(FrameTapState::Revoked).await.unwrap();
+        assert_eq!(
+            overlay.render().unwrap().unwrap().pill.data(),
+            quiet.pill.data()
+        );
+        for state in [
+            FrameTapState::Disabled,
+            FrameTapState::Available,
+            FrameTapState::Revoked,
+        ] {
+            overlay
+                .present_hud(
+                    scene.clone(),
+                    HudContext {
+                        frame_tap: state,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                overlay.render().unwrap().unwrap().pill.data(),
+                quiet.pill.data()
+            );
+        }
+    }
+    assert_ne!(glyphs[0], glyphs[4]); // LIVE and VIVO
+    assert_eq!(glyphs[4], glyphs[5]); // Spanish and Portuguese have the same badge
 }
 
 #[tokio::test(start_paused = true)]
@@ -1611,7 +2504,6 @@ async fn tray_only_temporarily_shows_a_recording_pill_and_restores_on_stop() {
 
 #[tokio::test]
 async fn russian_trusted_cards_keep_one_slot_and_fixed_decisions_during_recording() {
-    use deskdive::daemon::{AgentPermissionRequest, JobRef};
     let title = "Ёжик, Йод, Щука, Ъъ, Ыы, ёйщ — сохранить документ";
     let prompt = ReviewPrompt {
         review_id: 8,
@@ -1619,58 +2511,39 @@ async fn russian_trusted_cards_keep_one_slot_and_fixed_decisions_during_recordin
         details: ReviewDetails::from_summary(title),
         deadline: tokio::time::Instant::now() + Duration::from_secs(60),
     };
-    for (state, card) in [
-        (
-            PillState::Reviewing(prompt.clone()),
-            TrustedPresentation::DesktopReview {
-                prompt,
-                preview: None,
-            },
-        ),
-        (
-            PillState::Running,
-            TrustedPresentation::AgentPermission {
-                presentation_id: 10,
-                uplink_name: "Агент".into(),
-                request: AgentPermissionRequest {
-                    job_ref: JobRef(uuid::Uuid::new_v4()),
-                    request_id: "9".into(),
-                    title: title.into(),
-                    allow_once: Some("once".into()),
-                    reject_once: None,
-                },
-            },
-        ),
-    ] {
-        let hud = FakeOverlay::with_options(HudOptions {
-            scale: Some(2.),
-            locale: Locale::Ru,
-            ..Default::default()
-        });
-        hud.present_trusted(companion_scene(state), HudContext::default(), card.clone())
-            .await
-            .unwrap();
-        let baseline = hud.render().unwrap().unwrap();
-        hud.set_quick_panel(recording_panel(RecordingState::Recording, 3661));
-        hud.toggle_quick_panel();
-        let rec = hud.render().unwrap().unwrap();
-        assert!(!hud.panel_open());
-        assert_eq!(hud.active_trusted(), Some(card));
-        assert_eq!(baseline.layout.bounds, rec.layout.bounds);
-        assert_eq!(baseline.layout.stop, rec.layout.stop);
-        assert_eq!(baseline.layout.confirm, rec.layout.confirm);
-        assert_eq!(baseline.layout.cancel, rec.layout.cancel);
-        let red = [217, 78, 40, 255];
-        let stop = rec.layout.stop.unwrap();
-        let top = stop.y as u32 + stop.height;
-        let bottom = rec.layout.cancel.unwrap().y as u32;
-        let dot = (top..bottom).any(|y| {
-            (24..rec.pill.width() - 24)
-                .any(|x| ink(&rec.pill, x, y) == red && ink(&baseline.pill, x, y) != red)
-        });
-        assert!(dot);
-        assert!(baseline.canvas.data() == rec.canvas.data());
-    }
+    let state = PillState::Reviewing(prompt.clone());
+    let card = TrustedPresentation::DesktopReview {
+        prompt,
+        preview: None,
+    };
+    let hud = FakeOverlay::with_options(HudOptions {
+        scale: Some(2.),
+        locale: Locale::Ru,
+        ..Default::default()
+    });
+    hud.present_trusted(companion_scene(state), HudContext::default(), card.clone())
+        .await
+        .unwrap();
+    let baseline = hud.render().unwrap().unwrap();
+    hud.set_quick_panel(recording_panel(RecordingState::Recording, 3661));
+    hud.toggle_quick_panel();
+    let rec = hud.render().unwrap().unwrap();
+    assert!(!hud.panel_open());
+    assert_eq!(hud.active_trusted(), Some(card));
+    assert_eq!(baseline.layout.bounds, rec.layout.bounds);
+    assert_eq!(baseline.layout.stop, rec.layout.stop);
+    assert_eq!(baseline.layout.confirm, rec.layout.confirm);
+    assert_eq!(baseline.layout.cancel, rec.layout.cancel);
+    let red = [217, 78, 40, 255];
+    let stop = rec.layout.stop.unwrap();
+    let top = stop.y as u32 + stop.height;
+    let bottom = rec.layout.cancel.unwrap().y as u32;
+    let dot = (top..bottom).any(|y| {
+        (24..rec.pill.width() - 24)
+            .any(|x| ink(&rec.pill, x, y) == red && ink(&baseline.pill, x, y) != red)
+    });
+    assert!(dot);
+    assert!(baseline.canvas.data() == rec.canvas.data());
 }
 
 #[tokio::test]
@@ -1803,6 +2676,43 @@ async fn standalone_pill_keeps_the_sheet_during_an_ordinary_refresh() {
     );
     hud.toggle_quick_panel();
     assert!(hud.panel_targets().is_empty());
+}
+
+#[tokio::test]
+async fn policy_review_notices_render_distinctly_and_keep_stop_in_each_locale() {
+    use deskdive::control::policy::{ReviewReason, ReviewSource};
+    let control = Arc::new(Harness::default()).start().await;
+    let mut details = control.status().await.unwrap().supervision.unwrap();
+    let overlay = FakeOverlay::new();
+    let scene = companion_scene(PillState::Running);
+    for locale in Locale::ALL {
+        overlay.set_locale(locale);
+        let mut notices = Vec::new();
+        for (source, reason) in [
+            (ReviewSource::LocalPolicy, ReviewReason::ActionRestricted),
+            (
+                ReviewSource::ExternalEvaluator,
+                ReviewReason::EvaluatorRequested,
+            ),
+        ] {
+            details.policy_reason = Some(PolicyRestriction::RequireReview { source, reason });
+            overlay
+                .present_hud(
+                    scene.clone(),
+                    HudContext {
+                        notice: details.messages().next(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let frame = overlay.render().unwrap().unwrap();
+            assert!(frame.layout.stop.is_some());
+            assert!(frame.layout.bounds.width <= scene.bounds.width);
+            notices.push(frame.pill);
+        }
+        assert!(notices[0].data() != notices[1].data(), "{locale:?}");
+    }
 }
 
 #[tokio::test]

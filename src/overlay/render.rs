@@ -119,6 +119,30 @@ pub struct RenderedScene {
     pub layout: PillLayout,
 }
 
+impl Scene {
+    pub(super) fn apply_layer(&mut self, layer: &AnnotationLayer) {
+        // NormalizedRect::resolve already produces an absolute Box. Only
+        // points still need the original (possibly signed) reference frame.
+        self.bounds = layer.source_bounds;
+        if self.shapes != layer.shapes {
+            self.shapes.clone_from(&layer.shapes);
+        }
+    }
+}
+
+impl HudContext {
+    pub(super) fn source_topology(&self) -> Option<u64> {
+        self.annotations
+            .as_ref()
+            .and_then(|layer| layer.topology_revision)
+            .or_else(|| {
+                self.pointer_hint
+                    .as_ref()
+                    .map(|hint| hint.topology_revision)
+            })
+    }
+}
+
 pub(super) struct Renderer {
     pub(super) fonts: FontSystem,
     cache: SwashCache,
@@ -735,6 +759,18 @@ impl Renderer {
             }
         }
     }
+    pub(super) fn has_annotations(scene: &Scene, presentation: &HudPresentation) -> bool {
+        match presentation {
+            HudPresentation::Trusted(TrustedPresentation::DesktopReview { preview, .. }) => {
+                preview.is_some()
+            }
+            HudPresentation::DryRun(steps) => !steps.is_empty(),
+            HudPresentation::None => {
+                !matches!(scene.pill, PillState::Reviewing(_)) && !scene.shapes.is_empty()
+            }
+        }
+    }
+
     pub(super) fn annotations(
         &mut self,
         scene: &Scene,
@@ -743,6 +779,9 @@ impl Renderer {
         scale: f32,
     ) -> Result<Pixmap, OverlayError> {
         let mut canvas = raster(workspace)?;
+        if !Self::has_annotations(scene, presentation) {
+            return Ok(canvas);
+        }
         if let HudPresentation::Trusted(TrustedPresentation::DesktopReview {
             preview: Some(preview),
             ..
@@ -802,14 +841,20 @@ impl Renderer {
                 ),
                 OverlayShape::Arrow { from, to } => arrow(pos(*from)?, pos(*to)?, 1.),
                 OverlayShape::Label { at, text } => {
-                    let (x, y) = pos(*at)?;
-                    let anchor = (workspace.x + x as i32, workspace.y + y as i32);
+                    let anchor = at
+                        .to_pixel(scene.bounds)
+                        .map_err(|e| OverlayError::Backend(e.to_string()))?;
+                    // Never clamp a departed display's label onto a different one.
+                    if !workspace.contains(anchor.0, anchor.1) {
+                        continue;
+                    }
+                    let (x, y) = (anchor.0 - workspace.x, anchor.1 - workspace.y);
                     let scale = self.scale_at(anchor, scale);
                     let area = self.area(workspace, anchor);
                     let (width, height) = label_size(&mut self.fonts, text, scale, area, false);
                     let b = Rect {
-                        x: (x as i32).clamp(area.x, area.x + (area.width - width) as i32),
-                        y: (y as i32).clamp(area.y, area.y + (area.height - height) as i32),
+                        x: x.clamp(area.x, area.x + (area.width - width) as i32),
+                        y: y.clamp(area.y, area.y + (area.height - height) as i32),
                         width,
                         height,
                     };
@@ -862,7 +907,7 @@ impl Renderer {
                 (summary.y as f32 + 10. * s).min(bottom - 8. * s),
             )
         } else {
-            (21. * s, p.height() as f32 - 13. * s)
+            (21. * s, layout.face_height() as f32 - 13. * s)
         };
         if mark.paused {
             for dx in [-2., 2.] {
@@ -919,12 +964,25 @@ impl Renderer {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn pill(
         &mut self,
         state: &PillState,
         layout: &PillLayout,
         command: &str,
         phase: Option<HudPhase>,
+    ) -> Result<Pixmap, OverlayError> {
+        self.pill_content(state, layout, command, phase, None, None)
+    }
+
+    pub(super) fn pill_content(
+        &mut self,
+        state: &PillState,
+        layout: &PillLayout,
+        editor: &str,
+        phase: Option<HudPhase>,
+        voice: Option<&VoiceLine>,
+        foreground: Option<&Foreground>,
     ) -> Result<Pixmap, OverlayError> {
         use MsgKey::*;
         let s = layout.scale;
@@ -1044,7 +1102,7 @@ impl Renderer {
             }
         } else {
             let (x, y) = (21. * s, layout.status.height as f32 / 2.);
-            let center = p.height() as f32 / 2.;
+            let center = layout.face_height() as f32 / 2.;
             let segment = |p: &mut Pixmap, a, b, color, width| {
                 if let Some(path) = line_path(a, b) {
                     stroke(p, &path, color, width * s);
@@ -1069,7 +1127,7 @@ impl Renderer {
             if let Some(r) = layout.editor {
                 if *state == PillState::Editing {
                     pencil(&mut p, x, y);
-                    self.editor(&mut p, r, command, c.text(PlaceholderInput), s);
+                    self.editor(&mut p, r, editor, c.text(PlaceholderInput), s);
                 } else {
                     pencil(&mut p, r.x as f32 + r.width as f32 / 2., center);
                 }
@@ -1097,7 +1155,7 @@ impl Renderer {
                 PillState::Listening => {
                     for dx in [-5., 0., 5.] {
                         let h = if dx == 0. { 6. } else { 3. };
-                        let color = if dx == 0. && !command.is_empty() {
+                        let color = if dx == 0. && voice.is_some() {
                             ACCENT
                         } else {
                             INK
@@ -1155,6 +1213,8 @@ impl Renderer {
                         Some(HudPhase::Scrolling) => PhaseScrolling,
                         Some(HudPhase::Typing) => PhaseTyping,
                         Some(HudPhase::Checking) => PhaseChecking,
+                        Some(HudPhase::Waiting) => PhaseWaiting,
+                        Some(HudPhase::BackgroundAction) => PhaseBackground,
                         None => StatusRunning,
                     }
                 }
@@ -1170,19 +1230,77 @@ impl Renderer {
                 }
                 PillState::Editing | PillState::Reviewing(_) => StatusEditing,
             };
-            if *state == PillState::Listening && !layout.muted && !command.is_empty() {
+            let mut status = layout.status;
+            if layout.review_unknown && *state != PillState::Editing {
+                let height = px(16.).min(status.height / 2);
+                status.height -= height;
+                let label = Rect {
+                    y: status.height as i32,
+                    height,
+                    ..status
+                };
                 self.text(
                     &mut p,
-                    layout.status,
-                    command,
+                    label,
+                    c.text(ReviewStatusUnknown),
+                    MUTED,
+                    (11. * s, Weight::MEDIUM, Align::Left),
+                    false,
+                );
+            }
+            if matches!(
+                state,
+                PillState::Listening | PillState::Running | PillState::Ready
+            ) && !layout.muted
+                && layout.notice.is_none()
+                && let Some(line) = voice.and_then(|line| line.label(layout.locale))
+            {
+                self.text(
+                    &mut p,
+                    status,
+                    line,
                     INK,
                     (14. * s, Weight::SEMIBOLD, Align::Right),
                     true,
                 );
+            } else if matches!(state, PillState::Ready | PillState::Listening)
+                && !layout.muted
+                && layout.notice.is_none()
+                && let Some(view) = foreground
+            {
+                let target = c.text(foreground::target_key(view.target));
+                let detail = view
+                    .reply
+                    .as_ref()
+                    .map_or_else(|| c.text(view.notice), AssistantReply::preview);
+                let top = Rect {
+                    height: status.height / 2,
+                    ..status
+                };
+                let bottom = Rect {
+                    y: status.y + top.height as i32,
+                    ..top
+                };
+                self.text(
+                    &mut p,
+                    top,
+                    target,
+                    MUTED,
+                    (11. * s, Weight::MEDIUM, Align::Left),
+                    false,
+                );
+                self.text(
+                    &mut p,
+                    bottom,
+                    detail,
+                    INK,
+                    (13. * s, Weight::SEMIBOLD, Align::Left),
+                    false,
+                );
             } else if *state != PillState::Editing {
                 self.wrapped(
                     &mut p,
-                    layout.status,
+                    status,
                     c.text(layout.notice.unwrap_or(key)),
                     s,
                     Weight::SEMIBOLD,
@@ -1190,8 +1308,43 @@ impl Renderer {
                 );
             }
         }
+        if let Some((area, text)) = &layout.review {
+            let mut buffer =
+                wrap_text(&mut self.fonts, text, Some(area.width), s, Weight::SEMIBOLD);
+            draw_buffer(
+                (&mut self.fonts, &mut self.cache),
+                &mut p,
+                *area,
+                AMBER,
+                &mut buffer,
+            );
+        }
         if let Some(mark) = &layout.recording {
             self.recording_mark(&mut p, layout, mark);
+        }
+        if layout.sharing {
+            let badge = Rect {
+                x: px(14.) as i32,
+                y: layout
+                    .face_height()
+                    .saturating_sub(px(if layout.recording.is_some() { 39. } else { 21. }))
+                    as i32,
+                width: px(48.),
+                height: px(16.),
+            };
+            let path = rounded(badge, 5. * s).ok_or_else(OverlayError::sharing_unavailable)?;
+            fill(&mut p, &path, AMBER);
+            if self.text(
+                &mut p,
+                badge,
+                I18nCatalog::new(layout.locale).text(MsgKey::FrameTapLiveBadge),
+                COAL,
+                (12. * s, Weight::BOLD, Align::Center),
+                false,
+            ) == 0
+            {
+                return Err(OverlayError::sharing_unavailable());
+            }
         }
         if let Some(b) = layout.stop {
             let square = Rect {
@@ -1357,7 +1510,8 @@ impl Renderer {
             let (x, y) = point(p);
             if let Some(ring) = PathBuilder::from_circle(x, y, 10.) {
                 marks.mark(&ring, 4.);
-                outline(marks.pixels, &ring);
+                stroke(marks.pixels, &ring, COAL, 4.);
+                stroke(marks.pixels, &ring, GLASS_GLOW, 2.);
             }
         }
         // #7DD3FC. Taper by sample order even for a single burst of equal timestamps.
@@ -1469,38 +1623,21 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::{AgentPermissionRequest, JobRef};
 
-    fn cards(summary: &str) -> [(PillState, HudPresentation); 2] {
+    fn cards(summary: &str) -> [(PillState, HudPresentation); 1] {
         let prompt = ReviewPrompt {
             review_id: 1,
             presentation_id: 12,
             details: ReviewDetails::from_summary(summary),
             deadline: Instant::now() + std::time::Duration::from_secs(30),
         };
-        [
-            (
-                PillState::Reviewing(prompt.clone()),
-                HudPresentation::Trusted(TrustedPresentation::DesktopReview {
-                    prompt,
-                    preview: None,
-                }),
-            ),
-            (
-                PillState::Running,
-                HudPresentation::Trusted(TrustedPresentation::AgentPermission {
-                    presentation_id: 13,
-                    uplink_name: "codex".into(),
-                    request: AgentPermissionRequest {
-                        job_ref: JobRef(uuid::Uuid::nil()),
-                        request_id: "request".into(),
-                        title: summary.into(),
-                        allow_once: Some("once".into()),
-                        reject_once: None,
-                    },
-                }),
-            ),
-        ]
+        [(
+            PillState::Reviewing(prompt.clone()),
+            HudPresentation::Trusted(TrustedPresentation::DesktopReview {
+                prompt,
+                preview: None,
+            }),
+        )]
     }
 
     #[test]
@@ -1549,7 +1686,7 @@ mod tests {
     }
 
     #[test]
-    fn speech_preview_keeps_stop_and_the_spoken_end_at_the_trailing_edge() {
+    fn private_voice_line_keeps_stop_and_the_spoken_end_at_the_trailing_edge() {
         let mut renderer = Renderer::new();
         for (width, scale) in [(1200, 1.), (1200, 1.5), (320, 1.), (220, 1.)] {
             let host = Rect {
@@ -1597,8 +1734,18 @@ mod tests {
                 ((448. * scale) as u32).min((width + rest.bounds.width) / 2)
             );
             if width == 1200 && scale == 1. {
-                let mut paint =
-                    |text: &str| renderer.pill(&scene.pill, &layout, text, None).unwrap();
+                let mut paint = |text: &str| {
+                    renderer
+                        .pill_content(
+                            &scene.pill,
+                            &layout,
+                            "",
+                            None,
+                            Some(&VoiceLine::draft(0, 1, Some(text))),
+                            None,
+                        )
+                        .unwrap()
+                };
                 let short = paint("last");
                 let mic = short.pixel(21, 22).unwrap();
                 assert_eq!([mic.red(), mic.green(), mic.blue()], [217, 78, 40]);

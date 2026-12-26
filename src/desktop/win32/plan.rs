@@ -1,7 +1,219 @@
 //! Windows input and app selection rules, independent of the calling thread's DPI and layout.
 use std::path::PathBuf;
 
-use super::{DesktopError, FocusCandidate, FocusMatch, Rect, focus::executable_basename};
+use super::{
+    DesktopError, FocusCandidate, FocusMatch, MouseButton, Rect, focus::executable_basename,
+};
+
+// Exercise the helper wire and protection rules even on non-Windows hosts.
+#[cfg(all(test, not(windows)))]
+#[path = "../semantic/uia.rs"]
+mod uia;
+
+#[cfg(any(windows, test))]
+#[path = "text.rs"]
+pub(crate) mod text;
+
+#[cfg(any(windows, test))]
+#[path = "live_region.rs"]
+pub(crate) mod live_region;
+
+#[cfg(any(windows, test))]
+use crate::control::DispatchDisposition;
+
+#[cfg(any(windows, test))]
+use super::{AppCoverage, MonitorInfo};
+
+/// Device names can be reassigned when the layout changes. Scope every
+/// name to the same sorted desktop, including scale and work-area changes.
+#[cfg(any(windows, test))]
+pub(super) fn scope_displays(monitors: &mut [MonitorInfo]) -> u64 {
+    monitors.sort_by(|a, b| a.id.cmp(&b.id));
+    let layout = rmp_serde::to_vec(&monitors).expect("monitor metadata is serializable");
+    let revision = xxhash_rust::xxh3::xxh3_64(&layout);
+    for monitor in monitors {
+        monitor.id = format!("{}@{revision:016x}", monitor.id);
+    }
+    revision
+}
+
+/// Exclusion is decided against the entire capture source. A window on
+/// another display needs no identity probe. A missing rectangle proves nothing.
+#[cfg(any(windows, test))]
+pub(super) fn window_coverage(
+    source: Rect,
+    bounds: Option<Rect>,
+    apps: &[String],
+    identify: impl FnOnce() -> Option<String>,
+) -> AppCoverage {
+    if apps.is_empty() {
+        return AppCoverage::Covered;
+    }
+    let Some(bounds) = bounds else {
+        return AppCoverage::Uncertain;
+    };
+    let overlaps = |a: i32, w: u32, b: i32, h: u32| {
+        i64::from(a) < i64::from(b) + i64::from(h) && i64::from(b) < i64::from(a) + i64::from(w)
+    };
+    if bounds.width == 0
+        || bounds.height == 0
+        || !overlaps(source.x, source.width, bounds.x, bounds.width)
+        || !overlaps(source.y, source.height, bounds.y, bounds.height)
+    {
+        return AppCoverage::Covered;
+    }
+    let Some(app) = identify().filter(|id| !id.trim().is_empty()) else {
+        return AppCoverage::Uncertain;
+    };
+    if super::semantic::app_excluded(apps, || Some(app)) {
+        AppCoverage::Excluded
+    } else {
+        AppCoverage::Covered
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoverageBlock {
+    ProtectedFocus,
+    UnverifiedHud,
+    ProtectedWindowOverlap,
+    EnumerationFailed,
+}
+
+#[cfg(any(windows, test))]
+impl CoverageBlock {
+    pub(crate) const fn message(self) -> &'static str {
+        match self {
+            Self::ProtectedFocus => "Protected input field is focused",
+            Self::UnverifiedHud => "Unverified DeskDive HUD capture exclusion",
+            Self::ProtectedWindowOverlap => {
+                "Protected content window overlaps the selected display"
+            }
+            Self::EnumerationFailed => "Desktop window enumeration failed",
+        }
+    }
+}
+
+/// Classifies a visible, non-minimized top-level window for coverage safety.
+/// Check `is_hud_layer` before `cloaked` so an unverified DeskDive HUD fails
+/// closed even while cloaked. A cloaked non-HUD protected window renders no
+/// pixels on screen. Missing bounds (`None`) fail closed.
+#[cfg(any(windows, test))]
+pub(crate) fn classify_coverage_window(
+    is_hud_layer: bool,
+    hud_proven: bool,
+    has_protected_affinity: bool,
+    cloaked: bool,
+    overlaps_source: Option<bool>,
+) -> Option<CoverageBlock> {
+    if is_hud_layer {
+        return (!hud_proven).then_some(CoverageBlock::UnverifiedHud);
+    }
+    if has_protected_affinity {
+        if cloaked {
+            return None;
+        }
+        if overlaps_source != Some(false) {
+            return Some(CoverageBlock::ProtectedWindowOverlap);
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn web_url(input: &str) -> Result<String, DesktopError> {
+    if input.trim() != input
+        || input.contains(char::is_control)
+        || !url::Url::parse(input).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+                && input
+                    .split_once("://")
+                    .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(url.scheme()))
+        })
+    {
+        return Err(DesktopError::InvalidInput(
+            "Expected an HTTP or HTTPS URL".into(),
+        ));
+    }
+    // Parsing is validation only. Pass the caller's exact query and fragment to the shell.
+    Ok(input.to_owned())
+}
+
+/// A protocol association is an executable path, never a display-name
+/// search. Only the owner's exact-window verifier can return evidence.
+pub async fn reconcile_url_handler<F>(
+    handler: Option<String>,
+    receipt: crate::desktop::Receipt,
+    foreground: impl FnOnce(String) -> F,
+) -> crate::control::ResultMsg
+where
+    F: Future<Output = Result<crate::control::Evidence, crate::control::ControlError>>,
+{
+    use crate::control::ResultMsg;
+    if let Some(path) = handler
+        && let Ok(AppTarget::Executable(_)) = app_target(&path)
+        && let Ok(evidence) = foreground(path).await
+        && evidence.observation_id > receipt.observation_id
+    {
+        return ResultMsg::Verified(evidence);
+    }
+    ResultMsg::AppliedUnverified {
+        receipt,
+        reason: "URL dispatched. Browser foreground unverified.".into(),
+    }
+}
+
+/// Waiting for an STA thread and preparing the shell arguments are cancellable.
+/// Once the worker crosses the final check, a blocked shell may still dispatch.
+#[cfg(any(windows, test))]
+pub(super) async fn shell_worker(
+    cancel: tokio_util::sync::CancellationToken,
+    execute: impl FnOnce(&dyn Fn() -> bool) -> std::io::Result<()> + Send + 'static,
+) -> Result<DispatchDisposition, DesktopError> {
+    use DispatchDisposition::{Dispatched, NotDispatched, Uncertain};
+    use std::sync::{Arc, Mutex};
+
+    if cancel.is_cancelled() {
+        return Ok(NotDispatched);
+    }
+    let worker = cancel.child_token();
+    let _guard = worker.clone().drop_guard();
+    let calling = Arc::new(Mutex::new(false));
+    let started = calling.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        execute(&|| {
+            // Serialize the last check with reading the dispatch receipt.
+            // Never hold the lock while calling a shell extension.
+            let mut started = started.lock().unwrap();
+            *started = !worker.is_cancelled();
+            *started
+        })
+    });
+    let cancelled = || {
+        if *calling.lock().unwrap() {
+            Uncertain
+        } else {
+            NotDispatched
+        }
+    };
+    let result = tokio::select! {
+        _ = cancel.cancelled() => return Ok(cancelled()),
+        result = task => result,
+    };
+    if cancel.is_cancelled() {
+        return Ok(cancelled());
+    }
+    match result {
+        Ok(Ok(())) => Ok(Dispatched),
+        Ok(Err(error)) => Err(DesktopError::Backend(format!(
+            "Windows shell dispatch failed: {error}"
+        ))),
+        Err(_) if *calling.lock().unwrap() => Ok(Uncertain),
+        Err(error) => Err(DesktopError::Backend(error.to_string())),
+    }
+}
 
 pub fn pill_hit(region: Option<Rect>, x: i32, y: i32) -> bool {
     region.is_some_and(|r| r.contains(x, y))
@@ -100,6 +312,11 @@ pub(super) mod overlay_presses {
 pub struct Keys<T>(Vec<(String, Vec<T>)>);
 
 impl<T: Copy> Keys<T> {
+    #[cfg(any(windows, test))]
+    pub(crate) fn reserve(&mut self, key: &str, strokes: impl Iterator<Item = T>) {
+        self.0.push((key.to_owned(), strokes.collect()));
+    }
+
     pub fn held(&self, key: &str) -> bool {
         self.0.iter().any(|(name, _)| name == key)
     }
@@ -169,6 +386,16 @@ pub fn absolute(pixel: i32, origin: i32, extent: u32) -> Result<i32, DesktopErro
     Ok(center.max(first) as i32)
 }
 
+/// SendInput and GetAsyncKeyState address physical buttons, while hooks and
+/// window messages report them after the user's primary button swap.
+pub fn physical_button(button: MouseButton, swapped: bool) -> MouseButton {
+    match (button, swapped) {
+        (MouseButton::Left, true) => MouseButton::Right,
+        (MouseButton::Right, true) => MouseButton::Left,
+        _ => button,
+    }
+}
+
 // WinUser.h defines VK_PRIOR through VK_DOWN consecutively, followed by
 // VK_INSERT / VK_DELETE in a separate range. Some layouts omit the E0 prefix
 // for these keys, leaving a scan code shared with the numeric keypad.
@@ -216,8 +443,8 @@ pub fn enumerate_windows(
     Ok(windows)
 }
 
-/// A denied or unsettled activation is a failure. The backend reserves
-/// Ok(false) for platforms without direct window-ID activation.
+/// The actual foreground is authoritative, including a concurrent shell
+/// activation. Ok(false) is reserved for backends without ID activation.
 pub fn activation_result(
     target: usize,
     accepted: bool,
@@ -226,21 +453,21 @@ pub fn activation_result(
     if target == 0 {
         return Err(DesktopError::InvalidInput("Null Windows window ID".into()));
     }
+    if foreground == target {
+        return Ok(true);
+    }
     if !accepted {
         return Err(DesktopError::Backend(format!(
             "SetForegroundWindow refused window {target:#x}"
         )));
     }
-    if foreground != target {
-        let actual = match foreground {
-            0 => "unavailable".to_owned(),
-            hwnd => format!("{hwnd:#x}"),
-        };
-        return Err(DesktopError::Backend(format!(
-            "Expected foreground window {target:#x}, observed {actual}"
-        )));
-    }
-    Ok(true)
+    let actual = match foreground {
+        0 => "unavailable".to_owned(),
+        hwnd => format!("{hwnd:#x}"),
+    };
+    Err(DesktopError::Backend(format!(
+        "Expected foreground window {target:#x}, observed {actual}"
+    )))
 }
 
 /// A single installed application or a local executable, never a command line.
@@ -354,6 +581,44 @@ pub fn executable(
         .or_else(|| registered(&exe))
 }
 
+#[cfg(any(windows, test))]
+pub(super) async fn resolve_executable(
+    target: AppTarget<'_>,
+    search: &[PathBuf],
+    registered: impl FnOnce(&str) -> Option<PathBuf> + Send + 'static,
+) -> Result<Option<PathBuf>, DesktopError> {
+    // PATH entries and links may cross slow volumes. Only discovery can
+    // outlive cancelled admission. The worker never dispatches a launch.
+    let canonical = |file: Option<PathBuf>| file.map(|path| path.canonicalize()).transpose();
+    match target {
+        AppTarget::Executable(path) => {
+            let path = PathBuf::from(path);
+            tokio::task::spawn_blocking(move || canonical(path.is_file().then_some(path)))
+        }
+        AppTarget::Name(name) => {
+            let search = search.to_vec();
+            let name = name.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let roots = [
+                    "LOCALAPPDATA",
+                    "ProgramFiles",
+                    "ProgramFiles(x86)",
+                    "ProgramW6432",
+                ]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .map(PathBuf::from);
+                let file = executable(&name, &search, registered)
+                    .or_else(|| installed_browser(&name, roots));
+                canonical(file)
+            })
+        }
+    }
+    .await
+    .map_err(|error| DesktopError::Backend(error.to_string()))?
+    .map_err(|error| DesktopError::Unavailable(error.to_string()))
+}
+
 /// Identify launch candidates by process, never by a page title or shared
 /// window class. A unique candidate still needs a foreground ID check.
 pub fn pick_launch_window<'a>(
@@ -377,6 +642,26 @@ pub fn pick_launch_window<'a>(
         })
         .collect();
     Ok(FocusMatch::from_candidates(matches))
+}
+
+/// A Start entry has no inferred executable. Without a unique registered
+/// identity in the current window list there is no safe activation target.
+#[cfg(any(windows, test))]
+pub(super) fn registered_launch_window(
+    windows: &[FocusCandidate],
+    app_id: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<String>, DesktopError> {
+    let mut matches = windows
+        .iter()
+        .filter(|window| lookup(&window.id).is_some_and(|id| id.eq_ignore_ascii_case(app_id)));
+    let Some(window) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(DesktopError::Backend("Ambiguous launch window".into()));
+    }
+    Ok(Some(window.id.clone()))
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -455,6 +740,228 @@ pub fn resolve_start_app<'a>(
 mod tests {
     use super::*;
     use crate::desktop::{CoordinateMapper, LogicalPoint, MonitorInfo, Rect};
+
+    #[tokio::test]
+    async fn takeover_cancels_admission_while_app_paths_is_stalled() {
+        use tokio_util::sync::CancellationToken;
+
+        let (entered, stalled) = tokio::sync::oneshot::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        let takeover = CancellationToken::new();
+        let cancel = takeover.clone();
+        let admission = tokio::spawn(async move {
+            let lookup = resolve_executable(AppTarget::Name("Viewer"), &[], move |exe| {
+                assert_eq!(exe, "Viewer.exe");
+                entered.send(()).unwrap();
+                let _ = blocked.recv_timeout(std::time::Duration::from_secs(2));
+                None
+            });
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(DesktopError::Cancelled),
+                result = lookup => result,
+            }
+        });
+        stalled.await.unwrap();
+        takeover.cancel();
+        assert!(matches!(
+            admission.await.unwrap(),
+            Err(DesktopError::Cancelled)
+        ));
+        resume.send(()).unwrap();
+    }
+
+    #[test]
+    fn registered_launch_never_invents_an_executable_name() {
+        let id = "Contoso.Terminal!App";
+        let windows = [FocusCandidate {
+            id: "0x10".into(),
+            title: id.into(),
+            app: Some(format!("{id}.exe")),
+            class: None,
+        }];
+        assert!(matches!(
+            registered_launch_window(&windows, id, |_| None),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn registered_launch_requires_a_unique_app_id_on_the_window_owner() {
+        let window = |id: &str| FocusCandidate {
+            id: id.into(),
+            title: "Console".into(),
+            app: Some("ApplicationFrameHost.exe".into()),
+            class: None,
+        };
+        let windows = [window("0x10"), window("0x20")];
+        for id in [
+            "Contoso.Terminal!App",
+            r"{12345678-1234-1234-1234-123456789ABC}\Console.exe",
+        ] {
+            let lookup = |hwnd: &str| match hwnd {
+                "0x20" => Some(id.to_lowercase()),
+                _ => Some("Other!App".into()),
+            };
+            assert_eq!(registered_launch_window(&[], id, lookup).unwrap(), None);
+            assert_eq!(
+                registered_launch_window(&windows, id, lookup)
+                    .unwrap()
+                    .as_deref(),
+                Some("0x20")
+            );
+            assert!(matches!(
+                registered_launch_window(&windows, id, |_| Some(id.into())),
+                Err(DesktopError::Backend(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn exact_foreground_wins_even_when_the_shell_won_the_activation_race() {
+        for accepted in [false, true] {
+            assert!(activation_result(17, accepted, 17).unwrap());
+            for foreground in [0, 18] {
+                assert!(activation_result(17, accepted, foreground).is_err());
+            }
+            assert!(activation_result(0, accepted, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn display_names_expire_on_topology_change_only() {
+        let display = |x, id: &str| MonitorInfo {
+            id: id.into(),
+            bounds: Rect {
+                x,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            scale_factor: 1.0,
+            primary: x == 0,
+            work_area: None,
+        };
+        let raw = [display(-1920, r"\\.\DISPLAY2"), display(0, r"\\.\DISPLAY1")];
+        let mut original = raw.clone();
+        let revision = scope_displays(&mut original);
+        let mut reordered = raw.clone();
+        reordered.reverse();
+        assert_eq!(scope_displays(&mut reordered), revision);
+        assert_eq!(original, reordered);
+        let mut changed = raw;
+        changed[0].scale_factor = 1.5;
+        assert_ne!(scope_displays(&mut changed), revision);
+        assert_ne!(changed[0].id, original[0].id);
+        assert_eq!(changed[0].bounds, original[0].bounds);
+    }
+
+    #[test]
+    fn untitled_windows_require_identity_only_if_they_intersect_the_source() {
+        use AppCoverage::*;
+        let source = Rect {
+            x: -1200,
+            y: -20,
+            width: 1200,
+            height: 800,
+        };
+        let apps = ["Private.exe".into()];
+        let skip = || panic!("unexpected process query");
+        assert_eq!(window_coverage(source, None, &[], skip), Covered);
+        assert_eq!(window_coverage(source, None, &apps, skip), Uncertain);
+        let mut bounds = Rect { x: 0, ..source };
+        assert_eq!(window_coverage(source, Some(bounds), &apps, skip), Covered);
+        bounds.x = -1;
+        let coverage = |app: Option<&str>| {
+            window_coverage(source, Some(bounds), &apps, || app.map(str::to_owned))
+        };
+        assert_eq!(coverage(None), Uncertain);
+        assert_eq!(coverage(Some(" ")), Uncertain);
+        assert_eq!(coverage(Some("PRIVATE.EXE")), Excluded);
+        assert_eq!(coverage(Some("private.exe.helper")), Covered);
+    }
+
+    #[test]
+    fn retained_strokes_survive_layout_changes_and_failed_modifier_rollback() {
+        let mut keys = crate::desktop::PressedKeys::default();
+        let strokes = [(0x11, 0x1d), (0xa5, 0xe038), (0x51, 0x10)];
+        let mut ups = Vec::new();
+        assert_eq!(
+            keys.press("@", strokes, |stroke, down| {
+                if !down {
+                    ups.push(stroke);
+                }
+                match (down, stroke.0) {
+                    (true, 0x51) => Err("down"),
+                    (false, 0xa5) => Err("up"),
+                    _ => Ok(()),
+                }
+            }),
+            Err("down")
+        );
+        assert_eq!(ups, [strokes[1], strokes[0]]);
+        assert!(keys.held("@"));
+        assert_eq!(keys.release("@", |_| Err("retry")), Err("retry"));
+        assert_eq!(keys.strokes().copied().collect::<Vec<_>>(), [strokes[1]]);
+        keys.release("@", |stroke| {
+            ups.push(stroke);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert_eq!(ups.last(), Some(&strokes[1]));
+        assert!(!keys.held("@"));
+        keys.press("@", strokes, |_, _| Ok::<_, ()>(())).unwrap();
+        ups.clear();
+        keys.release("@", |stroke| {
+            ups.push(stroke);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert_eq!(ups, [strokes[2], strokes[1], strokes[0]]);
+    }
+
+    #[tokio::test]
+    async fn url_dispatch_preserves_the_literal_and_reports_cancellation_at_the_call() {
+        use DispatchDisposition::*;
+        use tokio_util::sync::CancellationToken;
+        let raw = "HTTPS://example.org/a%2Fb?q=字&n=1+2#section%20one";
+        assert_eq!(web_url(raw).unwrap(), raw);
+        assert!(web_url("http://localhost:9000/?foo#bar").is_ok());
+        for value in [
+            "file:///test",
+            "mailto:user@example.org",
+            "https://",
+            "https://x/\0y",
+        ] {
+            assert!(web_url(value).is_err());
+        }
+        for (before, expected) in [(true, NotDispatched), (false, Uncertain)] {
+            let cancel = CancellationToken::new();
+            let worker = cancel.clone();
+            let result = shell_worker(cancel, move |ready| {
+                if before {
+                    worker.cancel();
+                    assert!(!ready());
+                } else {
+                    assert!(ready());
+                    worker.cancel();
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert_eq!(result, expected);
+        }
+        assert_eq!(
+            shell_worker(CancellationToken::new(), |ready| {
+                assert!(ready());
+                Ok(())
+            })
+            .await
+            .unwrap(),
+            Dispatched
+        );
+    }
 
     #[test]
     fn physical_pixels_round_trip_through_virtual_desktop() {
@@ -545,6 +1052,29 @@ mod tests {
         );
         assert!(symbol_keys(-1, |_| false).is_none());
         assert!(symbol_keys(0x0841, |_| false).is_none());
+    }
+
+    #[test]
+    fn reserved_batch_unwinds_in_reverse_and_retains_only_failed_ups() {
+        let mut keys = Keys::default();
+        keys.reserve("break", ["Shift", "Return"].into_iter());
+        let mut released = Vec::new();
+        assert_eq!(
+            keys.release("break", |key| {
+                released.push(key);
+                if key == "Return" { Err(()) } else { Ok(()) }
+            }),
+            Err(())
+        );
+        assert_eq!(released, ["Return", "Shift"]);
+        assert_eq!(keys.strokes().copied().collect::<Vec<_>>(), ["Return"]);
+        keys.release("break", |key| {
+            released.push(key);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert_eq!(released, ["Return", "Shift", "Return"]);
+        assert!(!keys.held("break"));
     }
 
     #[test]
@@ -657,5 +1187,72 @@ mod tests {
         assert_eq!(start_app("EDITOR", &apps), Some("One!App"));
         assert_eq!(start_app("pho", &apps), None);
         assert_eq!(start_app("missing", &apps), None);
+    }
+
+    #[test]
+    fn coverage_classification_skips_cloaked_non_hud_and_keeps_hud_fail_closed() {
+        use CoverageBlock::*;
+        // Unverified DeskDive HUD fails closed even if DWM-cloaked.
+        assert_eq!(
+            classify_coverage_window(true, false, true, true, Some(false)),
+            Some(UnverifiedHud)
+        );
+        assert_eq!(
+            classify_coverage_window(true, false, false, false, None),
+            Some(UnverifiedHud)
+        );
+        assert_eq!(
+            classify_coverage_window(true, true, true, false, Some(true)),
+            None
+        );
+        // Cloaked non-HUD protected windows render no pixels on screen.
+        assert_eq!(
+            classify_coverage_window(false, false, true, true, Some(true)),
+            None
+        );
+        assert_eq!(
+            classify_coverage_window(false, false, true, true, None),
+            None
+        );
+        // Non-cloaked protected windows fail closed on overlap or missing bounds.
+        assert_eq!(
+            classify_coverage_window(false, false, true, false, Some(true)),
+            Some(ProtectedWindowOverlap)
+        );
+        assert_eq!(
+            classify_coverage_window(false, false, true, false, None),
+            Some(ProtectedWindowOverlap)
+        );
+        assert_eq!(
+            classify_coverage_window(false, false, true, false, Some(false)),
+            None
+        );
+        // Unprotected normal windows pass.
+        assert_eq!(
+            classify_coverage_window(false, false, false, false, Some(true)),
+            None
+        );
+        // Privacy-safe messages stay distinct and non-empty.
+        let messages = [
+            ProtectedFocus.message(),
+            UnverifiedHud.message(),
+            ProtectedWindowOverlap.message(),
+            EnumerationFailed.message(),
+        ];
+        for msg in messages {
+            assert!(!msg.is_empty());
+        }
+        assert!(ProtectedFocus.message().contains("Protected input field"));
+        assert!(UnverifiedHud.message().contains("Unverified DeskDive HUD"));
+        assert!(
+            ProtectedWindowOverlap
+                .message()
+                .contains("Protected content window")
+        );
+        assert!(
+            EnumerationFailed
+                .message()
+                .contains("Desktop window enumeration failed")
+        );
     }
 }

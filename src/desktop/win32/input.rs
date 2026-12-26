@@ -1,4 +1,9 @@
-use std::{cell::Cell, collections::VecDeque};
+#[cfg(not(windows))]
+use deskdive::desktop::PhysicalF8;
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+};
 use tokio::time::Instant;
 #[cfg(windows)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F8};
@@ -10,6 +15,50 @@ pub(crate) use native::*;
 
 const MARKER: usize = 0x4444_5645;
 const EVENT_CAPACITY: usize = 512;
+pub(crate) const TEXT_BREAK_BATCH: &str = "\0text-break";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BreakKey {
+    Shift,
+    Return,
+}
+
+// Each batch is consecutive downs followed by the corresponding ups in
+// reverse order. No ordinary Unicode odd-pair recovery applies to these.
+fn break_events(soft: bool) -> &'static [(BreakKey, bool)] {
+    use BreakKey::*;
+    if soft {
+        &[
+            (Shift, true),
+            (Return, true),
+            (Return, false),
+            (Shift, false),
+        ]
+    } else {
+        &[(Return, true), (Return, false)]
+    }
+}
+
+fn break_rollback(soft: bool, sent: usize) -> &'static [BreakKey] {
+    use BreakKey::*;
+    match (soft, sent) {
+        (true, 1 | 3) => &[Shift],
+        (true, 2) => &[Return, Shift],
+        (false, 1) => &[Return],
+        _ => &[],
+    }
+}
+
+// One SendInput batch per scalar, including both halves of a surrogate pair.
+fn unicode_pairs<T>(ch: char, inputs: &mut [T; 4], key: impl Fn(u16, bool) -> T) -> &[T] {
+    let mut written = 0;
+    for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
+        inputs[written] = key(unit, false);
+        inputs[written + 1] = key(unit, true);
+        written += 2;
+    }
+    &inputs[..written]
+}
 
 fn source(flags: u32, injected: u32, marker: usize) -> InputSource {
     if marker == MARKER {
@@ -40,38 +89,134 @@ fn mouse_sample(
 #[derive(Default)]
 struct KeyEdges {
     escape: [Cell<bool>; 3],
-    f8: [Cell<bool>; 3],
+    physical_f8: RefCell<PhysicalF8>,
+    injected_f8: [Cell<bool>; 2],
 }
 
 impl KeyEdges {
     fn decode(&self, vk: u32, flags: u32, marker: usize, at: Instant) -> Option<InputEvent> {
         let source = source(flags, LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED, marker);
         let pressed = flags & LLKHF_UP == 0;
-        let index = match source {
-            InputSource::Physical => 0,
-            InputSource::Synthetic => 1,
-            InputSource::ExternalInjected => 2,
-        };
-        // Only the two gestures need names or held state. Never collect typed text.
-        let (key, held) = if vk == u32::from(VK_ESCAPE) {
-            ("Escape", Some(&self.escape[index]))
-        } else if vk == u32::from(VK_F8) {
-            ("F8", Some(&self.f8[index]))
+        // WH_KEYBOARD_LL has no repeat bit. The physical latch rejects
+        // duplicate downs, independently of injected releases.
+        let kind = if vk == u32::from(VK_F8) && source == InputSource::Physical {
+            self.physical_f8.borrow_mut().edge(source, pressed, false)?
         } else {
-            ("Key", None)
+            let index = match source {
+                InputSource::Synthetic => 0,
+                InputSource::ExternalInjected => 1,
+                InputSource::Physical => 2,
+            };
+            let (key, held) = if vk == u32::from(VK_ESCAPE) {
+                ("Escape", Some(&self.escape[index]))
+            } else if vk == u32::from(VK_F8) {
+                ("F8", Some(&self.injected_f8[index]))
+            } else {
+                ("Key", None)
+            };
+            if held.is_some_and(|down| down.replace(pressed) == pressed) {
+                return None;
+            }
+            InputKind::Key {
+                key: key.into(),
+                pressed,
+            }
         };
-        if held.is_some_and(|down| down.replace(pressed) == pressed) {
-            return None;
-        }
         Some(InputEvent {
             source,
             at,
             server_time_ms: None,
-            kind: InputKind::Key {
-                key: key.into(),
-                pressed,
-            },
+            kind,
         })
+    }
+}
+
+/// Only the affirmative button participates in the release gesture. The HUD
+/// publishes its physical client rectangle after drawing and clears it on hide.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConfirmationHit {
+    pub window: usize,
+    pub presentation_id: u64,
+    pub button: Rect,
+    pub presented_at: Instant,
+    pub deadline: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct ButtonEdge {
+    source: InputSource,
+    pressed: bool,
+    window: usize,
+    client: (i32, i32),
+    time: u32,
+    at: Instant,
+}
+
+pub(crate) struct OverlayRelease {
+    pub presentation_id: u64,
+    pub pressed_at: Instant,
+    pub released_at: Instant,
+}
+
+#[derive(Default)]
+struct Confirmation {
+    hit: Option<ConfirmationHit>,
+    pressed_at: Option<Instant>,
+    release: Option<(ButtonEdge, OverlayRelease)>,
+}
+
+impl Confirmation {
+    fn display(&mut self, hit: Option<ConfirmationHit>) {
+        if self.hit != hit {
+            *self = Self {
+                hit,
+                ..Self::default()
+            };
+        }
+    }
+
+    // Return true for a down that must never reach the ordinary click queue.
+    fn record(&mut self, event: ButtonEdge) -> bool {
+        let press = self.pressed_at.take();
+        let Some(hit) = self.hit.filter(|hit| {
+            event.window != 0
+                && hit.window == event.window
+                && hit.button.contains(event.client.0, event.client.1)
+        }) else {
+            return false;
+        };
+        let eligible_at = hit.presented_at + std::time::Duration::from_millis(250);
+        if event.source == InputSource::Physical && (eligible_at..hit.deadline).contains(&event.at)
+        {
+            if event.pressed {
+                self.pressed_at = Some(event.at);
+            } else if let Some(pressed_at) = press.filter(|at| *at <= event.at) {
+                self.release = Some((
+                    event,
+                    OverlayRelease {
+                        presentation_id: hit.presentation_id,
+                        pressed_at,
+                        released_at: event.at,
+                    },
+                ));
+            }
+        }
+        event.pressed
+    }
+
+    fn take(
+        &mut self,
+        window: usize,
+        time: u32,
+        client: (i32, i32),
+        now: Instant,
+    ) -> Option<OverlayRelease> {
+        let (edge, _) = self.release.as_ref()?;
+        if (edge.window, edge.time, edge.client) != (window, time, client) {
+            return None;
+        }
+        let (_, release) = self.release.take()?;
+        (now < self.hit?.deadline).then_some(release)
     }
 }
 
@@ -81,7 +226,6 @@ pub(crate) struct ReviewScrollHit {
     pub window: usize,
     pub presentation_id: u64,
     pub viewport: Rect,
-    pub desktop_review: bool,
 }
 
 // The owner and HUD independently consume the same physical wheel sample.
@@ -125,10 +269,6 @@ impl ScrollOwners {
         {
             return false;
         }
-        // Both cards accept physical wheel hits. Only desktop review owns takeover.
-        if !hit.desktop_review {
-            return true;
-        }
         // The owner may leave samples unread outside Reviewing or after stream loss.
         if self.0.len() == EVENT_CAPACITY {
             self.0.pop_front();
@@ -167,12 +307,31 @@ mod native {
     use win32_plan::{
         absolute, is_extended_key,
         overlay_presses::{self, OverlayPress},
-        symbol_keys,
+        physical_button, symbol_keys,
     };
 
     // A later mouse-down must not overwrite an earlier Stop or Cancel
     // while the HUD thread is still waiting to dispatch its messages.
     static OVERLAY_PRESSES: Mutex<VecDeque<OverlayPress>> = Mutex::new(VecDeque::new());
+
+    static CONFIRMATION: std::sync::LazyLock<Mutex<Confirmation>> =
+        std::sync::LazyLock::new(Mutex::default);
+
+    pub(crate) fn set_confirmation_hit(hit: Option<ConfirmationHit>) {
+        CONFIRMATION.lock().unwrap().display(hit);
+    }
+
+    /// Called only for WM_LBUTTONUP. A posted message alone proves nothing.
+    pub(crate) fn take_overlay_release(hwnd: HWND, x: i32, y: i32) -> Option<OverlayRelease> {
+        if unsafe { InSendMessageEx(null()) } != ISMEX_NOSEND {
+            return None;
+        }
+        let time = unsafe { GetMessageTime() as u32 };
+        CONFIRMATION
+            .lock()
+            .unwrap()
+            .take(hwnd as usize, time, (x, y), Instant::now())
+    }
 
     static REVIEW_WHEELS: Mutex<VecDeque<ReviewWheel>> = Mutex::new(VecDeque::new());
 
@@ -201,6 +360,16 @@ mod native {
     }
 
     pub(crate) fn take_overlay_press(hwnd: HWND, x: i32, y: i32) -> Option<Instant> {
+        // A queued down (or a failed hook coordinate conversion) must not
+        // bypass the up-only route on the currently presented button.
+        if CONFIRMATION
+            .lock()
+            .unwrap()
+            .hit
+            .is_some_and(|hit| hit.window == hwnd as usize && hit.button.contains(x, y))
+        {
+            return None;
+        }
         let mut point = POINT { x, y };
         unsafe {
             if InSendMessageEx(null()) != ISMEX_NOSEND
@@ -313,8 +482,12 @@ mod native {
         )
     }
 
+    pub(crate) fn buttons_swapped() -> bool {
+        unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
+    }
+
     pub(crate) fn button(button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
-        let flags = match (button, pressed) {
+        let flags = match (physical_button(button, buttons_swapped()), pressed) {
             (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
             (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
             (MouseButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
@@ -399,11 +572,91 @@ mod native {
     // One driver "key" may include layout-dependent modifiers. Keep the exact
     // strokes until release, even if focus or keyboard layout changes mid-chord.
     #[derive(Default)]
-    pub(crate) struct Keys(win32_plan::Keys<Stroke>);
+    pub(crate) struct Keys(PressedKeys<Stroke>);
 
     impl Keys {
         pub(crate) fn held(&self, key: &str) -> bool {
             self.0.held(key)
+        }
+
+        pub(crate) fn text_soft_break(
+            &mut self,
+            edge: &Action<'_, Win32Desktop>,
+            checked: Instant,
+        ) -> Result<(), DesktopError> {
+            self.text_break(true, edge, checked)
+        }
+
+        pub(crate) fn text_return(
+            &mut self,
+            edge: &Action<'_, Win32Desktop>,
+            checked: Instant,
+        ) -> Result<(), DesktopError> {
+            self.text_break(false, edge, checked)
+        }
+
+        fn text_break(
+            &mut self,
+            soft: bool,
+            edge: &Action<'_, Win32Desktop>,
+            checked: Instant,
+        ) -> Result<(), DesktopError> {
+            let refused = DesktopError::Preflight(RefusalCode::InputUnavailable);
+            let vk = |key| match key {
+                BreakKey::Shift => VK_SHIFT,
+                BreakKey::Return => VK_RETURN,
+            };
+            if self.0.strokes().next().is_some()
+                || [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_SHIFT, VK_RETURN]
+                    .into_iter()
+                    .any(|key| unsafe { GetAsyncKeyState(key.into()) < 0 })
+            {
+                return Err(refused);
+            }
+            let events = break_events(soft);
+            let mut inputs = [INPUT::default(); 4];
+            for (input, &(key, down)) in inputs.iter_mut().zip(events) {
+                *input = keyboard(vk(key), 0, if down { 0 } else { KEYEVENTF_KEYUP });
+            }
+            // Hold the driver key lock from reservation through compensation.
+            // Failed compensating ups remain in the same synthetic key ledger.
+            let downs = events
+                .iter()
+                .take_while(|(_, down)| *down)
+                .map(|(key, _)| Stroke {
+                    vk: vk(*key),
+                    scan: 0,
+                });
+            self.0.reserve(TEXT_BREAK_BATCH, downs);
+            let ready = edge.check().and_then(|()| {
+                (checked.elapsed() <= std::time::Duration::from_millis(8))
+                    .then_some(())
+                    .ok_or(DesktopError::Preflight(RefusalCode::PreflightUnavailable))
+            });
+            let sent = if ready.is_ok() {
+                unsafe {
+                    SendInput(
+                        events.len() as u32,
+                        inputs.as_ptr(),
+                        size_of::<INPUT>() as i32,
+                    ) as usize
+                }
+            } else {
+                0
+            };
+            if sent > 0 {
+                edge.dispatched();
+            }
+            let rollback = break_rollback(soft, sent);
+            self.0.release(TEXT_BREAK_BATCH, |stroke| {
+                if rollback.iter().any(|key| vk(*key) == stroke.vk) {
+                    stroke.send(false)
+                } else {
+                    Ok(())
+                }
+            })?;
+            ready?;
+            (sent == events.len()).then_some(()).ok_or(refused)
         }
 
         fn resolve(&self, key: &str, layout: HKL) -> Option<Vec<u16>> {
@@ -429,18 +682,21 @@ mod native {
         }
 
         pub(crate) fn set(&mut self, key: &str, pressed: bool) -> Result<(), DesktopError> {
-            let invalid = || DesktopError::InvalidInput(key.to_owned());
             if !pressed {
-                if !self.held(key) {
-                    return Err(invalid());
-                }
+                // A priority release may already have consumed every stroke
+                // while the original down was returning to DesktopCore.
                 return self.0.release(key, |stroke| stroke.send(false));
+            }
+            if key == TEXT_BREAK_BATCH {
+                return Err(DesktopError::InvalidInput(key.to_owned()));
             }
             let layout = unsafe {
                 let thread = GetWindowThreadProcessId(GetForegroundWindow(), null_mut());
                 GetKeyboardLayout(thread)
             };
-            let keys = self.resolve(key, layout).ok_or_else(invalid)?;
+            let keys = self
+                .resolve(key, layout)
+                .ok_or_else(|| DesktopError::InvalidInput(key.to_owned()))?;
             let strokes = keys.into_iter().map(|vk| Stroke {
                 vk,
                 scan: unsafe { MapVirtualKeyExW(vk.into(), MAPVK_VK_TO_VSC_EX, layout) },
@@ -450,17 +706,15 @@ mod native {
     }
 
     pub(crate) fn type_char(ch: char) -> Result<(), DesktopError> {
-        send(unicode_pairs(ch, &mut [INPUT::default(); 4]))
+        send(unicode_pairs(ch, &mut [INPUT::default(); 4], unicode_key))
     }
 
-    fn unicode_pairs(ch: char, inputs: &mut [INPUT; 4]) -> &[INPUT] {
-        let mut written = 0;
-        for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
-            inputs[written] = keyboard(0, unit, KEYEVENTF_UNICODE);
-            inputs[written + 1] = keyboard(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
-            written += 2;
-        }
-        &inputs[..written]
+    fn unicode_key(unit: u16, up: bool) -> INPUT {
+        keyboard(
+            0,
+            unit,
+            KEYEVENTF_UNICODE | if up { KEYEVENTF_KEYUP } else { 0 },
+        )
     }
 
     struct Watch {
@@ -536,7 +790,28 @@ mod native {
                         .map(|_pixels| unsafe { WindowFromPoint(event.pt) })
                         .unwrap_or(null_mut());
                     let on_overlay = unsafe { !GetPropW(window, PILL_PROPERTY).is_null() };
-                    if message == WM_LBUTTONDOWN && on_overlay && origin == InputSource::Physical {
+                    let affirmative = if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP) {
+                        let mut client = event.pt;
+                        let valid = on_overlay
+                            && PhysicalPixels::enter().is_ok_and(|_pixels| unsafe {
+                                ScreenToClient(window, &mut client) != 0
+                            });
+                        CONFIRMATION.lock().unwrap().record(ButtonEdge {
+                            source: origin,
+                            pressed: message == WM_LBUTTONDOWN,
+                            window: if valid { window as usize } else { 0 },
+                            client: (client.x, client.y),
+                            time: event.time,
+                            at,
+                        })
+                    } else {
+                        false
+                    };
+                    if message == WM_LBUTTONDOWN
+                        && on_overlay
+                        && !affirmative
+                        && origin == InputSource::Physical
+                    {
                         overlay_presses::record(
                             &mut OVERLAY_PRESSES.lock().unwrap(),
                             OverlayPress {
@@ -703,10 +978,22 @@ mod native {
         use super::*;
 
         #[test]
+        fn a_late_compensating_release_never_resolves_or_replays_a_key() {
+            let mut keys = Keys::default();
+            keys.set("already released", false).unwrap();
+            assert!(!keys.held("already released"));
+            keys.set(TEXT_BREAK_BATCH, false).unwrap();
+            assert!(matches!(
+                keys.set(TEXT_BREAK_BATCH, true),
+                Err(DesktopError::InvalidInput(_))
+            ));
+        }
+
+        #[test]
         fn unicode_pairs_release_each_tagged_utf16_unit() {
             for ch in ['A', '字', '🌊'] {
                 let mut buffer = [INPUT::default(); 4];
-                let inputs = unicode_pairs(ch, &mut buffer);
+                let inputs = unicode_pairs(ch, &mut buffer, unicode_key);
                 assert_eq!(inputs.len(), ch.len_utf16() * 2);
                 for (pair, unit) in inputs
                     .as_chunks::<2>()
@@ -757,6 +1044,102 @@ mod native {
             assert!(!is_extended_key(VK_SPACE, 0x0039));
         }
 
+        #[tokio::test]
+        #[ignore = "requires an interactive Windows desktop and briefly swaps the mouse buttons"]
+        async fn clicks_and_pointer_state_follow_the_primary_button_setting() {
+            use futures::StreamExt;
+
+            struct Restore {
+                swapped: bool,
+                hwnd: HWND,
+            }
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    for held in [MouseButton::Left, MouseButton::Right] {
+                        let _ = button(held, false);
+                    }
+                    unsafe {
+                        SwapMouseButton(self.swapped.into());
+                        DestroyWindow(self.hwnd);
+                    }
+                }
+            }
+            // The hook runs before Windows updates the asynchronous button state.
+            async fn settles(desktop: &Win32Desktop, expected: (bool, bool)) -> bool {
+                for _ in 0..100 {
+                    let (.., left, right) = desktop.pointer().unwrap().unwrap();
+                    if (left, right) == expected {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                false
+            }
+
+            let desktop = Win32Desktop::new().unwrap();
+            let (x, y, ..) = desktop.pointer().unwrap().unwrap();
+            // Catch the clicks in a private window instead of the user's desktop.
+            let hwnd = {
+                let _pixels = PhysicalPixels::enter().unwrap();
+                unsafe {
+                    CreateWindowExW(
+                        WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                        w!("BUTTON"),
+                        null(),
+                        WS_POPUP | WS_VISIBLE,
+                        x - 40,
+                        y - 40,
+                        80,
+                        80,
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                        null(),
+                    )
+                }
+            };
+            let _restore = Restore {
+                swapped: buttons_swapped(),
+                hwnd,
+            };
+            assert!(!hwnd.is_null());
+            let mut events = desktop.input_events();
+            for swapped in [false, true] {
+                unsafe { SwapMouseButton(swapped.into()) };
+                for expected in [MouseButton::Left, MouseButton::Right] {
+                    for pressed in [true, false] {
+                        desktop.button(expected, pressed).unwrap();
+                        let seen = loop {
+                            let event = tokio::time::timeout(
+                                std::time::Duration::from_secs(2),
+                                events.next(),
+                            )
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .unwrap();
+                            if let InputKind::Button {
+                                button, pressed, ..
+                            } = event.kind
+                                && event.source == InputSource::Synthetic
+                            {
+                                break (button, pressed);
+                            }
+                        };
+                        assert_eq!(seen, (expected, pressed), "swapped={swapped}");
+                        let state = (
+                            pressed && expected == MouseButton::Left,
+                            pressed && expected == MouseButton::Right,
+                        );
+                        assert!(
+                            settles(&desktop, state).await,
+                            "{expected:?} pressed={pressed} swapped={swapped}"
+                        );
+                    }
+                }
+            }
+        }
+
         #[test]
         fn held_escape_is_one_tap_until_physical_release() {
             let (tx, mut rx) = broadcast::channel(8);
@@ -789,6 +1172,178 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_text_break_rollback_retries_only_the_stuck_key_up() {
+        #[cfg(not(windows))]
+        use crate::plan_contract::Keys as PressedKeys;
+        use BreakKey::*;
+
+        let mut keys = PressedKeys::default();
+        for (soft, sent, stuck) in [(true, 2, Shift), (false, 1, Return)] {
+            let downs = break_events(soft)
+                .iter()
+                .take_while(|(_, down)| *down)
+                .map(|(key, _)| *key as u8);
+            keys.reserve(TEXT_BREAK_BATCH, downs);
+            let rollback = break_rollback(soft, sent);
+            let result = keys.release(TEXT_BREAK_BATCH, |stroke| {
+                if rollback.contains(&stuck) && stroke == stuck as u8 {
+                    Err("key up failed")
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(result.is_err());
+            assert!(keys.held(TEXT_BREAK_BATCH));
+            let mut retried = Vec::new();
+            keys.release(TEXT_BREAK_BATCH, |stroke| {
+                retried.push(stroke);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            assert_eq!(retried, [stuck as u8]);
+            assert!(!keys.held(TEXT_BREAK_BATCH));
+        }
+    }
+
+    #[test]
+    fn a_short_break_batch_only_releases_the_landed_downs_in_reverse_order() {
+        use BreakKey::*;
+        assert_eq!(
+            break_events(true),
+            &[
+                (Shift, true),
+                (Return, true),
+                (Return, false),
+                (Shift, false)
+            ]
+        );
+        assert_eq!(break_events(false), &[(Return, true), (Return, false)]);
+        for (sent, expected) in [
+            (0, &[][..]),
+            (1, &[Shift]),
+            (2, &[Return, Shift]),
+            (3, &[Shift]),
+            (4, &[]),
+        ] {
+            assert_eq!(break_rollback(true, sent), expected);
+        }
+        assert_eq!(break_rollback(false, 0), &[]);
+        assert_eq!(break_rollback(false, 1), &[Return]);
+        assert_eq!(break_rollback(false, 2), &[]);
+    }
+
+    #[test]
+    fn only_an_eligible_physical_pair_on_one_live_button_can_confirm() {
+        use InputSource::{ExternalInjected, Physical, Synthetic};
+        use std::time::Duration;
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let hit = ConfirmationHit {
+            window: 70,
+            presentation_id: 33,
+            button: Rect {
+                x: 10,
+                y: 20,
+                width: 30,
+                height: 40,
+            },
+            presented_at: now,
+            deadline: at(900),
+        };
+        let mut gesture = Confirmation::default();
+        gesture.display(Some(hit));
+        let edge = |source, pressed, ms| ButtonEdge {
+            source,
+            pressed,
+            window: 70,
+            client: (15, 25),
+            time: ms as u32,
+            at: at(ms),
+        };
+        let down = edge(Physical, true, 250);
+        let up = edge(Physical, false, 420);
+        assert!(
+            !gesture.record(ButtonEdge {
+                client: (5, 5),
+                ..down
+            }),
+            "Stop/Cancel stay on down"
+        );
+        assert!(gesture.record(down));
+        assert!(gesture.take(70, 250, (15, 25), at(251)).is_none());
+        gesture.record(up);
+        assert!(gesture.take(71, 420, (15, 25), at(421)).is_none());
+        assert!(gesture.take(70, 419, (15, 25), at(421)).is_none());
+        assert!(gesture.take(70, 420, (16, 25), at(421)).is_none());
+        let verified = gesture.take(70, 420, (15, 25), at(421)).unwrap();
+        assert_eq!(verified.presentation_id, 33);
+        assert_eq!(verified.pressed_at, at(250));
+        assert_eq!(verified.released_at, at(420));
+        assert!(gesture.take(70, 420, (15, 25), at(421)).is_none());
+        gesture.record(down);
+        gesture.record(up);
+        assert!(gesture.take(70, 420, (15, 25), at(900)).is_none());
+        for (press, release) in [
+            (edge(Physical, true, 249), up),
+            (edge(Synthetic, true, 300), up),
+            (down, edge(ExternalInjected, false, 420)),
+            (down, ButtonEdge { window: 71, ..up }),
+            (
+                down,
+                ButtonEdge {
+                    client: (5, 5),
+                    ..up
+                },
+            ),
+            (down, edge(Physical, false, 900)),
+        ] {
+            gesture.record(press);
+            gesture.record(release);
+            gesture.record(up);
+            assert!(gesture.take(70, 420, (15, 25), at(500)).is_none());
+        }
+        for replacement in [
+            None,
+            Some(ConfirmationHit {
+                presentation_id: 34,
+                ..hit
+            }),
+        ] {
+            gesture.display(Some(hit));
+            gesture.record(down);
+            gesture.display(replacement);
+            gesture.record(up);
+            assert!(gesture.take(70, 420, (15, 25), at(430)).is_none());
+            gesture.display(Some(hit));
+            gesture.record(down);
+            gesture.record(up);
+            gesture.display(replacement);
+            assert!(gesture.take(70, 420, (15, 25), at(430)).is_none());
+        }
+    }
+
+    #[test]
+    fn unicode_batches_keep_surrogates_and_their_releases_together() {
+        let batches: Vec<_> = "A🌊字"
+            .chars()
+            .map(|ch| unicode_pairs(ch, &mut [(0, false); 4], |unit, up| (unit, up)).to_vec())
+            .collect();
+        assert_eq!(
+            batches,
+            [
+                vec![(65, false), (65, true)],
+                vec![
+                    (0xd83c, false),
+                    (0xd83c, true),
+                    (0xdf0a, false),
+                    (0xdf0a, true)
+                ],
+                vec![(0x5b57, false), (0x5b57, true)],
+            ]
+        );
+    }
 
     #[test]
     fn own_marker_precedes_foreign_mouse_and_keyboard_injection_flags() {
@@ -898,7 +1453,6 @@ mod tests {
         ReviewScrollHit {
             window: 12,
             presentation_id: 91,
-            desktop_review: true,
             // A 280 x 94 detail area at 150%, already in physical client pixels.
             viewport: Rect {
                 x: 27,
@@ -910,11 +1464,8 @@ mod tests {
     }
 
     #[test]
-    fn acp_wheel_reaches_the_card_without_exempting_desktop_takeover() {
-        let hit = ReviewScrollHit {
-            desktop_review: false,
-            ..scrollable_card()
-        };
+    fn review_wheel_is_owned_once_by_the_displayed_desktop_card() {
+        let hit = scrollable_card();
         let event = InputEvent {
             source: InputSource::Physical,
             at: Instant::now(),
@@ -932,6 +1483,7 @@ mod tests {
         };
         let mut queue = VecDeque::from([wheel()]);
         assert!(wheel().take(&mut queue, hit.window, point));
+        assert_eq!(owners.take(&event, Some(hit)), Some(hit.presentation_id));
         assert_eq!(owners.take(&event, Some(hit)), None);
     }
 

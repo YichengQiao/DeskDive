@@ -1,4 +1,5 @@
 //! Four console views. All desktop authority remains with the local host.
+mod foreground;
 mod models;
 mod run;
 mod setup;
@@ -11,8 +12,7 @@ use crate::{
     },
     control::{ActionPacing, ExecutionMode, PauseCause, SessionState},
     daemon::{
-        DaemonIpc, DaemonStatus, IpcRequest, IpcResponse, JobRef, RuntimeSettings,
-        RuntimeSettingsPatch, UplinkCapabilities,
+        DaemonIpc, DaemonStatus, IpcRequest, IpcResponse, RuntimeSettings, RuntimeSettingsPatch,
     },
     diagnostics::HudSelfCheck,
     i18n::{I18nCatalog, Locale, MsgKey as K},
@@ -34,6 +34,8 @@ use ratatui::{
     widgets::Paragraph,
 };
 pub use run::{Action, run, run_with_session};
+#[doc(hidden)]
+pub use run::{PendingPaste, read_clipboard};
 pub use setup::{Preset, Step, Wizard, WizardAction, detect_config};
 use std::{
     cell::Cell,
@@ -87,13 +89,17 @@ fn region_key(r: QwenRegion) -> K {
 fn state_key(state: SessionState) -> K {
     match state {
         SessionState::Ready => K::StatusReady,
-        SessionState::Paused => K::StatusPaused,
+        SessionState::Paused => K::StatusPausedShort,
         SessionState::Listening => K::StatusListening,
         SessionState::Running => K::StatusRunning,
         SessionState::Editing => K::StatusEditing,
         SessionState::Reviewing => K::StatusReviewing,
         SessionState::Terminated => K::StatusStopped,
     }
+}
+/// Stop ends the session, not the daemon, so Resume must stay reachable.
+fn resumable(state: SessionState) -> bool {
+    matches!(state, SessionState::Paused | SessionState::Terminated)
 }
 fn index<T: PartialEq>(values: &[T], current: &T) -> usize {
     values.iter().position(|v| v == current).unwrap_or_default()
@@ -242,6 +248,19 @@ impl Ui {
         }
         style
     }
+}
+
+fn paste_line(text: &str) -> Option<&str> {
+    // Strip just one line ending. Any remaining separator rejects the entire paste.
+    let line = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix(['\r', '\n']))
+        .unwrap_or(text);
+    let control = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    (!line.is_empty() && !line.contains(control)).then_some(line)
 }
 
 // Byte offsets are always extended grapheme boundaries, even after an IME
@@ -654,35 +673,6 @@ enum SystemPage {
     Diagnostics,
 }
 
-// The daemon owns one active external job. Keep the cursor, text entry and
-// delivery acknowledgement scoped to its identity, shared by both views.
-struct UplinkJob {
-    name: String,
-    job_ref: JobRef,
-    capabilities: UplinkCapabilities,
-    cursor: u64,
-    latest: Option<String>,
-    draft: Option<Editor>,
-    sending: bool,
-}
-
-impl UplinkJob {
-    fn render(&self, body: &mut Rows, ui: Ui) {
-        if self.capabilities.progress {
-            let value = ui.safe(self.latest.as_deref().unwrap_or("..."));
-            let label = ui.text(K::UplinkProgress);
-            let room = body.width.saturating_sub(label.width() + 2);
-            body.push(format!("{label}  {}", ui.one_line(&value, room)));
-        }
-        if let Some(draft) = &self.draft {
-            body.field(true, ui.text(K::UplinkSteer), "", Some(draft), false, ui);
-            body.focus = Some(body.lines.len() - 1);
-        } else if self.capabilities.steer {
-            let key = if self.sending { "..." } else { "Enter" };
-            body.push(format!("[{key}] {}", ui.text(K::UplinkSteer)));
-        }
-    }
-}
 #[derive(Default)]
 struct System {
     page: SystemPage,
@@ -758,7 +748,8 @@ pub struct Console {
     pub history: Vec<HistoryRecord>,
     pub skins: Vec<SkinId>,
     pub notice: Option<K>,
-    uplink: Option<UplinkJob>,
+    handoff_stop_failed: bool,
+    prompt: foreground::LivePrompt,
     models: models::Models,
     activity: Activity,
     system: System,
@@ -820,7 +811,7 @@ impl Console {
                 self.live(&mut page);
                 base
             }
-            Tab::Models => self.models.render(&mut page, base, self.uplink.as_ref()),
+            Tab::Models => self.models.render(&mut page, base),
             Tab::Activity => self.activity(&mut page, base),
             Tab::System => self.system(&mut page, base),
         };
@@ -834,9 +825,7 @@ impl Console {
             }
             page.notice.push_str(page.ui.text(message));
         }
-        if self.uplink.as_ref().is_some_and(|job| job.draft.is_some()) {
-            page.hints = EDIT_KEYS.to_vec();
-        } else if self.root() {
+        if self.root() {
             page.hints
                 .extend([("Tab", K::TuiNextView), ("q", K::TuiClose)])
         }
@@ -844,7 +833,7 @@ impl Console {
     }
     fn root(&self) -> bool {
         match self.tab {
-            Tab::Live => self.system.picker.is_none(),
+            Tab::Live => self.system.picker.is_none() && !self.prompt.modal(),
             Tab::Models => self.models.root(),
             Tab::Activity => !self.activity.detail,
             Tab::System => {
@@ -868,10 +857,15 @@ impl Console {
                 if !ui.plain() && matches!(ui.display.palette, Palette::Dark) {
                     style = style.fg(Color::Rgb(255, 211, 148));
                 }
-                let label = if t(K::StatusPaused).width() + 3 <= body.width {
-                    t(K::StatusPaused)
+                let (full, short) = match (status.session.pause_cause, status.session.error_pause) {
+                    (None, true) => (K::StatusPausedError, K::StatusPausedErrorShort),
+                    (None, false) => (K::StatusPausedShort, K::StatusPausedShort),
+                    _ => (K::StatusPaused, K::StatusPausedShort),
+                };
+                let label = if t(full).width() + 3 <= body.width {
+                    t(full)
                 } else {
-                    t(K::StatusPausedShort)
+                    t(short)
                 };
                 body.lines.push(Line::styled(format!("|| {label}"), style));
                 if let Some(cause) = status.session.pause_cause
@@ -882,17 +876,36 @@ impl Console {
             } else {
                 body.heading(t(state_key(status.session.state)));
             }
-            let mut jobs = t(K::PanelJobs).replace("{count}", &status.active_jobs.to_string());
-            if let Some(job) = &self.uplink {
-                jobs.push_str("   ");
-                jobs.push_str(&ui.safe(&job.name));
-            }
-            body.push(jobs);
-            if status.permission_pending {
-                body.push(t(K::CardAgentPerm))
-            }
-            if let Some(job) = &self.uplink {
-                job.render(body, ui);
+            if let Some(details) = &status.session.supervision {
+                for key in details.messages() {
+                    if self.handoff_stop_failed && key == K::HandoffPendingNotice {
+                        if self.notice != Some(K::HandoffStopFailedNotice) {
+                            body.push(t(K::HandoffStopFailedNotice));
+                        }
+                    } else if key == K::ReviewUnknownFocus {
+                        // Only the trusted review card receives the application name.
+                        let app = format!("[{}]", t(K::DoctorDetailUnavailable));
+                        body.push(t(key).replace("{application}", &app));
+                    } else {
+                        body.push(t(key));
+                    }
+                }
+                if details.companion.enabled {
+                    for (name, enabled) in [
+                        ("allow_prompts", details.companion.allow_prompts),
+                        ("voice_gate", details.companion.voice_gate),
+                        ("allow_pointer_hint", details.companion.allow_pointer_hint),
+                    ] {
+                        body.push(format!(
+                            "{name}  {}",
+                            t(if enabled {
+                                K::CliLabelYes
+                            } else {
+                                K::CliLabelNo
+                            })
+                        ));
+                    }
+                }
             }
             body.blank();
             body.push(format!(
@@ -905,6 +918,8 @@ impl Console {
                         .unwrap_or(t(K::PanelRouteNone))
                 )
             ));
+            self.foreground_view(page, status);
+            let body = &mut page.body;
             body.push(t(if s.muted {
                 K::PanelMicOff
             } else {
@@ -927,7 +942,7 @@ impl Console {
             }
             body.blank();
             for (k, label) in [
-                if paused {
+                if resumable(status.session.state) {
                     ("r", K::BtnResume)
                 } else {
                     ("p", K::BtnPause)
@@ -993,6 +1008,7 @@ impl Console {
             body.heading(t(K::LiveSavedRoute));
             self.models.saved_route(ui, body);
         }
+        let body = &mut page.body;
         body.blank();
         body.heading(t(K::LiveLastRun));
         body.push(if self.activity.history_error {

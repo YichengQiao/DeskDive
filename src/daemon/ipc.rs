@@ -9,9 +9,9 @@ use tokio::{
 use uuid::Uuid;
 
 use super::{
-    DaemonServer, DaemonStatus, GrantOwner, InstanceMetadata, JobRef, PromptReceipt,
-    RuntimeSettings, RuntimeSettingsPatch, SteerReceipt, UplinkInfo, UplinkProgressPage,
+    DaemonServer, DaemonStatus, GrantOwner, InstanceMetadata, RuntimeSettings, RuntimeSettingsPatch,
 };
+pub(crate) mod image;
 #[cfg(unix)]
 #[path = "ipc/unix.rs"]
 mod transport;
@@ -23,6 +23,9 @@ use crate::{
     control::{Envelope, SessionResetOutcome, Update},
     desktop::{CaptureRequest, MonitorInfo, PointerState, Rect, WindowInfo},
 };
+pub(crate) use transport::Listener;
+#[cfg(unix)]
+pub(crate) use transport::resolve_endpoint;
 
 pub const IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -31,18 +34,102 @@ pub const IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct IpcWireRequest {
     pub protocol_version: u32,
     pub request: IpcRequest,
+    /// Only after StatusCurrent on this listener. Older v2 peers reject
+    /// unknown keys, including keys whose value is nil.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jpeg_bin_v1: Option<Uuid>,
+}
+
+/// Available only when StatusCurrent advertises shell_v1.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ShellRequest {
+    /// An empty profile selects the local Brain. Configured IDs are never empty.
+    Select {
+        profile: String,
+    },
+    Start {
+        request_id: Uuid,
+        prompt: String,
+    },
+    Read {
+        request_id: Uuid,
+    },
+    Cancel {
+        request_id: Uuid,
+    },
+    NewSession,
+}
+
+impl std::fmt::Debug for ShellRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Select { .. } => "Select",
+            Self::Start { .. } => "Start",
+            Self::Read { .. } => "Read",
+            Self::Cancel { .. } => "Cancel",
+            Self::NewSession => "NewSession",
+        })
+    }
+}
+
+// Decode only the operation name of a retired v2 request. Its payload is inert.
+fn retired_request(bytes: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Wire<'a> {
+        protocol_version: u32,
+        #[serde(borrow)]
+        request: Operation<'a>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Operation<'a> {
+        Unit(&'a str),
+        Tagged(std::collections::BTreeMap<&'a str, serde::de::IgnoredAny>),
+    }
+
+    let Ok(wire) = rmp_serde::from_slice::<Wire>(bytes) else {
+        return false;
+    };
+    if wire.protocol_version != crate::host::IPC_PROTOCOL_VERSION {
+        return false;
+    }
+    let name = match wire.request {
+        Operation::Unit(name) => name,
+        Operation::Tagged(map) if map.len() == 1 => map.into_keys().next().unwrap(),
+        _ => return false,
+    };
+    matches!(
+        name,
+        "uplink_list" | "uplink_prompt" | "uplink_cancel" | "uplink_steer" | "uplink_progress"
+    ) || name.starts_with("agent_permission")
 }
 
 /// Closed request set. Approvals and credential access stay local.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum IpcRequest {
+    ReadSessionEvents {
+        #[serde(default, with = "crate::decimal")]
+        after: u64,
+    },
     /// Original v2 wire request, restricted to the six legacy locales.
     Status,
     /// Keep the daemon's configured locale when the peer supports it.
     StatusCurrent,
+    Shell(ShellRequest),
+    StopBound {
+        nonce: Uuid,
+        client: crate::host::ClientId,
+    },
     Prompt {
         text: String,
+    },
+    PromptWithReport {
+        text: String,
+        nonce: Uuid,
     },
     Observe(CaptureRequest),
     ObserveRoi {
@@ -94,40 +181,95 @@ pub enum IpcRequest {
         index: usize,
     },
     MemoryReload,
-    UplinkList,
-    UplinkPrompt {
-        name: String,
-        text: String,
-    },
-    UplinkCancel {
-        job_ref: JobRef,
-    },
-    UplinkSteer {
-        job_ref: JobRef,
-        text: String,
-    },
-    UplinkProgress {
-        job_ref: JobRef,
-        after_seq: u64,
-        #[serde(default)]
-        limit: Option<usize>,
-    },
     RecordStart,
     RecordStop,
     RecordStatus,
     Shutdown,
+    External(super::ExternalIpcRequest),
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+impl IpcRequest {
+    pub(crate) fn may_return_image(&self) -> bool {
+        use crate::host::ExternalRequest;
+        matches!(
+            self,
+            Self::Observe(_)
+                | Self::ObserveRoi { .. }
+                | Self::ObserveSince { .. }
+                | Self::SubmitWithOptions { .. }
+                | Self::External(super::ExternalIpcRequest {
+                    request: ExternalRequest::Observe {
+                        include_image: true,
+                        ..
+                    } | ExternalRequest::Crop { .. }
+                        | ExternalRequest::Act { .. }
+                        | ExternalRequest::LegacySubmit { .. }
+                        | ExternalRequest::GetResult { .. },
+                    ..
+                })
+        )
+    }
+}
+
+impl std::fmt::Debug for IpcRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ReadSessionEvents { .. } => "IpcRequest::ReadSessionEvents",
+            Self::Status { .. } => "IpcRequest::Status",
+            Self::StatusCurrent { .. } => "IpcRequest::StatusCurrent",
+            Self::Shell(_) => "IpcRequest::Shell",
+            Self::StopBound { .. } => "IpcRequest::StopBound",
+            Self::PromptWithReport { .. } => "IpcRequest::PromptWithReport",
+            Self::Prompt { .. } => "IpcRequest::Prompt",
+            Self::Observe { .. } => "IpcRequest::Observe",
+            Self::ObserveRoi { .. } => "IpcRequest::ObserveRoi",
+            Self::ObserveSince { .. } => "IpcRequest::ObserveSince",
+            Self::Submit { .. } => "IpcRequest::Submit",
+            Self::SubmitCapabilities { .. } => "IpcRequest::SubmitCapabilities",
+            Self::SubmitWithOptions { .. } => "IpcRequest::SubmitWithOptions",
+            Self::Pause { .. } => "IpcRequest::Pause",
+            Self::Resume { .. } => "IpcRequest::Resume",
+            Self::Stop { .. } => "IpcRequest::Stop",
+            Self::ResetSession { .. } => "IpcRequest::ResetSession",
+            Self::UpdateSettings { .. } => "IpcRequest::UpdateSettings",
+            Self::ReplayHistory { .. } => "IpcRequest::ReplayHistory",
+            Self::MemoryRead { .. } => "IpcRequest::MemoryRead",
+            Self::MemoryAppend { .. } => "IpcRequest::MemoryAppend",
+            Self::MemoryForget { .. } => "IpcRequest::MemoryForget",
+            Self::MemoryReload { .. } => "IpcRequest::MemoryReload",
+            Self::RecordStart { .. } => "IpcRequest::RecordStart",
+            Self::RecordStop { .. } => "IpcRequest::RecordStop",
+            Self::RecordStatus { .. } => "IpcRequest::RecordStatus",
+            Self::Shutdown { .. } => "IpcRequest::Shutdown",
+            Self::External { .. } => "IpcRequest::External",
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum IpcResponse {
+    SessionEvents(Vec<crate::session_events::SessionEvent>),
     Status(DaemonStatus),
+    Shell {
+        outcome: Option<crate::control::CommandOutcome>,
+        text: Option<String>,
+        error: Option<String>,
+    },
     Accepted,
     CommandOutcome(crate::control::CommandOutcome),
+    PromptReport {
+        outcome: crate::control::CommandOutcome,
+        failure: Option<crate::control::FailureDetail>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
     Submitted(crate::host::SubmissionOutcome),
     SubmitCapabilities {
         options: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        desktop_post_v1: bool,
     },
     SubmittedWithOptions(crate::host::SubmitReply),
     Planned {
@@ -142,6 +284,7 @@ pub enum IpcResponse {
     Observation {
         observation_id: u64,
         bounds: Rect,
+        #[serde(with = "image")]
         image: Vec<u8>,
         #[serde(default)]
         monitors: Vec<MonitorInfo>,
@@ -168,19 +311,54 @@ pub enum IpcResponse {
         revision: MemoryRevision,
         entries: Vec<String>,
     },
-    Uplinks(Vec<UplinkInfo>),
-    Prompted(PromptReceipt),
-    Steered(SteerReceipt),
-    UplinkProgress(UplinkProgressPage),
     Recording(crate::recording::RecordingStatus),
     Error {
         code: String,
         message: String,
     },
+    External(crate::host::ExternalReply),
+}
+
+impl std::fmt::Debug for IpcResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SessionEvents { .. } => "IpcResponse::SessionEvents",
+            Self::Status { .. } => "IpcResponse::Status",
+            Self::Shell { .. } => "IpcResponse::Shell",
+            Self::Accepted { .. } => "IpcResponse::Accepted",
+            Self::PromptReport { .. } => "IpcResponse::PromptReport",
+            Self::CommandOutcome { .. } => "IpcResponse::CommandOutcome",
+            Self::Submitted { .. } => "IpcResponse::Submitted",
+            Self::SubmitCapabilities { .. } => "IpcResponse::SubmitCapabilities",
+            Self::SubmittedWithOptions { .. } => "IpcResponse::SubmittedWithOptions",
+            Self::Planned { .. } => "IpcResponse::Planned",
+            Self::Busy { .. } => "IpcResponse::Busy",
+            Self::Observation { .. } => "IpcResponse::Observation",
+            Self::ObservationUnchanged { .. } => "IpcResponse::ObservationUnchanged",
+            Self::Settings { .. } => "IpcResponse::Settings",
+            Self::Reset { .. } => "IpcResponse::Reset",
+            Self::Memory { .. } => "IpcResponse::Memory",
+            Self::Recording { .. } => "IpcResponse::Recording",
+            Self::Error { .. } => "IpcResponse::Error",
+            Self::External { .. } => "IpcResponse::External",
+        })
+    }
 }
 
 pub trait DaemonIpc: Send + Sync {
+    fn endpoint(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     fn request(&self, request: IpcRequest) -> BoxFuture<'_, io::Result<IpcResponse>>;
+
+    fn request_with_jpeg_bin_v1(
+        &self,
+        request: IpcRequest,
+        _nonce: Option<Uuid>,
+    ) -> BoxFuture<'_, io::Result<IpcResponse>> {
+        self.request(request)
+    }
 
     fn status(&self) -> BoxFuture<'_, io::Result<IpcResponse>> {
         self.request(IpcRequest::StatusCurrent)
@@ -190,11 +368,9 @@ pub trait DaemonIpc: Send + Sync {
 pub fn default_ipc_endpoint() -> PathBuf {
     #[cfg(unix)]
     {
-        crate::config::default_config_dir()
-            .map(|dir| transport::resolve_endpoint(dir.join("run").join("deskdive.sock")))
-            .unwrap_or_else(|| {
-                PathBuf::from(format!("/tmp/deskdive-{}/deskdive.sock", transport::uid()))
-            })
+        crate::runtime_scope::RuntimePaths::resolve()
+            .map(|paths| paths.endpoint.clone())
+            .unwrap_or_default()
     }
     #[cfg(windows)]
     {
@@ -230,26 +406,88 @@ impl LocalIpcClient {
         &self.endpoint
     }
 
-    async fn exchange(&self, request: IpcRequest) -> io::Result<IpcResponse> {
+    /// Read the additive operator fields without creating a controller registration.
+    pub async fn current_status(&self) -> io::Result<super::CurrentStatus> {
+        let reply: CurrentReply =
+            tokio::time::timeout(self.timeout, self.exchange(IpcRequest::StatusCurrent, None))
+                .await
+                .map_err(|_| io::ErrorKind::TimedOut)??;
+        Ok(reply.status)
+    }
+
+    async fn exchange<T: DeserializeOwned>(
+        &self,
+        request: IpcRequest,
+        jpeg_bin_v1: Option<Uuid>,
+    ) -> io::Result<T> {
+        // Keep legacy v2 attach behavior. The extension also checks the
+        // endpoint modes before sending the registration or daemon nonce.
+        #[cfg(unix)]
+        if jpeg_bin_v1.is_some()
+            || matches!(
+                request,
+                IpcRequest::External(_)
+                    | IpcRequest::Shell(_)
+                    | IpcRequest::StopBound { .. }
+                    | IpcRequest::ReadSessionEvents { .. }
+                    | IpcRequest::PromptWithReport { .. }
+            )
+        {
+            transport::check_endpoint(&self.endpoint)?;
+        }
         let mut stream = transport::connect(&self.endpoint).await?;
         let wire = IpcWireRequest {
             protocol_version: crate::host::IPC_PROTOCOL_VERSION,
             request,
+            jpeg_bin_v1,
         };
         send(&mut stream, &wire, MAX_REQUEST).await?;
         receive(&mut stream, MAX_RESPONSE).await
     }
 }
 
+pub(crate) async fn connect_controller(
+    base: &std::path::Path,
+) -> io::Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>> {
+    use crate::surface::{ConnectionScope, local::LocalListener};
+    let endpoint = LocalListener::endpoint(base, ConnectionScope::Controller);
+    #[cfg(unix)]
+    {
+        transport::check_endpoint(base)?;
+        transport::check_endpoint(&endpoint)?;
+    }
+    transport::connect(&endpoint).await
+}
+
+// Same externally tagged "status" object as IpcResponse::Status, with the
+// extra fields only on a StatusCurrent response.
+#[derive(Serialize, Deserialize)]
+struct CurrentReply {
+    status: super::CurrentStatus,
+}
+
 impl DaemonIpc for LocalIpcClient {
+    fn endpoint(&self) -> Option<&std::path::Path> {
+        Some(self.endpoint())
+    }
+
     fn request(&self, request: IpcRequest) -> BoxFuture<'_, io::Result<IpcResponse>> {
+        self.request_with_jpeg_bin_v1(request, None)
+    }
+
+    fn request_with_jpeg_bin_v1(
+        &self,
+        request: IpcRequest,
+        nonce: Option<Uuid>,
+    ) -> BoxFuture<'_, io::Result<IpcResponse>> {
         Box::pin(async move {
             tokio::time::timeout(self.timeout, async {
                 if !matches!(request, IpcRequest::StatusCurrent) {
-                    return self.exchange(request).await;
+                    let jpeg_bin_v1 = nonce.filter(|_| request.may_return_image());
+                    return self.exchange(request, jpeg_bin_v1).await;
                 }
                 // Older v2 daemons close the stream on an unknown request variant.
-                match self.exchange(request).await {
+                match self.exchange(request, None).await {
                     Err(e)
                         if matches!(
                             e.kind(),
@@ -259,7 +497,7 @@ impl DaemonIpc for LocalIpcClient {
                         if matches!(code.as_str(), "unknown_variant" | "invalid_data") => {}
                     reply => return reply,
                 }
-                self.exchange(IpcRequest::Status).await
+                self.exchange(IpcRequest::Status, None).await
             })
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC request timed out"))?
@@ -277,6 +515,15 @@ async fn send(
     value: &impl Serialize,
     limit: usize,
 ) -> io::Result<()> {
+    send_tracked(stream, value, limit, &mut false).await
+}
+
+async fn send_tracked(
+    stream: &mut (impl AsyncWrite + Unpin),
+    value: &impl Serialize,
+    limit: usize,
+    started: &mut bool,
+) -> io::Result<()> {
     let bytes = rmp_serde::to_vec_named(value).map_err(io::Error::other)?;
     if bytes.len() > limit {
         return Err(io::Error::new(
@@ -284,7 +531,13 @@ async fn send(
             "IPC frame too large",
         ));
     }
-    stream.write_u32(bytes.len() as u32).await?;
+    let header = (bytes.len() as u32).to_be_bytes();
+    let n = stream.write(&header).await?;
+    if n == 0 {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    *started = true;
+    stream.write_all(&header[n..]).await?;
     stream.write_all(&bytes).await?;
     stream.flush().await
 }
@@ -315,29 +568,67 @@ pub fn spawn_ipc_server(
     endpoint: impl Into<PathBuf>,
     server: DaemonServer,
 ) -> io::Result<JoinHandle<io::Result<()>>> {
-    let mut listener = transport::Listener::bind(endpoint.into(), server.instance())?;
-    let cancel = server.cancellation_token();
-    let guard = cancel.clone().drop_guard();
+    let listeners = bind_listeners(endpoint.into(), server.clone())?;
     let background = server.run_background();
     Ok(tokio::spawn(async move {
+        let result = listeners.await;
+        background.await.map_err(io::Error::other)?;
+        result
+    }))
+}
+
+/// Standalone runs already own a dispatcher and its shutdown sequence.
+pub fn spawn_ipc_listeners(
+    endpoint: impl Into<PathBuf>,
+    server: DaemonServer,
+) -> io::Result<JoinHandle<io::Result<()>>> {
+    Ok(tokio::spawn(bind_listeners(endpoint.into(), server)?))
+}
+
+fn bind_listeners(
+    endpoint: PathBuf,
+    server: DaemonServer,
+) -> io::Result<impl Future<Output = io::Result<()>>> {
+    use crate::surface::{ConnectionScope, OwnerRestrictedListener, local::LocalListener};
+    let mut listener = transport::Listener::bind(endpoint.clone(), server.instance())?;
+    let mut controllers =
+        LocalListener::bind(&endpoint, ConnectionScope::Controller, server.instance())?;
+    let mut taps = server
+        .tap_enabled()
+        .then(|| LocalListener::bind(&endpoint, ConnectionScope::FrameTap, server.instance()))
+        .transpose()?;
+    let cancel = server.cancellation_token();
+    let guard = cancel.clone().drop_guard();
+    server
+        .control()
+        .bind_listener(endpoint, server.instance().nonce)?;
+    Ok(async move {
         let _guard = guard;
         let mut clients = JoinSet::new();
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    clients.abort_all();
-                    background.await.map_err(io::Error::other)?;
-                    return Ok(());
-                },
-                Some(_) = clients.join_next() => {},
-                stream = listener.accept() => {
-                    let stream = stream?;
-                    clients.spawn(serve(stream, server.clone()));
+        // Listener errors also settle the Owner before the runtime is torn down.
+        let result = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(()),
+                    Some(_) = clients.join_next() => {},
+                    stream = controllers.accept() => {
+                        clients.spawn(server.clone().persistent(ConnectionScope::Controller,stream?));
+                    }
+                    stream = async { taps.as_mut().unwrap().accept().await }, if taps.is_some() => {
+                        clients.spawn(server.clone().persistent(ConnectionScope::FrameTap,stream?));
+                    }
+                    stream = listener.accept() => {
+                        let stream = stream?;
+                        clients.spawn(serve(stream, server.clone()));
+                    }
                 }
             }
-        }
-    }))
+        }.await;
+        cancel.cancel();
+        clients.abort_all();
+        result
+    })
 }
 
 async fn serve(
@@ -349,12 +640,12 @@ async fn serve(
         receive_bytes(&mut stream, MAX_REQUEST),
     )
     .await??;
-    let request = match rmp_serde::from_slice::<IpcWireRequest>(&bytes) {
+    let (request, jpeg_bin_v1) = match rmp_serde::from_slice::<IpcWireRequest>(&bytes) {
         Ok(wire) => {
             if wire.protocol_version == crate::host::IPC_PROTOCOL_VERSION
                 || matches!(wire.request, IpcRequest::Status)
             {
-                wire.request
+                (wire.request, wire.jpeg_bin_v1)
             } else {
                 let response = IpcResponse::Error {
                     code: "protocol_mismatch".into(),
@@ -366,8 +657,15 @@ async fn serve(
                 return send(&mut stream, &response, MAX_RESPONSE).await;
             }
         }
+        Err(_) if retired_request(&bytes) => {
+            let response = IpcResponse::Error {
+                code: "uplink_removed".into(),
+                message: "Use [shell] and [shells.<name>] for agent profiles".into(),
+            };
+            return send(&mut stream, &response, MAX_RESPONSE).await;
+        }
         Err(_) => match rmp_serde::from_slice::<IpcRequest>(&bytes) {
-            Ok(IpcRequest::Status) => IpcRequest::Status,
+            Ok(IpcRequest::Status) => (IpcRequest::Status, None),
             Ok(_) => {
                 let response = IpcResponse::Error {
                     code: "protocol_mismatch".into(),
@@ -381,10 +679,94 @@ async fn serve(
             Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
         },
     };
+    // Reject a stale negotiation before dispatch, including mutations.
+    if jpeg_bin_v1.is_some_and(|nonce| nonce != server.instance().nonce) {
+        let response = IpcResponse::Error {
+            code: "protocol_mismatch".into(),
+            message: "daemon instance changed".into(),
+        };
+        return send(&mut stream, &response, MAX_RESPONSE).await;
+    }
     // Keep the original v2 status shape and locale subset for legacy readers.
+    let current_status = matches!(request, IpcRequest::StatusCurrent);
     let legacy_status_client = matches!(request, IpcRequest::Status);
     let shutdown = matches!(request, IpcRequest::Shutdown);
+    // Register before capture, including encoders that run on blocking workers.
+    // Let the request settle so cancellation never detaches a running encoder.
+    use crate::host::{ExternalReply, ExternalRequest, RequestState};
+    let mut delivery = if request.may_return_image() {
+        let guard = server.control().image_responses.read().await;
+        let mut isolation = server.control().handoff_isolation();
+        let isolated = *isolation.borrow_and_update();
+        Some((guard, isolation, isolated))
+    } else {
+        None
+    };
+    let receipt = matches!(
+        &request,
+        IpcRequest::External(super::ExternalIpcRequest {
+            request: ExternalRequest::GetResult { .. }
+                | ExternalRequest::Act { .. }
+                | ExternalRequest::LegacySubmit { .. },
+            ..
+        })
+    );
     let mut response = server.request(request).await;
+    if current_status && let IpcResponse::Status(status) = response {
+        return send(
+            &mut stream,
+            &CurrentReply {
+                status: server.project_current(status),
+            },
+            MAX_RESPONSE,
+        )
+        .await;
+    }
+    let has_frame = match &response {
+        IpcResponse::Observation { .. } | IpcResponse::External(ExternalReply::Image { .. }) => {
+            true
+        }
+        IpcResponse::SubmittedWithOptions(reply) => reply.observation.is_some(),
+        IpcResponse::External(ExternalReply::Workflow { reply, checkpoints }) => {
+            !checkpoints.is_empty() || reply.observation.is_some()
+        }
+        IpcResponse::External(ExternalReply::Result(RequestState::Submitted(reply))) => {
+            reply.observation.is_some()
+        }
+        _ => false,
+    };
+    if has_frame && let Some((_, isolation, isolated)) = delivery.as_mut() {
+        let mut started = false;
+        if !*isolated {
+            let reply = image::Reply {
+                response: &response,
+                binary: jpeg_bin_v1.is_some(),
+            };
+            tokio::select! {
+                biased;
+                _ = isolation.changed() => {}
+                result = send_tracked(&mut stream, &reply, MAX_RESPONSE, &mut started) => return result,
+            }
+        }
+        // Once any length byte has landed, only closing the stream is safe.
+        if started {
+            return Ok(());
+        }
+        match &mut response {
+            IpcResponse::External(ExternalReply::Workflow { reply, checkpoints }) if receipt => {
+                checkpoints.clear();
+                reply.observation = None;
+            }
+            IpcResponse::External(ExternalReply::Result(RequestState::Submitted(reply)))
+                if receipt =>
+            {
+                reply.observation = None;
+            }
+            IpcResponse::SubmittedWithOptions(reply) => reply.observation = None,
+            _ => return Ok(()),
+        }
+    }
+    drop(delivery);
     if legacy_status_client && let IpcResponse::Status(status) = &mut response {
         status.settings.locale = status.settings.legacy_locale();
         status.still_export = None;
@@ -394,4 +776,53 @@ async fn serve(
         server.cancellation_token().cancel();
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::{CommandOutcome, FailureDetail};
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum LegacyResponse {
+        PromptReport {
+            outcome: CommandOutcome,
+            failure: Option<FailureDetail>,
+        },
+    }
+
+    #[test]
+    fn named_v2_prompt_reports_omit_absent_text_and_default_to_none() {
+        let legacy = LegacyResponse::PromptReport {
+            outcome: CommandOutcome::Completed,
+            failure: None,
+        };
+        let bytes = rmp_serde::to_vec_named(&legacy).unwrap();
+        let reply = rmp_serde::from_slice::<IpcResponse>(&bytes).unwrap();
+        assert!(matches!(
+            reply,
+            IpcResponse::PromptReport { text: None, .. }
+        ));
+        assert_eq!(rmp_serde::to_vec_named(&reply).unwrap(), bytes);
+    }
+
+    #[test]
+    fn named_v2_prompt_reports_preserve_text_for_new_readers() {
+        let reply = IpcResponse::PromptReport {
+            outcome: CommandOutcome::Completed,
+            failure: None,
+            text: Some("done".into()),
+        };
+        let bytes = rmp_serde::to_vec_named(&reply).unwrap();
+        assert_eq!(rmp_serde::from_slice::<IpcResponse>(&bytes).unwrap(), reply);
+        assert_eq!(
+            rmp_serde::from_slice::<LegacyResponse>(&bytes).unwrap(),
+            LegacyResponse::PromptReport {
+                outcome: CommandOutcome::Completed,
+                failure: None,
+            }
+        );
+        assert!(!format!("{reply:?}").contains("done"));
+    }
 }

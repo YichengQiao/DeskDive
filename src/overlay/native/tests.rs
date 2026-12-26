@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop::NativeEventOrder;
 use crate::overlay::layout::appkit_geometry;
 use crate::ui_copy::*;
 use futures::{FutureExt, StreamExt};
@@ -21,10 +22,13 @@ fn scene(pill: PillState) -> Scene {
 
 #[derive(Default)]
 struct TestSurfaces {
+    layer_keyboard: Option<bool>,
     excluded: bool,
     sharing: bool,
     clean_recording: bool,
-    permission_hit: Option<(u64, Rect)>,
+    review_hit: Option<(u64, Rect)>,
+    on_release: bool,
+    affirmative: Option<(u64, Rect, Instant)>,
     visible: bool,
     editing: bool,
     lost_target: bool,
@@ -36,6 +40,8 @@ struct TestSurfaces {
     server_time: Option<u32>,
     fail_draw: bool,
     fail_presentation_time: bool,
+    fail_visibility: bool,
+    confirmed_upload: Option<usize>,
     fail_focus: bool,
     focus_calls: usize,
     stale_on_map: bool,
@@ -54,11 +60,32 @@ struct TestSurfaces {
 }
 
 impl Surfaces for TestSurfaces {
+    fn supports_confirmation(&self) -> bool {
+        self.layer_keyboard.is_none()
+    }
+    fn supports_text_entry(&self) -> bool {
+        self.layer_keyboard.unwrap_or(true)
+    }
+
+    fn confirm_pill_visible(&mut self) -> ResultOf<()> {
+        if !self.visible || std::mem::take(&mut self.fail_visibility) {
+            return Err(OverlayError::Unavailable("Pill not visible".into()));
+        }
+        self.confirmed_upload = Some(self.uploads);
+        Ok(())
+    }
+
     fn clean_recording(&self) -> bool {
         self.clean_recording
     }
-    fn permission_scroll_hit(&mut self, hit: (u64, Rect)) {
-        self.permission_hit = Some(hit);
+    fn confirms_on_release(&self) -> bool {
+        self.on_release
+    }
+    fn confirmation_hit(&mut self, hit: Option<(&ReviewPrompt, Rect, Instant)>) {
+        self.affirmative = hit.map(|(p, rect, at)| (p.presentation_id, rect, at));
+    }
+    fn review_scroll_hit(&mut self, hit: Option<(u64, Rect)>) {
+        self.review_hit = hit;
     }
     fn take_canvas_reset(&mut self) -> bool {
         std::mem::take(&mut self.canvas_reset)
@@ -105,6 +132,11 @@ impl Surfaces for TestSurfaces {
         }
         self.uploads += 1;
         self.damage = update.damage.unwrap_or_default().to_vec();
+        if update.canvas.is_none() && update.damage.is_none() {
+            // Model the resulting transparent desktop pixels on withdrawal.
+            self.canvas_updates += 1;
+            self.canvas = Some(render::raster(update.workspace)?);
+        }
         self.draw(
             update.canvas,
             update.pill,
@@ -536,7 +568,7 @@ fn appkit_clicks_stay_local_to_the_shifted_pill() {
             for (region, expected) in [
                 (layout.stop, OverlayEvent::StopClicked),
                 (layout.editor, OverlayEvent::BeginEdit),
-                (layout.confirm, confirmation(7, 107)),
+                (layout.confirm, confirmation_at(7, 107, now)),
                 (layout.cancel, OverlayEvent::CancelClicked(7)),
             ] {
                 let Some(r) = region else { continue };
@@ -799,6 +831,7 @@ async fn pointer_motion_does_not_paint_a_cursor_and_ripple_restores_the_guide() 
     hud.request(Command::Present(s, Some(HudContext::default())))
         .unwrap();
     let base = hud.windows.canvas.clone().unwrap();
+    assert!(hud.canvas.as_ref().unwrap().pixels.is_none());
     hud.windows.pointer = Some((-265, 200));
     tokio::time::advance(FRAME).await;
     hud.poll().unwrap();
@@ -815,8 +848,12 @@ async fn pointer_motion_does_not_paint_a_cursor_and_ripple_restores_the_guide() 
     feedback(&hud, 0, 1, HudCueKind::Click { at: (-265, 200) });
     tokio::time::advance(FRAME).await;
     hud.poll().unwrap();
+    assert!(hud.canvas.as_ref().unwrap().pixels.is_some());
+    assert_ne!(hud.windows.canvas.as_ref().unwrap().data(), base.data());
     tokio::time::advance(Duration::from_millis(320)).await;
     hud.poll().unwrap();
+    assert!(hud.canvas.as_ref().unwrap().pixels.is_none());
+    assert!(!hud.windows.damage.is_empty());
     assert_eq!(hud.windows.canvas.as_ref().unwrap().data(), base.data());
 }
 
@@ -830,18 +867,31 @@ async fn feedback_rejects_old_generations_and_sequences_and_cannot_edit_a_draft(
         (7, 2, "duplicate"),
         (6, 99, "stale"),
     ] {
-        feedback(&hud, generation, seq, HudCueKind::Partial(text.into()));
+        feedback(
+            &hud,
+            generation,
+            seq,
+            HudCueKind::Voice(Some(VoiceLine::draft(generation, seq, Some(text)))),
+        );
     }
     tokio::time::advance(FRAME).await;
     hud.poll().unwrap();
-    assert_eq!(hud.animation.partial, "valid");
+    assert_eq!(
+        hud.context.voice_line.as_ref().unwrap().label(Locale::En),
+        Some("valid")
+    );
     show(&mut hud, PillState::Editing);
     hud.windows.inputs.push(UiInput::Text("draft".into()));
-    feedback(&hud, 7, 3, HudCueKind::Partial("ignored".into()));
+    feedback(
+        &hud,
+        7,
+        3,
+        HudCueKind::Voice(Some(VoiceLine::draft(7, 3, Some("ignored")))),
+    );
     hud.poll().unwrap();
     assert_eq!(hud.command, "draft");
     show(&mut hud, PillState::Running);
-    assert!(hud.command.is_empty() && hud.animation.partial.is_empty());
+    assert!(hud.command.is_empty() && hud.context.voice_line.is_none());
     let expected = hud
         .renderer
         .pill(
@@ -853,6 +903,159 @@ async fn feedback_rejects_old_generations_and_sequences_and_cannot_edit_a_draft(
         .unwrap();
     assert_eq!(hud.pill.as_ref().unwrap().data(), expected.data());
     assert_eq!(hud.scene.as_ref().unwrap().revision, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn private_voice_coalesces_by_revision_and_retires_on_protection_and_handoff() {
+    let mut hud = live_on(1280, 96);
+    show(&mut hud, PillState::Listening);
+    let line = |revision| VoiceLine::draft(7, revision, Some("eligible"));
+    for (seq, rev) in [(1, 2), (2, 1)] {
+        feedback(&hud, 7, seq, HudCueKind::Voice(Some(line(rev))));
+    }
+    hud.poll().unwrap();
+    assert_eq!(hud.context.voice_line.as_ref().unwrap().revision, 2);
+    feedback(&hud, 7, 101, HudCueKind::Voice(Some(line(3))));
+    feedback(&hud, 7, 102, HudCueKind::Voice(None));
+    feedback(&hud, 7, 103, HudCueKind::Voice(Some(line(3))));
+    hud.poll().unwrap();
+    assert!(hud.context.voice_line.is_none());
+    feedback(&hud, 7, 104, HudCueKind::Voice(Some(line(4))));
+    hud.poll().unwrap();
+    assert_eq!(hud.context.voice_line.as_ref().unwrap().revision, 4);
+    for handoff in [false, true] {
+        let rev = if handoff { 6 } else { 5 };
+        let context = HudContext {
+            generation_id: 7,
+            voice_line: Some(line(rev)),
+            notice: (!handoff).then_some(MsgKey::PolicyProtectedEntry),
+            review: handoff.then_some(crate::control::ReviewStatus {
+                review_policy: crate::control::ReviewPolicy::Standard,
+                app_scope: crate::control::AppScope::Unrestricted,
+                require_verified_non_protected_entry: false,
+                local_resume_required: true,
+                handoff_ready: Some(false),
+            }),
+            ..Default::default()
+        };
+        hud.present_context(scene(PillState::Listening), Some(context))
+            .unwrap();
+        assert!(hud.context.voice_line.is_none());
+        show(&mut hud, PillState::Listening);
+        feedback(
+            &hud,
+            7,
+            100 + rev,
+            HudCueKind::Voice(Some(VoiceLine::final_command(7, rev, "late"))),
+        );
+        hud.poll().unwrap();
+        assert!(hud.context.voice_line.is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn private_voice_expires_rejects_retired_content_and_never_uses_editor_text() {
+    let mut hud = live_on(1280, 96);
+    show(&mut hud, PillState::Listening);
+    let stop = hud.displayed.unwrap().stop.unwrap().1;
+    let quiet = hud.pill.clone().unwrap();
+    feedback(&hud, 7, 1, HudCueKind::Partial("unclassified".into()));
+    hud.poll().unwrap();
+    assert!(hud.context.voice_line.is_none());
+    assert_eq!(hud.pill.as_ref().unwrap().data(), quiet.data());
+
+    let line = VoiceLine::draft(7, 2, None);
+    feedback(&hud, 7, 2, HudCueKind::Voice(Some(line)));
+    hud.poll().unwrap();
+    assert!(hud.pill.as_ref().unwrap().data() != quiet.data());
+    assert_eq!(hud.layout.as_ref().unwrap().bounds.width, quiet.width());
+
+    let line = VoiceLine::final_command(7, 3, "open calendar");
+    feedback(&hud, 7, 3, HudCueKind::Voice(Some(line.clone())));
+    hud.poll().unwrap();
+    tokio::time::advance(SPEECH_EXPANSION).await;
+    hud.poll().unwrap();
+    assert_eq!(hud.displayed.unwrap().stop.unwrap().1, stop);
+    assert_eq!(hud.layout.as_ref().unwrap().bounds.width, 448);
+    tokio::time::advance(Duration::from_secs(2) - SPEECH_EXPANSION).await;
+    hud.poll().unwrap();
+    assert!(hud.context.voice_line.is_none());
+    assert_eq!(hud.pill.as_ref().unwrap().data(), quiet.data());
+
+    for (revision, state) in [
+        (4, PillState::Paused),
+        (5, PillState::Editing),
+        (6, PillState::Terminated),
+    ] {
+        show(&mut hud, PillState::Listening);
+        let spoken = VoiceLine::final_command(7, revision, "spoken");
+        feedback(
+            &hud,
+            7,
+            revision * 2,
+            HudCueKind::Voice(Some(spoken.clone())),
+        );
+        hud.poll().unwrap();
+        assert!(hud.context.voice_line.is_some());
+        show(&mut hud, state);
+        assert!(hud.context.voice_line.is_none());
+        show(&mut hud, PillState::Listening);
+        feedback(&hud, 7, revision * 2 + 1, HudCueKind::Voice(Some(spoken)));
+        hud.poll().unwrap();
+        assert!(hud.context.voice_line.is_none());
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn mac_recording_wakes_the_hud_and_waits_for_a_committed_clear_until_stop() {
+    use voice_display::{ack as mac, mac_protocol};
+    let mut hud = live_on(1280, 96);
+    show(&mut hud, PillState::Listening);
+    let (notify, wake) = mpsc::channel();
+    let mut tx = None;
+    let waker = mac::register(Arc::new(move || notify.send(()).unwrap()), |sender| {
+        tx = Some(sender);
+        true
+    });
+    let tx = tx.unwrap();
+    mac::poll(&mut hud, &waker);
+    for fail in [true, false] {
+        let stop = hud.displayed.unwrap().stop;
+        hud.windows.fail_visibility = fail;
+        let latch = std::thread::scope(|scope| {
+            let request = scope.spawn(|| mac_protocol::suppress(&tx, Duration::from_secs(2)));
+            wake.recv_timeout(Duration::from_secs(2)).unwrap();
+            mac::poll(&mut hud, &waker);
+            request.join().unwrap()
+        });
+        assert_eq!(latch.is_some(), !fail);
+        assert_eq!(mac::suppressed(), !fail);
+        assert_eq!(hud.displayed.unwrap().stop, stop);
+        drop(latch);
+        assert!(!mac::suppressed());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn recording_clear_waits_for_the_visible_pill_and_preserves_stop() {
+    let mut hud = live_on(1280, 96);
+    show(&mut hud, PillState::Listening);
+    let stop = hud.displayed.unwrap().stop.unwrap().1;
+    feedback(
+        &hud,
+        7,
+        1,
+        HudCueKind::Voice(Some(VoiceLine::draft(7, 1, Some("eligible")))),
+    );
+    hud.poll().unwrap();
+    hud.windows.fail_visibility = true;
+    assert!(hud.clear_for_recording().is_err());
+    assert!(hud.context.voice_line.is_none());
+    hud.clear_for_recording().unwrap();
+    assert_eq!(hud.windows.confirmed_upload, Some(hud.windows.uploads));
+    assert!(hud.windows.visible);
+    assert_eq!(hud.displayed.unwrap().stop.unwrap().1, stop);
 }
 
 #[tokio::test(start_paused = true)]
@@ -944,9 +1147,14 @@ fn explicit_review_reticle_is_static_even_without_compositing() {
 }
 
 fn confirmation(review_id: u64, presentation_id: u64) -> OverlayEvent {
+    confirmation_at(review_id, presentation_id, Instant::now())
+}
+
+fn confirmation_at(review_id: u64, presentation_id: u64, released_at: Instant) -> OverlayEvent {
     OverlayEvent::ConfirmClicked(ReviewActivation {
         review_id,
         presentation_id,
+        released_at,
         verified_origin: true,
     })
 }
@@ -958,6 +1166,196 @@ fn review_state() -> PillState {
         details: ReviewDetails::from_summary("Send"),
         deadline: Instant::now() + Duration::from_secs(30),
     })
+}
+
+fn review_edge(
+    button: Rect,
+    id: u64,
+    pressed: bool,
+    received_at: Instant,
+    order: NativeEventOrder,
+) -> UiInput {
+    UiInput::ReviewEdge {
+        presentation_id: id,
+        local: center(button),
+        pressed,
+        source: InputSource::Physical,
+        received_at,
+        order,
+    }
+}
+
+fn mac_edge(timestamp_ns: u64) -> NativeEventOrder {
+    NativeEventOrder::MacOs {
+        timestamp_ns,
+        source_id: 0,
+    }
+}
+
+fn x_edge(server_time_ms: u32) -> NativeEventOrder {
+    NativeEventOrder::X11 {
+        server_time_ms,
+        source_id: 11,
+        hierarchy_generation: 2,
+    }
+}
+
+fn physical_confirmation(hud: &mut Hud<TestSurfaces>) {
+    let (id, button, _) = hud.windows.affirmative.unwrap();
+    let now = Instant::now();
+    hud.windows.inputs.extend([
+        review_edge(button, id, true, now, mac_edge(10)),
+        review_edge(button, id, false, now, mac_edge(11)),
+    ]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_settled_physical_pair_on_the_current_button_activates_review() {
+    for (down, up, stale, other) in [
+        (
+            mac_edge(20),
+            mac_edge(21),
+            mac_edge(19),
+            NativeEventOrder::MacOs {
+                timestamp_ns: 21,
+                source_id: 1,
+            },
+        ),
+        (
+            x_edge(u32::MAX - 1),
+            x_edge(2),
+            x_edge(u32::MAX - 2),
+            NativeEventOrder::X11 {
+                server_time_ms: 2,
+                source_id: 12,
+                hierarchy_generation: 2,
+            },
+        ),
+    ] {
+        let mut hud = live_on(1920, 96);
+        hud.windows.on_release = true;
+        let mut events = hud.events.stream();
+        show(&mut hud, review_state());
+        let (id, button, shown) = hud.windows.affirmative.unwrap();
+        let cancel = hud.layout.as_ref().unwrap().cancel.unwrap();
+        tokio::time::advance(LAYOUT_SETTLE).await;
+        let pressed = Instant::now();
+        tokio::time::advance(FRAME).await;
+        let released = Instant::now();
+        tokio::time::advance(FRAME).await;
+        let press = || review_edge(button, id, true, pressed, down);
+        let release = || review_edge(button, id, false, released, up);
+        let mut injected = release();
+        if let UiInput::ReviewEdge { source, .. } = &mut injected {
+            *source = InputSource::ExternalInjected;
+        }
+        let mut synthetic = press();
+        if let UiInput::ReviewEdge { source, .. } = &mut synthetic {
+            *source = InputSource::Synthetic;
+        }
+        hud.windows.inputs.extend([
+            release(),
+            review_edge(button, id, true, shown + Duration::from_millis(249), down),
+            release(),
+            synthetic,
+            release(),
+            press(),
+            injected,
+            release(),
+            press(),
+            review_edge(button, id + 1, false, released, up),
+            release(),
+            press(),
+            review_edge(cancel, id, false, released, up),
+            release(),
+            press(),
+            review_edge(button, id, false, released, stale),
+            press(),
+            review_edge(button, id, false, released, other),
+            press(),
+            review_edge(
+                button,
+                id,
+                false,
+                released,
+                NativeEventOrder::X11 {
+                    server_time_ms: 2,
+                    source_id: 11,
+                    hierarchy_generation: 3,
+                },
+            ),
+            press(),
+            review_edge(button, id, false, shown, up),
+            press(),
+        ]);
+        hud.poll().unwrap();
+        assert!(events.next().now_or_never().is_none());
+        hud.windows.inputs.extend([release(), release()]);
+        hud.poll().unwrap();
+        assert_eq!(
+            events.next().now_or_never().unwrap().unwrap().unwrap(),
+            confirmation_at(32, id, released)
+        );
+        assert!(events.next().now_or_never().is_none());
+        hud.windows.inputs.push(press());
+        hud.poll().unwrap();
+        hud.hide().unwrap();
+        hud.restore().unwrap();
+        tokio::time::advance(LAYOUT_SETTLE).await;
+        hud.windows
+            .inputs
+            .push(review_edge(button, id, false, Instant::now(), up));
+        hud.poll().unwrap();
+        assert!(events.next().now_or_never().is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn release_confirmation_keeps_the_physical_timestamp_and_rechecks_the_live_card() {
+    let mut hud = live_on(1920, 96);
+    hud.windows.on_release = true;
+    let mut events = hud.events.stream();
+    show(&mut hud, review_state());
+    let (id, button, shown) = hud.windows.affirmative.unwrap();
+    assert_eq!(id, 132);
+    assert_eq!(Some(button), hud.layout.as_ref().unwrap().confirm);
+    tokio::time::advance(LAYOUT_SETTLE).await;
+    let down = Instant::now();
+    tokio::time::advance(FRAME).await;
+    let up = Instant::now();
+    let release = |presentation_id, pressed_at| UiInput::ConfirmRelease {
+        presentation_id,
+        pressed_at,
+        released_at: up,
+    };
+    tokio::time::advance(FRAME).await;
+    hud.windows.inputs.extend([
+        click(Some(button)),
+        release(id, shown),
+        release(id + 1, down),
+        release(id, down),
+    ]);
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        confirmation_at(32, id, up)
+    );
+    assert!(events.next().now_or_never().is_none());
+    hud.hide().unwrap();
+    assert!(hud.windows.affirmative.is_none());
+    hud.restore().unwrap();
+    let layout = hud.layout.as_ref().unwrap();
+    hud.windows
+        .inputs
+        .extend([release(id, down), click(layout.cancel), click(layout.stop)]);
+    hud.poll().unwrap();
+    for expected in [OverlayEvent::CancelClicked(32), OverlayEvent::StopClicked] {
+        assert_eq!(
+            events.next().now_or_never().unwrap().unwrap().unwrap(),
+            expected
+        );
+    }
+    assert!(events.next().now_or_never().is_none());
 }
 
 #[test]
@@ -978,7 +1376,7 @@ fn audit_queued_stop_precedes_dpi_redraw() {
     let UiInput::Click(x, y, _, _) = stop else {
         unreachable!()
     };
-    let next = hud.layout(&scene(review_state())).unwrap();
+    let next = hud.layout(&scene(review_state()), SCREEN).unwrap();
     assert_eq!(
         next.hit_test(&review_state(), x, y, Instant::now(), InputSource::Physical),
         None
@@ -1124,12 +1522,12 @@ async fn full_frame_surfaces_show_one_finite_ripple_without_following_pointer() 
 #[test]
 fn feedback_returns_while_the_real_inbox_is_locked() {
     let overlay =
-        NativeOverlay::start(|| Ok(TestSurfaces::default()), HudOptions::default()).unwrap();
+        NativeOverlay::start(|| Ok(TestSurfaces::default()), HudOptions::default(), false).unwrap();
     let cue = HudCue {
         generation_id: 0,
         seq: 1,
         at: Instant::now(),
-        kind: HudCueKind::Partial("busy".into()),
+        kind: HudCueKind::Phase(HudPhase::Thinking),
     };
     let (tx, rx) = mpsc::channel();
     std::thread::scope(|scope| {
@@ -1409,10 +1807,33 @@ async fn root_click_distinguishes_old_stop_from_new_confirm() {
         center(hud.layout.as_ref().unwrap().confirm.unwrap()),
     ));
     hud.poll().unwrap();
+    assert!(events.next().now_or_never().is_none());
+    physical_confirmation(&mut hud);
+    hud.poll().unwrap();
     assert_eq!(
         events.next().now_or_never().unwrap().unwrap().unwrap(),
         confirmation(32, 132)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn handoff_drops_a_live_cue_and_does_not_restore_it_on_resume() {
+    let mut hud = live_hud();
+    show(&mut hud, PillState::Running);
+    feedback(&hud, 7, 1, HudCueKind::Click { at: (-100, 230) });
+    hud.poll().unwrap();
+    assert!(hud.canvas.as_ref().unwrap().pixels.is_some());
+    let context = HudContext {
+        generation_id: 7,
+        notice: Some(MsgKey::HandoffPendingNotice),
+        ..Default::default()
+    };
+    hud.present_context(scene(PillState::Running), Some(context))
+        .unwrap();
+    assert!(hud.canvas.as_ref().unwrap().pixels.is_none());
+    assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
+    show(&mut hud, PillState::Running);
+    assert!(hud.canvas.as_ref().unwrap().pixels.is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1427,6 +1848,7 @@ async fn retirement_clears_active_and_pending_cues_before_next_scene() {
     hud.shared.minimum_generation.store(8, Ordering::Release);
     hud.poll().unwrap();
     assert!(!hud.animation.active());
+    assert!(hud.canvas.as_ref().unwrap().pixels.is_none());
     assert!(hud.shared.feedback.lock().unwrap().drain(8).is_empty());
     assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
 }
@@ -1447,7 +1869,7 @@ async fn old_stop_is_guarded_when_redock_keeps_the_same_window_origin() {
     let old = hud.layout.as_ref().unwrap().bounds;
     let local = center(hud.layout.as_ref().unwrap().stop.unwrap());
     hud.windows.dpi = Some(144);
-    let shift = old.x - hud.layout(&scene(review_state())).unwrap().bounds.x;
+    let shift = old.x - hud.layout(&scene(review_state()), SCREEN).unwrap().bounds.x;
     hud.windows.dock = Some(Rect { x: shift, ..host });
     hud.windows.server_time = Some(8);
     hud.windows.inputs.push(UiInput::Redraw);
@@ -1686,6 +2108,218 @@ fn clean_recording_keeps_annotations_local_and_failed_sharing_does_not_retry_pas
     assert!(has_marks(hud.windows.canvas.as_ref().unwrap()));
 }
 
+fn guide_layer(lifecycle: AnnotationLifecycle) -> AnnotationLayer {
+    let source_bounds = Rect {
+        x: -300,
+        y: 180,
+        width: 101,
+        height: 101,
+    };
+    let rect = NormalizedRect {
+        top_left: NormPoint { x: 0.1, y: 0.2 },
+        bottom_right: NormPoint { x: 0.6, y: 0.8 },
+    };
+    AnnotationLayer {
+        owner: AnnotationOwner::Session,
+        source_observation: Some(crate::desktop::ObservationRef {
+            surface_id: 1,
+            observation_id: 17.try_into().unwrap(),
+        }),
+        source_bounds,
+        topology_revision: Some(7),
+        shapes: vec![
+            rect.resolve(source_bounds).unwrap(),
+            OverlayShape::Circle {
+                center: NormPoint { x: 0.8, y: 0.5 },
+                radius_px: 8.,
+            },
+        ],
+        lifecycle,
+    }
+}
+
+#[tokio::test]
+async fn guide_keeps_its_source_through_finish_repaint_switch_and_append() {
+    let (overlay, mut hud, rx) = queued_hud();
+    let layer = guide_layer(AnnotationLifecycle::UntilCleared);
+    let mut ctx = HudContext {
+        annotations: Some(Arc::new(layer.clone())),
+        ..Default::default()
+    };
+    let mut other = scene(PillState::Running);
+    other.bounds = Rect {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    hud.present_context(other.clone(), Some(ctx.clone()))
+        .unwrap();
+    let marks = hud.windows.canvas.clone().unwrap();
+    assert!(marks.pixel(30, 230).unwrap().alpha() > 0); // resolved left edge
+    assert!(marks.pixel(80, 230).unwrap().alpha() > 0); // inclusive right edge
+    assert!(marks.pixel(108, 230).unwrap().alpha() > 0); // physical radius
+
+    other.pill = PillState::Ready;
+    let mut finish = overlay.finish_hud(other.clone(), HudContext::default());
+    assert!(finish.as_mut().now_or_never().is_none());
+    let (command, done) = rx.try_recv().unwrap();
+    done(hud.request(command));
+    finish.await.unwrap();
+    assert_eq!(hud.context.annotations.as_deref(), Some(&layer));
+    redraw(&mut hud, 144);
+    other.bounds = Rect {
+        x: -150,
+        width: 150,
+        ..SCREEN
+    };
+    hud.present_context(other.clone(), Some(ctx.clone()))
+        .unwrap();
+    assert_eq!(hud.scene.as_ref().unwrap().bounds, layer.source_bounds);
+    assert_eq!(
+        hud.windows.canvas.as_ref().unwrap().pixel(108, 230),
+        marks.pixel(108, 230)
+    );
+
+    let legacy = Rect {
+        x: -180,
+        y: 300,
+        width: 30,
+        height: 25,
+    };
+    Arc::make_mut(ctx.annotations.as_mut().unwrap())
+        .shapes
+        .push(OverlayShape::Box { bounds: legacy });
+    hud.present_context(other.clone(), Some(ctx)).unwrap();
+    let appended = hud.windows.canvas.as_ref().unwrap();
+    assert!(appended.pixel(140, 310).unwrap().alpha() > 0);
+    assert_eq!(appended.pixel(30, 230), marks.pixel(30, 230));
+    hud.present_context(other, Some(HudContext::default()))
+        .unwrap();
+    assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
+}
+
+#[test]
+fn hover_clear_requires_a_native_hit_on_the_current_layer() {
+    let mut hud = live_hud();
+    let mut ctx = HudContext {
+        annotations: Some(Arc::new(guide_layer(AnnotationLifecycle::ClearOnHover))),
+        ..Default::default()
+    };
+    let ready = scene(PillState::Ready);
+    hud.present_context(ready.clone(), Some(ctx.clone()))
+        .unwrap();
+    hud.windows.inputs.push(UiInput::Motion(-270, 220));
+    for cursor in [None, Some((-295, 190)), Some((-160, 220))] {
+        hud.windows.pointer = cursor;
+        hud.poll().unwrap();
+        assert!(has_marks(hud.windows.canvas.as_ref().unwrap()));
+    }
+    hud.windows.pointer = Some((-270, 220));
+    hud.poll().unwrap();
+    assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
+    hud.windows.pointer = None;
+    hud.request(Command::Finish(ready.clone(), ctx.clone()))
+        .unwrap();
+    redraw(&mut hud, 120);
+    assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
+
+    let layer = Arc::make_mut(ctx.annotations.as_mut().unwrap());
+    layer.shapes.push(OverlayShape::Box {
+        bounds: layer.source_bounds,
+    });
+    hud.present_context(ready.clone(), Some(ctx.clone()))
+        .unwrap();
+    assert_eq!(hud.scene.as_ref().unwrap().shapes.len(), 1);
+    hud.windows.dock = Some(Rect {
+        width: 319,
+        ..SCREEN
+    });
+    redraw(&mut hud, 120);
+    hud.windows.pointer = Some((-270, 220));
+    hud.poll().unwrap();
+    assert!(has_marks(hud.windows.canvas.as_ref().unwrap()));
+    Arc::make_mut(ctx.annotations.as_mut().unwrap()).topology_revision = Some(8);
+    hud.present_context(ready, Some(ctx)).unwrap();
+    hud.poll().unwrap();
+    assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
+}
+
+#[test]
+fn pointer_hint_checks_the_output_and_replaces_the_ring_without_recording_it() {
+    let mut hud = live_hud();
+    let running = scene(PillState::Running);
+    let layer = guide_layer(AnnotationLifecycle::UntilCleared);
+    let hint = crate::host::PointerHint {
+        source: layer.source_observation.unwrap(),
+        display_id: "test".into(),
+        bounds: SCREEN,
+        topology_revision: 7,
+        point: NormPoint { x: 0.75, y: 0.75 },
+        ttl_ms: 500,
+    };
+    let mut ctx = HudContext {
+        annotations: Some(Arc::new(layer)),
+        ..Default::default()
+    };
+    hud.present_context(running.clone(), Some(ctx.clone()))
+        .unwrap();
+    let clean = hud.windows.canvas.clone().unwrap();
+    ctx.pointer_hint = Some(hint.clone());
+    hud.present_context(running.clone(), Some(ctx.clone()))
+        .unwrap();
+    let marked = hud.windows.canvas.as_ref().unwrap();
+    assert!(marked.pixel(249, 359).unwrap().blue() > 200);
+    assert_eq!(marked.pixel(239, 359), clean.pixel(239, 359));
+    assert_eq!(
+        hud.canvas.as_ref().unwrap().recording_pixels().data(),
+        clean.data()
+    );
+    // When the recording backend sees the desktop directly it cannot
+    // subtract a local ring, so suppress that cue while recording the HUD.
+    let mut panel = QuickPanel::default();
+    panel.recording.state = crate::recording::RecordingState::Recording;
+    panel.recording.include_hud = true;
+    hud.request(Command::Panel(Box::new(panel))).unwrap();
+    assert_eq!(
+        hud.windows.canvas.as_ref().unwrap().pixel(249, 359),
+        clean.pixel(249, 359)
+    );
+    hud.request(Command::Panel(Box::default())).unwrap();
+    ctx.pointing_cue = Some(NormPoint { x: 0.5, y: 0.5 });
+    hud.present_context(running.clone(), Some(ctx.clone()))
+        .unwrap();
+    let physical = hud.windows.canvas.as_ref().unwrap();
+    assert_eq!(physical.pixel(249, 359), clean.pixel(249, 359));
+    assert!(physical.pixel(170, 240).unwrap().blue() > 200);
+    assert_eq!(physical.pixel(80, 230), clean.pixel(80, 230));
+    ctx.pointing_cue = None;
+    for stale in [
+        Some(crate::host::PointerHint {
+            ttl_ms: 0,
+            ..hint.clone()
+        }),
+        Some(crate::host::PointerHint {
+            topology_revision: 6,
+            ..hint.clone()
+        }),
+        Some(crate::host::PointerHint {
+            display_id: "other".into(),
+            ..hint.clone()
+        }),
+        Some(crate::host::PointerHint {
+            bounds: Rect { x: 0, ..SCREEN },
+            ..hint
+        }),
+        None,
+    ] {
+        ctx.pointer_hint = stale;
+        hud.present_context(running.clone(), Some(ctx.clone()))
+            .unwrap();
+        assert_eq!(hud.windows.canvas.as_ref().unwrap().data(), clean.data());
+    }
+}
+
 #[test]
 fn pointing_ring_is_painted_only_on_the_excluded_canvas() {
     let mut hud = live_on(960, 96);
@@ -1710,6 +2344,132 @@ fn pointing_ring_is_painted_only_on_the_excluded_canvas() {
     context.pointing_cue = None;
     hud.present_context(marked, Some(context)).unwrap();
     assert!(hud.windows.canvas.as_ref().unwrap().data() == local.data());
+}
+
+#[tokio::test]
+async fn offscreen_guide_and_sharing_preview_cannot_ack_a_live_subscriber() {
+    let preview = FakeOverlay::new();
+    let layer = Arc::new(guide_layer(AnnotationLifecycle::UntilCleared));
+    let ctx = HudContext {
+        annotations: Some(layer.clone()),
+        frame_tap: FrameTapState::Sharing,
+        ..Default::default()
+    };
+    preview
+        .present_hud(scene(PillState::Running), ctx)
+        .await
+        .unwrap();
+    assert!(preview.render().unwrap().unwrap().layout.sharing);
+    assert!(preview.set_frame_tap(FrameTapState::Sharing).await.is_err());
+    preview.set_frame_tap(FrameTapState::Revoked).await.unwrap();
+    assert!(!preview.render().unwrap().unwrap().layout.sharing);
+    preview
+        .finish_hud(scene(PillState::Ready), HudContext::default())
+        .await
+        .unwrap();
+    assert_eq!(preview.scene().unwrap().bounds, layer.source_bounds);
+}
+
+#[tokio::test]
+async fn frame_tap_ack_follows_a_visible_upload_and_revocation_restores_tray_only() {
+    let (overlay, mut hud, rx) = queued_hud();
+    hud.options.style = HudStyle::TrayOnly;
+    hud.chrome.tray = TrayAvailability::Available;
+    show(&mut hud, PillState::Ready);
+    assert!(!overlay.is_visible_surface());
+    let mut sharing = overlay.set_frame_tap(FrameTapState::Sharing);
+    assert!(sharing.as_mut().now_or_never().is_none());
+    let (command, done) = rx.try_recv().unwrap();
+    assert_eq!(hud.windows.confirmed_upload, None);
+    let result = hud.request(command);
+    assert!(overlay.is_visible_surface());
+    assert_eq!(hud.windows.confirmed_upload, Some(hud.windows.uploads));
+    assert!(
+        hud.pill
+            .as_ref()
+            .unwrap()
+            .pixels()
+            .iter()
+            .any(|p| (p.red(), p.green(), p.blue()) == (255, 211, 148))
+    );
+    assert!(sharing.as_mut().now_or_never().is_none());
+    done(result);
+    sharing.await.unwrap();
+    show(&mut hud, PillState::Running);
+    assert!(hud.context.sharing());
+    hud.request(Command::FrameTap(FrameTapState::Revoked))
+        .unwrap();
+    assert!(!overlay.is_visible_surface());
+    assert!(!hud.context.sharing());
+    assert_eq!(hud.pill.as_ref().unwrap().width(), 1);
+    assert!(
+        NoopOverlay::new()
+            .set_frame_tap(FrameTapState::Sharing)
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn frame_tap_fails_closed_on_hide_draw_map_and_visibility_failure() {
+    let mut hud = live_hud();
+    let share = || Command::FrameTap(FrameTapState::Sharing);
+    hud.windows.fail_remap = true;
+    assert!(hud.request(share()).is_err());
+    hud.poll().unwrap();
+    let quiet = hud.pill.clone().unwrap();
+    assert!(!hud.context.sharing() && !hud.layout.as_ref().unwrap().sharing);
+    hud.windows.fail_draw = true;
+    assert!(hud.request(share()).is_err());
+    hud.windows.fail_visibility = true;
+    assert!(hud.request(share()).is_err());
+    hud.request(Command::Hide).unwrap();
+    assert!(hud.request(share()).is_err());
+    hud.request(Command::Restore).unwrap();
+    hud.poll().unwrap();
+    assert_eq!(hud.windows.confirmed_upload, None);
+    assert_eq!(hud.pill.as_ref().unwrap().data(), quiet.data());
+    assert!(!hud.context.sharing());
+}
+
+#[test]
+fn frame_tap_is_independent_of_recording_and_clears_on_pause_review_and_stop() {
+    let mut hud = live_hud();
+    hud.chrome.model.recording.state = crate::recording::RecordingState::Recording;
+    show(&mut hud, PillState::Running);
+    let rec = hud.pill.clone().unwrap();
+    let ctx = HudContext {
+        frame_tap: FrameTapState::Sharing,
+        ..Default::default()
+    };
+    hud.present_context(scene(PillState::Running), Some(ctx.clone()))
+        .unwrap();
+    let layout = hud.layout.as_ref().unwrap();
+    assert!(layout.recording.is_some() && layout.sharing);
+    assert!(hud.pill.as_ref().unwrap().height() > rec.height());
+    show(&mut hud, PillState::Running);
+    assert_eq!(hud.pill.as_ref().unwrap().data(), rec.data());
+    for state in [PillState::Paused, review_state(), PillState::Terminated] {
+        hud.request(Command::FrameTap(FrameTapState::Sharing))
+            .unwrap();
+        hud.present_context(scene(state), Some(ctx.clone()))
+            .unwrap();
+        assert!(!hud.context.sharing() && !hud.layout.as_ref().unwrap().sharing);
+        assert!(
+            hud.request(Command::FrameTap(FrameTapState::Sharing))
+                .is_err()
+        );
+        show(&mut hud, PillState::Running);
+        assert_eq!(hud.pill.as_ref().unwrap().data(), rec.data());
+    }
+    hud.request(Command::FrameTap(FrameTapState::Sharing))
+        .unwrap();
+    hud.windows
+        .inputs
+        .push(click(hud.layout.as_ref().unwrap().stop));
+    hud.poll().unwrap();
+    assert!(!hud.context.sharing());
+    assert_eq!(hud.pill.as_ref().unwrap().data(), rec.data());
 }
 
 #[test]
@@ -1914,20 +2674,179 @@ fn reverse_root_down_keeps_provenance_and_never_duplicates_stop() {
 }
 
 #[test]
+fn posture_and_handoff_survive_transient_notices_and_preserve_stop() {
+    use crate::control::{AppScope, ReviewPolicy, ReviewStatus};
+    let mut hud = live_on(960, 96);
+    hud.options.locale = Locale::En;
+    let mut context = HudContext::default();
+    let mut review = ReviewStatus {
+        review_policy: ReviewPolicy::Unattended,
+        app_scope: AppScope::Unrestricted,
+        require_verified_non_protected_entry: false,
+        local_resume_required: false,
+        handoff_ready: None,
+    };
+    for (tier, scope, key) in [
+        (
+            ReviewPolicy::Standard,
+            AppScope::Denylist,
+            MsgKey::ReviewPolicyStandard,
+        ),
+        (
+            ReviewPolicy::Standard,
+            AppScope::Allowlist,
+            MsgKey::ReviewPolicyStandard,
+        ),
+        (
+            ReviewPolicy::Standard,
+            AppScope::AllowlistAndDenylist,
+            MsgKey::ReviewPolicyStandard,
+        ),
+        (
+            ReviewPolicy::Reduced,
+            AppScope::Unrestricted,
+            MsgKey::ReviewBadgeReduced,
+        ),
+        (
+            ReviewPolicy::Unattended,
+            AppScope::Denylist,
+            MsgKey::ReviewBadgeUnattendedScoped,
+        ),
+        (
+            ReviewPolicy::Unattended,
+            AppScope::Unrestricted,
+            MsgKey::ReviewBadgeUnattendedUnrestricted,
+        ),
+    ] {
+        review.review_policy = tier;
+        review.app_scope = scope;
+        context.review = Some(review);
+        for notice in [None, Some(MsgKey::PointingActive)] {
+            context.notice = notice;
+            hud.present_context(scene(PillState::Running), Some(context.clone()))
+                .unwrap();
+            let layout = hud.layout.as_ref().unwrap();
+            let (area, text) = layout.review.as_ref().unwrap();
+            let ui = I18nCatalog::new(Locale::En);
+            if tier != ReviewPolicy::Unattended {
+                assert!(text.contains(ui.text(key)) && text.contains(ui.text(scope.label())));
+            } else {
+                assert_eq!(text, ui.text(key));
+            }
+            assert!(area.y >= layout.stop.unwrap().y + layout.stop.unwrap().height as i32);
+            let pixels = hud.pill.as_ref().unwrap();
+            assert!(
+                pixels
+                    .pixels()
+                    .iter()
+                    .skip(area.y as usize * pixels.width() as usize)
+                    .any(|p| [p.red(), p.green(), p.blue()] == [255, 211, 148])
+            );
+        }
+    }
+    review.review_policy = ReviewPolicy::Standard;
+    context.notice = None;
+    context.review = Some(review);
+    hud.present_context(scene(PillState::Running), Some(context.clone()))
+        .unwrap();
+    assert!(hud.layout.as_ref().unwrap().review.is_none());
+    for tier in [
+        ReviewPolicy::Standard,
+        ReviewPolicy::Reduced,
+        ReviewPolicy::Unattended,
+    ] {
+        context.review = Some(ReviewStatus {
+            review_policy: tier,
+            require_verified_non_protected_entry: true,
+            ..review
+        });
+        hud.present_context(scene(PillState::Running), Some(context.clone()))
+            .unwrap();
+        let (_, text) = hud.layout.as_ref().unwrap().review.as_ref().unwrap();
+        let ui = I18nCatalog::new(Locale::En);
+        assert!(text.contains(ui.text(MsgKey::ReviewStrictEntry)));
+        assert!(text.contains(ui.text(tier.label())));
+    }
+    review.local_resume_required = true;
+    for (ready, failed, key) in [
+        (false, false, MsgKey::HandoffPendingNotice),
+        (false, true, MsgKey::HandoffStopFailedNotice),
+        (true, false, MsgKey::HandoffReadyNotice),
+    ] {
+        review.handoff_ready = Some(ready);
+        context.review = Some(review);
+        context.handoff_stop_failed = failed;
+        hud.present_context(scene(PillState::Paused), Some(context.clone()))
+            .unwrap();
+        let layout = hud.layout.as_ref().unwrap();
+        let (_, message) = layout.review.as_ref().unwrap();
+        let ui = I18nCatalog::new(Locale::En);
+        assert!(
+            message.contains(ui.text(key))
+                && message.contains(ui.text(MsgKey::ReviewLocalResumeRequired))
+        );
+        assert!(layout.resume.is_some() && layout.stop.is_some());
+    }
+}
+
+#[test]
+fn layer_keyboard_opens_the_ready_editor_without_confirmation() {
+    let mut hud = live_on(960, 96);
+    let mut events = hud.events.stream();
+    hud.windows.layer_keyboard = Some(false);
+    show(&mut hud, PillState::Ready);
+    assert!(hud.layout.as_ref().unwrap().editor.is_none());
+    hud.windows.layer_keyboard = Some(true);
+    show(&mut hud, PillState::Ready);
+    assert!(!hud.windows.supports_confirmation());
+    let (x, y) = center(hud.layout.as_ref().unwrap().editor.unwrap());
+    hud.windows.inputs.push(UiInput::PillClick(x, y));
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::BeginEdit
+    );
+    hud.windows.inputs = vec![UiInput::FocusLost, UiInput::PillClick(x, y)];
+    hud.poll().unwrap();
+    assert!(events.next().now_or_never().is_none());
+}
+
+#[test]
+fn pill_click_forwards_unverified_resume() {
+    let mut hud = live_on(960, 96);
+    let mut events = hud.events.stream();
+    show(&mut hud, PillState::Paused);
+    let (x, y) = center(hud.layout.as_ref().unwrap().resume.unwrap());
+    hud.windows.inputs.push(UiInput::PillClick(x, y));
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::ResumeClicked {
+            verified_origin: false,
+        }
+    );
+}
+
+#[test]
 fn pill_controls_act_on_down_and_corners_never_arm_a_drag() {
     let mut hud = live_on(960, 96);
     let mut events = hud.events.stream();
     let mut actions = hud.shared.actions.stream();
     for (state, expected) in [
         (PillState::Ready, OverlayEvent::BeginEdit),
-        (PillState::Paused, OverlayEvent::ResumeClicked),
+        (
+            PillState::Paused,
+            OverlayEvent::ResumeClicked {
+                verified_origin: true,
+            },
+        ),
         (PillState::Running, OverlayEvent::StopClicked),
     ] {
         show(&mut hud, state);
         let layout = hud.layout.as_ref().unwrap();
         let control = match expected {
             OverlayEvent::BeginEdit => layout.editor,
-            OverlayEvent::ResumeClicked => layout.resume,
+            OverlayEvent::ResumeClicked { .. } => layout.resume,
             _ => layout.stop,
         };
         let b = layout.bounds;
@@ -1999,6 +2918,9 @@ async fn review_interrupts_pill_drag_and_keeps_the_displaced_stop_and_confirm() 
         UiInput::Motion(0, 500),
         UiInput::Release(0, 500),
     ];
+    hud.poll().unwrap();
+    assert!(events.next().now_or_never().is_none());
+    physical_confirmation(&mut hud);
     hud.poll().unwrap();
     assert_eq!(
         events.next().now_or_never().unwrap().unwrap().unwrap(),
@@ -2114,7 +3036,7 @@ async fn queued_cancel_cannot_confirm_after_same_origin_resize() {
     let stale = click(old.cancel);
     tokio::time::advance(Duration::from_millis(300)).await;
     hud.windows.dpi = Some(144);
-    let shift = old.bounds.x - hud.layout(&scene(review_state())).unwrap().bounds.x;
+    let shift = old.bounds.x - hud.layout(&scene(review_state()), SCREEN).unwrap().bounds.x;
     hud.windows.dock.as_mut().unwrap().x = shift;
     redraw(&mut hud, 144);
     let new = hud.layout.as_ref().unwrap();
@@ -2138,9 +3060,7 @@ async fn queued_editor_click_cannot_authorize_a_new_review() {
     tokio::time::advance(LAYOUT_SETTLE + Duration::from_secs(1)).await;
     hud.poll().unwrap();
     assert!(events.next().now_or_never().is_none());
-    hud.windows
-        .inputs
-        .push(click(hud.layout.as_ref().unwrap().confirm));
+    physical_confirmation(&mut hud);
     hud.poll().unwrap();
     assert_eq!(
         events.next().now_or_never().unwrap().unwrap().unwrap(),
@@ -2202,9 +3122,7 @@ async fn deliberate_local_confirmation_after_settle_is_not_old_stop() {
     show(&mut hud, review_state());
     redraw(&mut hud, 144);
     tokio::time::advance(LAYOUT_SETTLE).await;
-    hud.windows
-        .inputs
-        .push(click(hud.layout.as_ref().unwrap().confirm));
+    physical_confirmation(&mut hud);
     hud.poll().unwrap();
     assert_eq!(
         events.next().now_or_never().unwrap().unwrap().unwrap(),
@@ -2259,7 +3177,8 @@ async fn x11_rejects_pre_presentation_clicks_even_after_settle_and_across_wrap()
         redraw(&mut hud, 144);
         let layout = hud.layout.as_ref().unwrap();
         let b = layout.bounds;
-        let local = center(layout.confirm.unwrap());
+        let button = layout.confirm.unwrap();
+        let local = center(button);
         let click = |time, predates| UiInput::RootClick {
             source: InputSource::Physical,
             local,
@@ -2277,9 +3196,27 @@ async fn x11_rejects_pre_presentation_clicks_even_after_settle_and_across_wrap()
             hud.poll().unwrap();
             assert!(events.next().now_or_never().is_none());
         }
+        let edge = |pressed, delta| {
+            review_edge(
+                button,
+                132,
+                pressed,
+                Instant::now(),
+                x_edge(presented.wrapping_add(delta)),
+            )
+        };
+        hud.windows.inputs.extend([
+            click(presented.wrapping_add(250), false),
+            edge(true, 249),
+            edge(false, 251),
+            edge(true, u32::MAX),
+            edge(false, 251),
+        ]);
+        hud.poll().unwrap();
+        assert!(events.next().now_or_never().is_none());
         hud.windows
             .inputs
-            .push(click(presented.wrapping_add(250), false));
+            .extend([edge(true, 250), edge(false, 251)]);
         hud.poll().unwrap();
         assert_eq!(
             events.next().now_or_never().unwrap().unwrap().unwrap(),
@@ -2298,20 +3235,20 @@ async fn a_rejected_confirmation_leaves_confirm_and_cancel_available() {
     let UiInput::Click(x, y, _, _) = click(layout.confirm) else {
         unreachable!()
     };
+    let cancel = layout.cancel;
     hud.windows.inputs.extend([
         UiInput::Click(x, y, InputSource::Synthetic, Instant::now()),
         click(layout.confirm),
-        click(layout.cancel),
     ]);
     hud.poll().unwrap();
-    for verified in [false, true] {
-        let OverlayEvent::ConfirmClicked(click) =
-            events.next().now_or_never().unwrap().unwrap().unwrap()
-        else {
-            panic!("expected confirmation")
-        };
-        assert_eq!(click.verified_origin, verified);
-    }
+    assert!(events.next().now_or_never().is_none());
+    physical_confirmation(&mut hud);
+    hud.windows.inputs.push(click(cancel));
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        confirmation(32, 132)
+    );
     assert_eq!(
         events.next().now_or_never().unwrap().unwrap().unwrap(),
         OverlayEvent::CancelClicked(32)
@@ -2330,16 +3267,12 @@ async fn changed_presentation_rearms_confirm_but_repainting_same_review_does_not
     };
     prompt.presentation_id = 133;
     show(&mut hud, state.clone());
-    hud.windows
-        .inputs
-        .push(click(hud.layout.as_ref().unwrap().confirm));
+    physical_confirmation(&mut hud);
     hud.poll().unwrap();
     assert!(events.next().now_or_never().is_none());
     tokio::time::advance(LAYOUT_SETTLE).await;
     show(&mut hud, state);
-    hud.windows
-        .inputs
-        .push(click(hud.layout.as_ref().unwrap().confirm));
+    physical_confirmation(&mut hud);
     hud.poll().unwrap();
     assert_eq!(
         events.next().now_or_never().unwrap().unwrap().unwrap(),
@@ -2458,7 +3391,9 @@ fn stale_editor_click_does_not_resume_newly_paused_session() {
         hud.poll().unwrap();
         assert_eq!(
             events.next().now_or_never().unwrap().unwrap().unwrap(),
-            OverlayEvent::ResumeClicked
+            OverlayEvent::ResumeClicked {
+                verified_origin: true,
+            }
         );
     }
 }
@@ -2711,8 +3646,7 @@ fn trusted_drag_tracks_dpi_without_scaling_screen_coordinates() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn agent_permission_requires_a_settled_physical_click_and_exclusive_ticket() {
-    use crate::daemon::{AgentPermissionDecision, AgentPermissionRequest, JobRef};
+async fn desktop_review_requires_a_settled_physical_click_and_exclusive_ticket() {
     let (overlay, mut hud, rx) = queued_hud();
     hud.windows.dock = Some(Rect {
         width: 1600,
@@ -2720,16 +3654,12 @@ async fn agent_permission_requires_a_settled_physical_click_and_exclusive_ticket
     });
     hud.windows.dpi = Some(192);
     let mut events = overlay.events();
-    let card = TrustedPresentation::AgentPermission {
-        presentation_id: 91,
-        uplink_name: "codex".into(),
-        request: AgentPermissionRequest {
-            job_ref: JobRef(uuid::Uuid::new_v4()),
-            request_id: "request".into(),
-            title: "Run tests".into(),
-            allow_once: Some("run-1".into()),
-            reject_once: Some("deny-1".into()),
-        },
+    let PillState::Reviewing(prompt) = review_state() else {
+        unreachable!()
+    };
+    let card = TrustedPresentation::DesktopReview {
+        prompt,
+        preview: None,
     };
     for fail in [true, false] {
         hud.windows.fail_draw = fail;
@@ -2762,12 +3692,6 @@ async fn agent_permission_requires_a_settled_physical_click_and_exclusive_ticket
     hud.windows.inputs.extend([
         stale,
         UiInput::Click(
-            allow.x + 10,
-            allow.y + 10,
-            InputSource::Synthetic,
-            Instant::now(),
-        ),
-        UiInput::Click(
             deny.x + 10,
             deny.y + 10,
             InputSource::Synthetic,
@@ -2776,28 +3700,19 @@ async fn agent_permission_requires_a_settled_physical_click_and_exclusive_ticket
     ]);
     hud.poll().unwrap();
     assert!(events.next().now_or_never().is_none());
-    for (button, decision) in [
-        (
-            allow,
-            AgentPermissionDecision::AllowOnce {
-                option_id: "run-1".into(),
-            },
-        ),
-        (
-            deny,
-            AgentPermissionDecision::RejectOnce {
-                option_id: "deny-1".into(),
-            },
-        ),
+    for (button, expected) in [
+        (allow, confirmation(32, 132)),
+        (deny, OverlayEvent::CancelClicked(32)),
     ] {
-        hud.windows.inputs.push(click(Some(button)));
+        if button == allow {
+            physical_confirmation(&mut hud);
+        } else {
+            hud.windows.inputs.push(click(Some(button)));
+        }
         hud.poll().unwrap();
         assert_eq!(
             events.next().now_or_never().unwrap().unwrap().unwrap(),
-            OverlayEvent::AgentPermissionDecided {
-                presentation_id: 91,
-                decision
-            }
+            expected
         );
     }
     let mut dismiss = overlay.present(scene(PillState::Ready));
@@ -2990,7 +3905,12 @@ async fn selected_output_docks_inside_its_own_work_area_and_replay_skips_monitor
             scale_factor: 1.5,
         },
     ];
-    h.options.monitor_id = Some("left".into());
+    let control = HudOptions {
+        monitor_id: Some("primary".into()),
+        ..h.options.clone()
+    };
+    assert_eq!(control.clone().with_hud_monitor(None), control);
+    h.options = control.clone().with_hud_monitor(Some("left".into()));
     show(&mut h, PillState::Listening);
     let layout = h.layout.as_ref().unwrap();
     assert_eq!(
@@ -3045,6 +3965,7 @@ async fn selected_output_docks_inside_its_own_work_area_and_replay_skips_monitor
     assert_eq!(h.dock_id, "primary");
     assert!(h.replay.is_none());
     assert_eq!(h.options.monitor_id.as_deref(), Some("left"));
+    assert_eq!(control.monitor_id.as_deref(), Some("primary"));
 }
 
 fn long_review(
@@ -3174,22 +4095,26 @@ fn review_preview_flip_preserves_clearance() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_long_request_scrolls_without_moving_actions_or_the_uplink_name() {
-    use crate::daemon::{AgentPermissionRequest, JobRef};
+async fn a_long_review_scrolls_without_moving_actions_or_the_title() {
     let mut h = live_hud();
-    let card = TrustedPresentation::AgentPermission {
+    let prompt = ReviewPrompt {
+        review_id: 1,
         presentation_id: 1,
-        uplink_name: "Studio".into(),
-        request: AgentPermissionRequest {
-            job_ref: JobRef(uuid::Uuid::new_v4()),
-            request_id: "1".into(),
-            title: format!("{}{}", "Check settings ".repeat(95), "Final line"),
-            allow_once: Some("one".into()),
-            reject_once: None,
-        },
+        deadline: Instant::now() + Duration::from_secs(30),
+        details: Arc::new(ReviewDetails {
+            action: ReviewAction::OpenUrl,
+            target: Some("https://example.invalid/".into()),
+            application: None,
+            display: None,
+            effect: Some("Check settings ".repeat(95)),
+        }),
+    };
+    let card = TrustedPresentation::DesktopReview {
+        prompt: prompt.clone(),
+        preview: None,
     };
     h.present_context(
-        scene(PillState::Running),
+        scene(PillState::Reviewing(prompt)),
         Some(HudContext {
             presentation: HudPresentation::Trusted(card),
             ..Default::default()
@@ -3198,9 +4123,8 @@ async fn a_long_request_scrolls_without_moving_actions_or_the_uplink_name() {
     .unwrap();
     let before = h.pill.clone().unwrap();
     let l = h.layout.as_ref().unwrap();
-    assert_eq!(l.card.as_ref().unwrap().title, "ACP Studio");
     assert_eq!(
-        h.windows.permission_hit,
+        h.windows.review_hit,
         Some((1, l.card.as_ref().unwrap().detail_viewport(l.scale)))
     );
     let controls = (l.stop, l.confirm, l.cancel);

@@ -4,7 +4,8 @@ use futures::stream;
 use std::sync::Mutex;
 use tokio::sync::broadcast;
 
-use super::{driver::Held, *};
+use super::driver::{Action, Held};
+use super::*;
 
 #[derive(Clone)]
 pub struct FakeDesktop {
@@ -22,6 +23,15 @@ struct State {
     pointer: (i32, i32),
     buttons: [bool; 2],
     recorded: Vec<Primitive>,
+    #[cfg(test)]
+    text_units: std::collections::VecDeque<TextUnit>,
+}
+
+#[cfg(test)]
+enum TextUnit {
+    Complete,
+    Drift,
+    ShortWrite,
 }
 
 impl Default for FakeDesktop {
@@ -55,11 +65,20 @@ impl FakeDesktop {
                 monitors,
                 desktop,
                 frame: RgbaImage::new(desktop.width, desktop.height),
-                active_window: None,
+                // Clear entry evidence must identify the captured foreground.
+                active_window: Some(WindowInfo {
+                    id: "fake".into(),
+                    title: String::new(),
+                    app: Some("Fake".into()),
+                    editable: None,
+                    bounds: None,
+                }),
                 windows: None,
                 pointer: (desktop.x, desktop.y),
                 buttons: [false; 2],
                 recorded: Vec::new(),
+                #[cfg(test)]
+                text_units: Default::default(),
             })),
             events: broadcast::channel(256).0,
         })
@@ -158,6 +177,9 @@ impl FakeDesktop {
 }
 
 impl Driver for FakeDesktop {
+    fn supports_bounded_hold(&self) -> bool {
+        true
+    }
     fn core(&self) -> &DesktopCore {
         &self.core
     }
@@ -179,8 +201,73 @@ impl Driver for FakeDesktop {
         Ok(image::imageops::crop_imm(&s.frame, x, y, bounds.width, bounds.height).to_image())
     }
 
-    fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
-        Ok(self.state.lock().unwrap().active_window.clone())
+    fn preflight_target<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+        Box::pin(async move {
+            let state = self.state.lock().unwrap();
+            let original = &target.evidence;
+            let Some(expected) = &original.foreground else {
+                return CheckResult::Unavailable;
+            };
+            let Some(window) = &state.active_window else {
+                return CheckResult::Changed;
+            };
+            if expected.id != window.id
+                || expected.app != window.app
+                || original.geometry.map(|g| g.outer_bounds) != window.bounds
+            {
+                return CheckResult::Changed;
+            }
+            if original.geometry.is_none() || (target.anchor.is_some() && original.hit.is_none()) {
+                return CheckResult::Matched;
+            }
+            let sample = target.anchor.map(|anchor| viewport::ResolvedPoint {
+                anchor,
+                region: None,
+            });
+            target.check(
+                crate::surface::SurfaceKind::Native,
+                None,
+                original,
+                sample.as_ref(),
+            )
+        })
+    }
+
+    fn probe_app_exclusion(&self, _: Rect, apps: &[String]) -> AppCoverage {
+        let state = self.state.lock().unwrap();
+        let Some(visible) = &state.windows else {
+            return AppCoverage::Uncertain;
+        };
+        if visible.iter().any(|w| w.excluded(apps))
+            || state
+                .active_window
+                .as_ref()
+                .is_some_and(|w| semantic::app_excluded(apps, || w.app.as_deref()))
+        {
+            AppCoverage::Excluded
+        } else {
+            AppCoverage::Covered
+        }
+    }
+
+    fn active_window(
+        &self,
+        _: &[String],
+    ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError> {
+        Ok(self.state.lock().unwrap().active_window.clone().map(|w| {
+            let identity = WindowIdentity::from(&w);
+            (w, identity)
+        }))
+    }
+
+    fn hit_test(&self, point: (i32, i32), _: &WindowIdentity) -> Option<WindowIdentity> {
+        self.state
+            .lock()
+            .unwrap()
+            .active_window
+            .as_ref()
+            .filter(|w| w.bounds.is_some_and(|b| b.contains(point.0, point.1)))
+            .map(WindowIdentity::from)
     }
 
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
@@ -224,13 +311,46 @@ impl Driver for FakeDesktop {
         Ok(())
     }
 
-    async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
-        driver::type_chars(text, |ch| {
+    async fn type_text(&self, text: &str, edge: &Action<'_, Self>) -> Result<(), DesktopError> {
+        let direct = edge
+            .target()
+            .is_none()
+            .then(|| edge.text_window())
+            .transpose()?;
+        for ch in text.chars() {
+            edge.check()?;
+            #[cfg(test)]
+            let unit = self.state.lock().unwrap().text_units.pop_front();
+            #[cfg(test)]
+            if matches!(unit, Some(TextUnit::Drift)) {
+                self.set_active_window(None);
+            }
+            edge.preflight().await?;
+            if let Some(expected) = &direct
+                && self
+                    .active_window(&[])?
+                    .is_none_or(|(_, live)| &live != expected)
+            {
+                return Err(DesktopError::Preflight(
+                    crate::control::RefusalCode::StaleTarget,
+                ));
+            }
             let key = ch.to_string();
+            edge.dispatched();
+            #[cfg(test)]
+            if matches!(unit, Some(TextUnit::ShortWrite)) {
+                return Err(DesktopError::Backend("Short text write".into()));
+            }
             self.key(&key, true)?;
-            self.key(&key, false)
-        })
-        .await
+            self.key(&key, false)?;
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    async fn text_entry_evidence(&self) -> Result<TextEntryEvidence, DesktopError> {
+        let window = self.active_window(&[])?.map(|(_, identity)| identity);
+        Ok(TextEntryEvidence::Clear.sampled_in(window))
     }
 
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
@@ -287,5 +407,127 @@ impl Driver for FakeDesktop {
             bounds: Some(bounds),
         });
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::{HeldGroup, RefusalCode};
+    use futures::StreamExt;
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+
+    fn pin(d: &FakeDesktop, frame: &Observation) -> TargetBinding {
+        let binding = d.binding().reference;
+        TargetBinding {
+            observation: ObservationRef {
+                surface_id: binding.surface_id,
+                observation_id: frame.observation_id.try_into().unwrap(),
+            },
+            evidence: SurfaceEvidence {
+                binding,
+                topology_revision: 1,
+                layout_revision: 1,
+                source_revision: d.source_revision(frame.observation_id),
+                foreground: d.window_identity(frame),
+                geometry: d.window_geometry(frame.observation_id),
+                hit: None,
+            },
+            anchor: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn drift_stops_before_the_next_down_and_preserves_the_prefix() {
+        use TextUnit::*;
+        for (units, prefix, drift) in [
+            (vec![Drift], false, true),
+            (vec![Complete, Drift], true, true),
+            (vec![ShortWrite], false, false),
+            (vec![Complete, ShortWrite], true, false),
+        ] {
+            let d = FakeDesktop::new();
+            let frame = d.observe(Default::default()).await.unwrap();
+            let sent = Arc::new(AtomicBool::new(false));
+            let mut events = d.events();
+            d.state.lock().unwrap().text_units = units.into();
+            let error = <dyn DesktopBackend>::with_target(
+                pin(&d, &frame),
+                Instant::now() + Duration::from_secs(1),
+                sent.clone(),
+                d.apply(
+                    frame.observation_id,
+                    Primitive::Text("😀bc".into()),
+                    Default::default(),
+                ),
+            )
+            .await
+            .unwrap_err();
+            if drift {
+                assert!(matches!(
+                    error,
+                    DesktopError::Preflight(RefusalCode::StaleTarget)
+                ));
+            } else {
+                assert!(matches!(error, DesktopError::Backend(_)));
+            }
+            assert_eq!(sent.load(Ordering::Relaxed), prefix || !drift);
+            if prefix {
+                for down in [true, false] {
+                    assert!(matches!(events.next().await.unwrap().unwrap().kind,
+                        InputKind::Key { key, pressed } if key == "😀" && pressed == down));
+                }
+            }
+            assert!(futures::poll!(events.next()).is_pending());
+            assert!(d.recorded().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_between_units_leaves_a_complete_pair() {
+        let d = FakeDesktop::new();
+        let frame = d.observe(Default::default()).await.unwrap();
+        let sent = Arc::new(AtomicBool::new(false));
+        let mut events = d.events();
+        let mut typing = Box::pin(<dyn DesktopBackend>::with_target(
+            pin(&d, &frame),
+            Instant::now() + Duration::from_millis(1),
+            sent.clone(),
+            d.apply(
+                frame.observation_id,
+                Primitive::Text("ab".into()),
+                Default::default(),
+            ),
+        ));
+        assert!(futures::poll!(&mut typing).is_pending());
+        assert!(sent.load(Ordering::Relaxed));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(matches!(typing.await, Err(DesktopError::Cancelled)));
+        for down in [true, false] {
+            assert!(matches!(events.next().await.unwrap().unwrap().kind,
+                InputKind::Key { key, pressed } if key == "a" && pressed == down));
+        }
+        assert!(futures::poll!(events.next()).is_pending());
+    }
+
+    #[tokio::test]
+    async fn refused_button_hold_leaves_the_pointer_in_place() {
+        let d = FakeDesktop::new();
+        let frame = d.observe(Default::default()).await.unwrap();
+        let mut target = pin(&d, &frame);
+        target.anchor = Some((50, 60));
+        let group = HeldGroup::Button {
+            button: MouseButton::Left,
+            anchor: NormPoint::from_pixel(frame.bounds, 50, 60).unwrap(),
+        };
+        d.set_active_window(None);
+        assert!(matches!(
+            d.press_group(group, target, Default::default()).await,
+            Err(DesktopError::Preflight(RefusalCode::StaleTarget))
+        ));
+        assert_eq!(d.pointer().unwrap(), Some((0, 0, false, false)));
     }
 }

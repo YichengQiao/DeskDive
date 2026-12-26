@@ -2,6 +2,16 @@ use super::*;
 use crate::i18n::MsgKey;
 use companion::{CompanionSurface, Helmet, Motion, SkinCatalog, SkinLoadOutcome, SkinWorker};
 
+impl HudContext {
+    pub(in crate::overlay) fn allows_sharing(&self, state: &PillState) -> bool {
+        self.presentation == HudPresentation::None
+            && !matches!(
+                state,
+                PillState::Paused | PillState::Terminated | PillState::Reviewing(_)
+            )
+    }
+}
+
 struct Drag {
     start: (i32, i32),
     grab: (i32, i32),
@@ -14,6 +24,7 @@ struct Drag {
 #[derive(Default)]
 pub(in crate::overlay) struct Chrome {
     pub compact: bool,
+    pub sharing: bool,
     visible: bool,
     pub tray: TrayAvailability,
     pub open: bool,
@@ -83,6 +94,18 @@ impl Chrome {
         self.available = update.available;
         self.invalidate();
         true
+    }
+
+    pub(in crate::overlay) fn set_foreground(&mut self, view: Option<Foreground>) {
+        if self.panel.foreground.is_some() && view.is_none() {
+            self.panel.reset();
+        }
+        self.panel.foreground = view;
+        self.invalidate();
+    }
+
+    pub(in crate::overlay) fn foreground(&self) -> Option<&Foreground> {
+        self.panel.foreground.as_ref()
     }
 
     pub fn invalidate(&mut self) {
@@ -220,9 +243,8 @@ impl Chrome {
     }
 
     pub fn resolved_style(&self, style: HudStyle) -> HudStyle {
-        // A hidden tray-only surface or a tucked helmet cannot convey REC.
-        // Remember the configured style for the instant recording ends.
-        if self.model.recording.is_active() {
+        // A hidden tray or tucked helmet cannot convey a persistent indicator.
+        if self.sharing || self.model.recording.is_active() {
             return HudStyle::Pill;
         }
         self.tray.resolved_style(style, self.panel.last_visible)
@@ -254,8 +276,9 @@ impl Chrome {
         layout: &mut PillLayout,
     ) {
         self.remember_style(options.style);
+        layout.sharing = self.sharing;
         layout.update_recording(&self.model.recording);
-        if layout.recording.is_some() {
+        if self.sharing || layout.recording.is_some() {
             layout.reserve_recording(state);
         }
         let compact = self.uses_companion(state, presentation, live, options);
@@ -420,7 +443,7 @@ impl Chrome {
         layout: &mut PillLayout,
         options: &HudOptions,
         pill: &PillState,
-        animation: &Animation,
+        (animation, speaking): (&Animation, bool),
         now: Instant,
         fonts: &mut cosmic_text::FontSystem,
     ) -> ResultOf<Pixmap> {
@@ -440,13 +463,7 @@ impl Chrome {
             self.ensure_panel_view(layout, options, pill, fonts)?;
             return Ok(Pixmap::new(1, 1).unwrap());
         }
-        let state = companion::expression(
-            pill,
-            animation.phase(),
-            !animation.partial.is_empty(),
-            self.motion.done,
-            now,
-        );
+        let state = companion::expression(pill, animation.phase(), speaking, self.motion.done, now);
         let paused = *pill == PillState::Paused;
         self.motion
             .update(now, state, self.open, paused, self.skin.as_ref());

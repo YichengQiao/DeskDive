@@ -52,6 +52,7 @@ pub(super) struct ActionFeedback {
     desktop: Arc<dyn DesktopBackend>,
     motor: Arc<dyn Motor>,
     cues: Feedback,
+    workflow: Option<Arc<block::WorkflowScope>>,
     state: Arc<Mutex<ActionState>>,
 }
 
@@ -122,7 +123,11 @@ fn grounded(event: &MotorEvent, source: (u64, Rect)) -> Option<HudTarget> {
 }
 
 impl ActionFeedback {
-    pub(super) fn attach(work: &mut Work, cues: Feedback) {
+    pub(super) fn attach(
+        work: &mut Work,
+        cues: Feedback,
+        workflow: Option<Arc<block::WorkflowScope>>,
+    ) {
         let mut state = ActionState::default();
         if let Some(last) = &work.last {
             state.remember(last);
@@ -131,6 +136,7 @@ impl ActionFeedback {
             desktop: work.desktop.clone(),
             motor: work.motor.clone(),
             cues,
+            workflow,
             state: Arc::new(Mutex::new(state)),
         });
         work.desktop = observer.clone();
@@ -255,6 +261,63 @@ impl Motor for ActionFeedback {
 }
 
 impl DesktopBackend for ActionFeedback {
+    fn preflight<'a>(
+        &'a self,
+        t: &'a crate::desktop::TargetBinding,
+    ) -> BoxFuture<'a, crate::desktop::CheckResult> {
+        if let Some(scope) = &self.workflow {
+            let check = scope.check_target(t);
+            if check != crate::desktop::CheckResult::Matched {
+                return Box::pin(std::future::ready(check));
+            }
+        }
+        self.desktop.preflight(t)
+    }
+
+    fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+        self.desktop.text_entry_evidence()
+    }
+
+    fn binding(&self) -> SurfaceBinding {
+        self.desktop.binding()
+    }
+    fn check_app_exclusion(&self, source: Rect, apps: &[String]) -> crate::desktop::CheckResult {
+        self.desktop.check_app_exclusion(source, apps)
+    }
+    fn app_coverage(&self, source: Rect, apps: &[String]) -> crate::desktop::AppCoverage {
+        self.desktop.app_coverage(source, apps)
+    }
+
+    fn window_identity(&self, frame: &Observation) -> Option<crate::desktop::WindowIdentity> {
+        self.desktop.window_identity(frame)
+    }
+    fn hit_window(
+        &self,
+        point: (i32, i32),
+        foreground: &crate::desktop::WindowIdentity,
+    ) -> Option<crate::desktop::WindowIdentity> {
+        self.desktop.hit_window(point, foreground)
+    }
+    fn window_geometry(&self, id: u64) -> Option<crate::desktop::WindowGeometry> {
+        self.desktop.window_geometry(id)
+    }
+
+    fn open_url<'a>(
+        &'a self,
+        url: &'a str,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<DispatchDisposition, DesktopError>> {
+        self.desktop.open_url(url, cancel)
+    }
+
+    fn layout_revision(&self, id: u64) -> Option<u64> {
+        self.desktop.layout_revision(id)
+    }
+
+    fn source_revision(&self, id: u64) -> u64 {
+        self.desktop.source_revision(id)
+    }
+
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
         Box::pin(async move {
             {
@@ -264,6 +327,9 @@ impl DesktopBackend for ActionFeedback {
                 }
             }
             let observation = self.desktop.observe(request).await?;
+            if let Some(scope) = &self.workflow {
+                scope.check_frame(self.desktop.as_ref(), &observation)?;
+            }
             self.state.lock().unwrap().remember(&observation);
             Ok(observation)
         })

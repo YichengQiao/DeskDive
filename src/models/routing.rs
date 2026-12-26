@@ -1,14 +1,15 @@
 //! Resolve only active profiles. The parsed configuration never owns an API key.
-use std::{collections::BTreeMap, env, fmt, fs, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, env, fs, path::Path, sync::Arc, time::Duration};
 
 use futures::{FutureExt, future::BoxFuture};
 use url::Url;
 
+pub(crate) use super::brain::transport::Transport;
 use super::{
     Brain, BrainEvent, BrainInput, BrainPlan, Check, Ctx, Decider, DecisionPlan, EnginePresetId,
     Input, LocalDecider, ModelBundle, ModelCapabilities, ModelError, MotorPlan, NoopDecider,
     Output, SpeechPlan, Verdict, VerificationPlan, Verify, WireProtocol, aggregate, brain,
-    brain::{chat::Protocol, transport::Transport},
+    brain::chat::Protocol,
     decider,
     exchange::{
         bounded,
@@ -17,6 +18,7 @@ use super::{
     motor, speech, verify, wire,
 };
 pub use super::{ProfileConfig, Routes, RoutingConfig};
+use crate::config::{ControlSettings, SecretValue};
 
 /// Local observations, direct coordinates and OS checks work without credentials.
 impl Default for RoutingConfig {
@@ -102,6 +104,10 @@ impl RoutingConfig {
 }
 
 fn validate(profile: &ProfileConfig) -> Result<(), ModelError> {
+    if matches!(profile.adapter.as_str(), "gemini-http" | "gemini-live") {
+        let live = (profile.adapter == "gemini-live").then(brain::Vision::default);
+        brain::gemini_http::generation_config(profile, live)?;
+    }
     if let Some(name) = &profile.api_key_env
         && (name.is_empty()
             || name.starts_with(|c: char| c.is_ascii_digit())
@@ -117,15 +123,15 @@ fn validate(profile: &ProfileConfig) -> Result<(), ModelError> {
     Ok(())
 }
 
-struct Secret(String);
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[REDACTED]")
-    }
-}
-
 impl ProfileConfig {
+    pub(crate) fn apply_grounding(&mut self, control: &ControlSettings) {
+        self.grounding_space = control.grounding_space;
+        self.grounding_max_tokens = control.grounding_max_tokens;
+        self.vision_format = control.vision_format;
+        self.grounding_format = control.grounding_format;
+        self.grounding_refine = control.grounding_refine;
+    }
+
     fn new(adapter: &str) -> Self {
         Self {
             adapter: adapter.into(),
@@ -137,6 +143,7 @@ impl ProfileConfig {
             cache: None,
             timeout_secs: None,
             vision_max_edge: None,
+            ..Default::default()
         }
     }
 
@@ -160,37 +167,16 @@ impl ProfileConfig {
         if self.adapter == "ollama" {
             return super::catalog::ollama_cloud_key(self.endpoint.as_deref()?);
         }
-        if self.adapter != "aggregate"
-            && self.endpoint.as_deref().is_some_and(|endpoint| {
-                Url::parse(endpoint).is_ok_and(|url| super::catalog::is_local_host(&url))
-            })
-        {
-            return None;
-        }
-        Some(match self.adapter.as_str() {
-            "deepseek-chat" => "DEEPSEEK_API_KEY",
-            "gemini-live" | "gemini-http" => "GEMINI_API_KEY",
-            "qwen-omni-realtime" => "DASHSCOPE_API_KEY",
-            "anthropic" => "ANTHROPIC_API_KEY",
-            "cerebras" => "CEREBRAS_API_KEY",
-            "aggregate" => "DESKDIVE_ROUTER_KEY",
-            // Compatible local servers commonly run without authentication.
-            // Never send the default OpenAI key to a custom compatible host.
-            "openai-compat"
-            | "openai-responses"
-            | "openai-realtime"
-            | "openai-decisions"
-            | "openai-transcription"
-            | "openai-transcribe"
-            | "openai-stt"
-                if self.endpoint.as_deref().is_none_or(|url| {
-                    Url::parse(url).is_ok_and(|u| u.host_str() == Some("api.openai.com"))
-                }) =>
-            {
-                "OPENAI_API_KEY"
-            }
-            _ => return None,
-        })
+        let protocol = match self.adapter.as_str() {
+            "deepseek-chat" | "cerebras" => WireProtocol::OpenAiChat,
+            adapter => WireProtocol::from_name(adapter)?,
+        };
+        let url = self.endpoint_url().ok().and_then(|s| Url::parse(s).ok());
+        super::catalog::default_env_var(
+            EnginePresetId::from_kind(&self.adapter),
+            protocol,
+            url.as_ref(),
+        )
     }
 
     pub fn endpoint_url(&self) -> Result<&str, ModelError> {
@@ -208,7 +194,9 @@ impl ProfileConfig {
                 }
                 "gemini-live" => Some("wss://generativelanguage.googleapis.com"),
                 "openai-realtime" => Some("wss://api.openai.com/v1/realtime"),
-                "gemini-http" => Some("https://generativelanguage.googleapis.com"),
+                "gemini-http" | "gemini-decisions" => {
+                    Some("https://generativelanguage.googleapis.com")
+                }
                 "openai-compat"
                 | "openai-responses"
                 | "openai-decisions"
@@ -246,59 +234,82 @@ pub async fn authenticate_realtime(
     provider: &crate::config::ProviderConfig,
     store: &dyn crate::config::CredentialsStore,
 ) -> bool {
-    async fn handshake(profile: &ProfileConfig, key: &str) -> Result<(), ModelError> {
-        use brain::transport::{Transport, invalid_response, receive, send};
-        let mut socket;
-        let result = match profile.adapter.as_str() {
-            "gemini-live" => {
-                let (url, model) = brain::gemini_live::route(profile)?;
-                socket = Transport::new(url.as_str(), Some(key), "x-goog-api-key")?
-                    .connect("")
-                    .await?;
-                send(&mut socket,serde_json::json!({"setup":{"model":format!("models/{model}"),"generationConfig":{"responseModalities":["AUDIO"]}}})).await?;
-                receive(&mut socket)
-                    .await?
-                    .filter(|ack| ack["setupComplete"].is_object())
-                    .map(|_| ())
-                    .ok_or_else(invalid_response)
-            }
-            "openai-realtime" => {
-                socket = Transport::realtime(wire::realtime::route(profile)?, Some(key))?
-                    .connect("")
-                    .await?;
-                wire::realtime::configure(&mut socket, serde_json::json!({})).await
-            }
-            "qwen-omni-realtime" => {
-                socket =
-                    Transport::realtime(brain::qwen_omni_realtime::route(profile)?, Some(key))?
-                        .connect("")
-                        .await?;
-                brain::qwen_omni_realtime::configure(&mut socket, serde_json::json!({})).await
-            }
-            _ => return Err(invalid_response()),
-        };
-        let _ = socket.close(None).await;
-        result
-    }
-    let Ok((Some(key), _)) = store.resolve(provider) else {
+    if !matches!(
+        provider.profile().adapter.as_str(),
+        "gemini-live" | "openai-realtime" | "qwen-omni-realtime"
+    ) {
         return false;
-    };
-    handshake(&provider.profile(), key.expose()).await.is_ok()
+    }
+    crate::diagnostics::probe_routed(provider, store)
+        .await
+        .is_ok_and(|report| report.authenticated == Some(true))
 }
 
-fn secret(variable: &str) -> Option<Secret> {
+/// An upgrade establishes reachability. Only the protocol acknowledgement
+/// confirms a usable session. Non-realtime sockets have no such check.
+pub(crate) async fn probe_socket(
+    profile: &ProfileConfig,
+    vision: brain::Vision,
+    url: Url,
+    key: Option<&str>,
+    timeout: Duration,
+) -> Result<Option<bool>, ModelError> {
+    use brain::transport::{receive_live, send};
+    use tokio::time::{Instant, timeout_at};
+    let transport = if profile.adapter == "gemini-live" {
+        Transport::new(url.as_str(), key, "x-goog-api-key")?
+    } else {
+        Transport::realtime(url, key)?
+    };
+    let deadline = Instant::now() + timeout;
+    let mut socket = timeout_at(deadline, transport.connect(""))
+        .await
+        .map_err(|_| ModelError::DeadlineExceeded)??;
+    let configure = async {
+        match profile.adapter.as_str() {
+            "gemini-live" => {
+                let (_, model) = brain::gemini_live::route(profile)?;
+                let setup = serde_json::json!({"setup":{
+                    "model":format!("models/{model}"),
+                    "generationConfig":brain::gemini_http::generation_config(profile, Some(vision))?
+                }});
+                send(&mut socket, setup).await?;
+                let ack = receive_live(&mut socket).await?;
+                Ok(Some(
+                    ack.is_some_and(|msg| msg["setupComplete"].is_object()),
+                ))
+            }
+            "openai-realtime" => wire::realtime::configure(&mut socket, serde_json::json!({}))
+                .await
+                .map(|_| Some(true)),
+            "qwen-omni-realtime" => {
+                brain::qwen_omni_realtime::configure(&mut socket, serde_json::json!({}))
+                    .await
+                    .map(|_| Some(true))
+            }
+            _ => Ok(None),
+        }
+    };
+    let result = timeout_at(deadline, configure).await;
+    let _ = timeout_at(deadline, socket.close(None)).await;
+    Ok(match result {
+        Ok(Ok(accepted)) => accepted,
+        _ => Some(false),
+    })
+}
+
+fn secret(variable: &str) -> Option<SecretValue> {
     env::var(variable)
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .map(SecretValue::new)
+        .filter(|s| !s.expose().trim().is_empty())
         .or_else(|| {
             let home = env::home_dir()?;
             crate::config::EnvFileStore::new(home.join(".config/deskdive/env"))
                 .lookup(variable)
                 .ok()
                 .flatten()
-                .map(|s| s.expose().to_owned())
         })
-        .map(Secret)
 }
 
 pub fn credential_present(variable: &str) -> bool {
@@ -317,7 +328,7 @@ pub async fn endpoint_reachable(url: &Url) -> bool {
     )
 }
 
-fn resolve_key(name: &str, profile: &ProfileConfig) -> Result<Option<Secret>, ModelError> {
+fn resolve_key(name: &str, profile: &ProfileConfig) -> Result<Option<SecretValue>, ModelError> {
     let Some(variable) = profile.credential_env() else {
         return Ok(None);
     };
@@ -350,6 +361,9 @@ struct RoutedBrain {
 }
 
 impl Brain for RoutedBrain {
+    fn check_memory_reload(&self) -> Result<(), crate::models::ModelError> {
+        self.client.check_memory_reload()
+    }
     fn supports_pointing(&self) -> bool {
         self.client.supports_pointing()
     }
@@ -373,7 +387,7 @@ impl Brain for RoutedBrain {
 
 struct Selected {
     profile: ProfileConfig,
-    key: Option<Secret>,
+    key: Option<SecretValue>,
     gateway: Option<Arc<aggregate::Gateway>>,
     billing: Billing,
     vision: brain::Vision,
@@ -418,7 +432,7 @@ impl Selected {
     }
 
     fn key(&self) -> Option<&str> {
-        self.key.as_ref().map(|key| key.0.as_str())
+        self.key.as_ref().map(SecretValue::expose)
     }
 
     fn chat_wire(&self) -> Result<(Protocol, Transport), ModelError> {
@@ -433,7 +447,7 @@ impl Selected {
         }
         let codec = match profile.adapter.as_str() {
             "anthropic" => Protocol::Anthropic {
-                thinking_budget: brain::anthropic::thinking_budget(profile)?,
+                thinking: brain::anthropic::thinking(profile)?,
             },
             "ollama" => Protocol::Ollama {
                 think: brain::ollama::think(profile)?,
@@ -491,10 +505,11 @@ pub fn build_models(config: &RoutingConfig) -> Result<ModelBundle, ModelError> {
         validate(&profile)?;
         let key = resolve_key(name, &profile)?;
         let gateway = if profile.adapter == "aggregate" {
-            Some(aggregate::Gateway::new(
+            Some(aggregate::Gateway::build_with_lifecycle(
                 &profile,
-                key.as_ref().map(|k| k.0.as_str()),
+                key.as_ref().map(SecretValue::expose),
                 Billing::default(),
+                profile.lifecycle.unwrap_or_default(),
             )?)
         } else {
             None
@@ -531,7 +546,7 @@ pub fn build_models(config: &RoutingConfig) -> Result<ModelBundle, ModelError> {
         Arc::new(NoopDecider),
         verifier,
         !matches!(profile.adapter.as_str(), "disabled" | "os"),
-        false,
+        None,
     )
 }
 
@@ -586,37 +601,29 @@ impl super::RoutePlan {
                 .get(&route.provider_name)
                 .ok_or_else(|| ModelError::Config("Unknown route provider".into()))?
                 .clone();
-            provider.model = route.model.clone();
-            provider.endpoint = Some(route.endpoint.0.clone());
-            if let super::CredentialRef::EnvVar(var)
-            | super::CredentialRef::Stored {
-                env_override: Some(var),
-                ..
-            } = &route.credential
-            {
-                provider.api_key_env = Some(var.clone());
-            }
+            route.project_provider(&mut provider);
             let vision = brain::Vision::from(&provider);
             let mut profile = provider.profile();
+            if route.role == super::CapabilityRole::Motor {
+                profile.apply_grounding(&app.control);
+            }
             profile.adapter = match (route.protocol, route.engine) {
                 (WireProtocol::OpenAiChat, EnginePresetId::DeepSeek) => "deepseek-chat",
                 (protocol, _) => protocol.profile_adapter(),
             }
             .into();
             validate(&profile)?;
-            let key = store
-                .resolve(&provider)?
-                .0
-                .map(|s| Secret(s.expose().to_owned()));
+            let (key, _) = store.resolve(&provider)?;
             let billing = billing_for(route);
             let gateway = if route.protocol == WireProtocol::Aggregate {
                 if let Some((_, gateway)) = gateways.iter().find(|(r, _)| r.same_wire(route)) {
                     Some(gateway.clone())
                 } else {
-                    let gateway = aggregate::Gateway::new(
+                    let gateway = aggregate::Gateway::build_with_lifecycle(
                         &profile,
-                        key.as_ref().map(|s| s.0.as_str()),
+                        key.as_ref().map(SecretValue::expose),
                         billing.clone(),
+                        profile.lifecycle.unwrap_or_default(),
                     )?;
                     gateways.push((route, gateway.clone()));
                     Some(gateway)
@@ -712,7 +719,7 @@ impl super::RoutePlan {
                 self.verify,
                 VerificationPlan::Disabled | VerificationPlan::OsOnly
             ),
-            app.control.action_block_enabled,
+            Some(&app.control),
         )
     }
 }
@@ -724,8 +731,9 @@ fn assemble_bundle(
     decider: Arc<dyn Decider>,
     verify: Arc<dyn Verify>,
     visual_verification: bool,
-    blocks: bool,
+    control: Option<&ControlSettings>,
 ) -> Result<ModelBundle, ModelError> {
+    let blocks = control.is_some_and(|settings| settings.action_block_enabled);
     let speech_profile = speech_route.for_role("openai-transcribe")?;
     let brain_profile = brain_route.for_role("openai-compat")?;
     let motor_profile = motor_route.for_role("openai-grounding")?;
@@ -735,7 +743,7 @@ fn assemble_bundle(
         _ => brain::MotorMode::Unspecified,
     };
     let speech: Arc<dyn super::Speech> = match &speech_route.gateway {
-        Some(g) => g.clone(),
+        Some(g) => speech::with_voice_gate(g.clone()),
         None if speech_profile.adapter == brain_profile.adapter
             && matches!(
                 speech_profile.adapter.as_str(),
@@ -751,7 +759,7 @@ fn assemble_bundle(
             if !same_route {
                 return Err(ModelError::Config("Gemini Live or Realtime speech and brain must use the same endpoint and model. Select passthrough for microphone input.".into()));
             }
-            Arc::new(speech::Passthrough)
+            speech::with_voice_gate(Arc::new(speech::Passthrough))
         }
         None => speech::bind(
             &speech_profile,
@@ -763,37 +771,71 @@ fn assemble_bundle(
     let key = brain_route.key();
     let billing = brain_route.billing.clone();
     let vision = brain_route.vision.clone();
-    let protocol = brain_route
-        .billing
-        .route()
-        .map(|r| r.protocol)
-        .or_else(|| WireProtocol::from_name(&brain_profile.adapter));
-    let live = matches!(
-        protocol,
-        Some(
-            WireProtocol::GeminiLive
-                | WireProtocol::DashScopeRealtime
-                | WireProtocol::OpenAiRealtime
-                | WireProtocol::Aggregate
-        )
+    let protocol =
+        brain_route.billing.route().map(|r| r.protocol).or_else(|| {
+            match brain_profile.adapter.as_str() {
+                "deepseek-chat" | "cerebras" => Some(WireProtocol::OpenAiChat),
+                name => WireProtocol::from_name(name),
+            }
+        });
+    let mut declared = billing.route().map_or_else(
+        || {
+            protocol
+                .map(|p| p.brain_declaration(brain_profile.tools, brain_profile.duplex))
+                .unwrap_or_default()
+        },
+        |route| route.capabilities.declared,
     );
+    if brain_profile.tools == Some(false)
+        || billing
+            .route()
+            .is_some_and(|r| !r.capabilities.structured_tools)
+    {
+        declared.structured_tools = super::StructuredTools::None;
+    }
     let brain: Arc<dyn Brain> = match protocol {
+        // The legacy gateway always advertises actions in its Brain envelope.
+        Some(WireProtocol::Aggregate)
+            if declared.structured_tools == super::StructuredTools::None =>
+        {
+            return Err(ModelError::Config(
+                "Aggregate Brain requires structured tools".into(),
+            ));
+        }
         Some(WireProtocol::Aggregate) => brain_route
             .gateway
             .as_ref()
             .unwrap()
             .brain(motor_mode, blocks),
-        Some(WireProtocol::OpenAiRealtime) => Arc::new(
-            wire::realtime::OpenAiRealtime::client(&brain_profile, key, motor_mode, false)?
-                .routed(billing, blocks),
-        ),
+        Some(WireProtocol::OpenAiRealtime) => {
+            Arc::new(
+                wire::realtime::OpenAiRealtime::client(&brain_profile, key, motor_mode, false)?
+                    .routed(billing, blocks, declared.structured_tools),
+            )
+        }
         Some(WireProtocol::DashScopeRealtime) => Arc::new(
             brain::qwen_omni_realtime::DashScopeRealtime::client(&brain_profile, key, motor_mode)?
-                .routed(billing, blocks),
+                .routed(billing, blocks, declared.structured_tools),
         ),
-        Some(WireProtocol::GeminiLive) => Arc::new(
-            brain::gemini_live::Live::with_motor(&brain_profile, key, motor_mode, vision)?
-                .routed(billing, blocks),
+        Some(WireProtocol::GeminiLive) => {
+            Arc::new(
+                brain::gemini_live::Live::with_motor(&brain_profile, key, motor_mode, vision)?
+                    .routed(billing, blocks, declared.structured_tools),
+            )
+        }
+        Some(WireProtocol::VllmOmniRealtime) => Arc::new(
+            wire::vllm_omni::client(&brain_profile, key, motor_mode)?.routed(
+                billing,
+                blocks,
+                declared.structured_tools,
+            ),
+        ),
+        Some(WireProtocol::SglangOmniRealtime) => Arc::new(
+            wire::sglang_omni::client(&brain_profile, key, motor_mode)?.routed(
+                billing,
+                blocks,
+                declared.structured_tools,
+            ),
         ),
         Some(WireProtocol::GeminiHttp) => brain_route.http_brain(
             brain::gemini_http::GeminiHttp::wire(&brain_profile, key)?,
@@ -844,11 +886,12 @@ fn assemble_bundle(
         },
         capabilities: ModelCapabilities {
             speech_input: speech_profile.adapter != "disabled",
-            brain_audio_input: live,
-            brain_audio_output: live,
-            brain_video: live,
+            brain_audio_input: declared.audio_input.is_some(),
+            brain_audio_output: declared.audio_output.is_some(),
+            brain_video: declared.vision_input == super::VisionInput::Streaming,
             continuous_motor: matches!(motor_profile.adapter.as_str(), "vla-msgpack" | "aggregate"),
             visual_verification,
+            declared,
         },
     })
 }
@@ -858,7 +901,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn v1_compatibility_projection_keeps_grounding_settings_on_the_motor_only() {
+        let config = RoutingConfig::from_toml_str(
+            r#"
+            version=1
+            [routing]
+            brain="local"
+            motor="local"
+            [providers.local]
+            kind="openai-compat"
+            model="fixture"
+            endpoint="http://127.0.0.1:8001/v1"
+            [control]
+            grounding_space="pixel"
+            grounding_max_tokens=64
+            vision_format="jpeg"
+            grounding_format="answer_tag"
+            grounding_refine="auto"
+        "#,
+        )
+        .unwrap();
+        let motor = &config.profiles[&config.routing.motor];
+        assert_eq!(
+            motor.grounding_space,
+            Some(crate::config::GroundingSpace::Pixel)
+        );
+        assert_eq!(motor.grounding_max_tokens, Some(64));
+        assert_eq!(
+            motor.vision_format,
+            Some(crate::config::VisionImageFormat::Jpeg)
+        );
+        assert_eq!(
+            motor.grounding_format,
+            Some(crate::config::GroundingReplyFormat::AnswerTag)
+        );
+        assert_eq!(
+            motor.grounding_refine,
+            Some(crate::config::GroundingRefineMode::Auto)
+        );
+        let brain = &config.profiles[&config.routing.brain];
+        assert!(brain.grounding_space.is_none());
+        assert!(brain.grounding_max_tokens.is_none());
+    }
+
+    #[test]
     fn resolved_credentials_are_redacted() {
-        assert_eq!(format!("{:?}", Secret("hidden".into())), "[REDACTED]");
+        let mut selected = Selected::builtin("disabled");
+        selected.key = Some(SecretValue::new("hidden"));
+        assert_eq!(selected.key(), Some("hidden"));
+        assert_eq!(format!("{:?}", selected.key), "Some([REDACTED])");
     }
 }

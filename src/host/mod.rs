@@ -1,7 +1,9 @@
+pub mod external;
 pub mod ipc;
 pub mod local;
 pub mod observation;
 
+pub use external::*;
 pub use ipc::IpcHost;
 pub use local::LocalHost;
 
@@ -19,6 +21,27 @@ use crate::{
 };
 
 pub const IPC_PROTOCOL_VERSION: u32 = 2;
+
+/// Owner-authorized local read context. Never serialize the monotonic origin
+/// or the privacy policy to a client. Recheck the scope after async traversal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservationAccess {
+    pub session_id: String,
+    pub binding: crate::surface::SurfaceBinding,
+    pub clock_origin: tokio::time::Instant,
+    pub generation_id: u64,
+    pub topology_revision: u64,
+    pub excluded_apps: Vec<String>,
+}
+
+/// Actual delivered pixels for a derived image. The Owner supplies the
+/// original observation stamp, surface geometry and source raster.
+#[derive(Clone, Copy, Debug)]
+pub struct DeliveredView {
+    pub view_id: crate::desktop::ViewId,
+    pub roi: Rect,
+    pub raster: (u32, u32),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ReviewId(pub u64);
@@ -153,33 +176,47 @@ pub enum PostAction {
 }
 
 impl SubmitOptions {
+    fn point_action(update: &Update) -> bool {
+        use crate::{control::Action, models::Target};
+        matches!(update, Update::Ready(
+            Action::Move { target }
+            | Action::Click { target, .. }
+            | Action::Scroll { target, .. }
+        ) if matches!(target, Target::Point(_)))
+    }
+
+    /// Only automatic images beyond the existing point contract need
+    /// desktop_post_v1 negotiation. Workflows negotiate separately.
+    pub(crate) fn extended_post(self, update: &Update) -> bool {
+        use crate::control::{Action, ActionBlockStep};
+        self.return_observation
+            && self.post_action == PostAction::Automatic
+            && match update {
+                Update::Ready(
+                    Action::Move { .. } | Action::Click { .. } | Action::Scroll { .. },
+                ) => !Self::point_action(update),
+                Update::Ready(Action::Drag { .. } | Action::Text(_) | Action::Key { .. }) => true,
+                Update::Block(block) => block
+                    .steps()
+                    .iter()
+                    .any(|step| !matches!(step, ActionBlockStep::Wait { .. })),
+                _ => false,
+            }
+    }
+
     pub(crate) fn validate(
         self,
         owner: Option<GrantOwner>,
         update: &Update,
     ) -> Result<(), HostError> {
-        use crate::{control::Action, models::Target};
         if self == Self::default()
             || owner == Some(GrantOwner::Mcp)
-                && matches!(
-                    update,
-                    Update::Ready(
-                        Action::Move {
-                            target: Target::Point(_)
-                        } | Action::Click {
-                            target: Target::Point(_),
-                            ..
-                        } | Action::Scroll {
-                            target: Target::Point(_),
-                            ..
-                        }
-                    )
-                )
+                && (Self::point_action(update) || self.extended_post(update))
         {
             return Ok(());
         }
         Err(HostError::Invalid(
-            "Submission options require an MCP point move, click or scroll".into(),
+            "Invalid MCP post-action options for this update".into(),
         ))
     }
 }
@@ -204,13 +241,26 @@ pub struct SubmitOptions {
 pub struct SubmitReply {
     pub outcome: SubmissionOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_progress: Option<ReviewProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation: Option<HostObservation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewProgress {
+    pub completed_steps: usize,
+    pub planned_steps: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HostObservation {
     pub observation_id: u64,
+    #[cfg(any(all(test, unix), target_os = "macos"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr: Option<crate::desktop::semantic::ocr::Ocr>,
     pub bounds: Rect,
+    #[serde(with = "crate::daemon::ipc::image")]
     pub image: Vec<u8>,
     #[serde(default)]
     pub monitors: Vec<MonitorInfo>,
@@ -238,10 +288,12 @@ pub struct ObserveToken {
     pub raw_digest: u128,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ObserveResult {
     Full(HostObservation),
     Unchanged {
+        #[serde(with = "crate::decimal")]
         observation_id: u64,
         bounds: Rect,
         monitors: Vec<MonitorInfo>,
@@ -270,6 +322,12 @@ pub enum HostError {
 }
 
 pub trait Host: Send + Sync {
+    /// Optional IPC v2 extension. Probe before registration. A missing
+    /// extension never authorizes a legacy screenshot for a semantic read.
+    fn external(&self) -> Option<&dyn ExternalHost> {
+        None
+    }
+
     fn status(&self) -> BoxFuture<'_, Result<ControlStatus, HostError>>;
     fn observe(
         &self,
@@ -304,6 +362,7 @@ pub trait Host: Send + Sync {
                 ));
             }
             Ok(SubmitReply {
+                review_progress: None,
                 outcome: self.submit(owner, envelope, update).await?,
                 observation: None,
             })

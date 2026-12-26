@@ -59,9 +59,11 @@ def conversation(messages):
 def chat_inputs(processor, messages):
     template = processor.apply_chat_template
     params = inspect.signature(template).parameters
+    accepts_kwargs = any(p.kind == p.VAR_KEYWORD for p in params.values())
     options = {}
-    if "enable_thinking" in params or any(p.kind == p.VAR_KEYWORD for p in params.values()):
-        options["enable_thinking"] = False
+    for flag in ("enable_thinking", "thinking"):
+        if flag in params or accepts_kwargs:
+            options[flag] = False
     return template(
         messages, add_generation_prompt=True, tokenize=True,
         return_tensors="pt", return_dict=True, **options,
@@ -98,6 +100,10 @@ def generation_eos_ids(model, processor) -> list[int]:
     return ids
 
 
+def finite_coordinate(value):
+    return type(value) is int or (isinstance(value, float) and math.isfinite(value))
+
+
 def normalize_answer(messages, answer: str) -> str:
     content = next((m["content"] for m in reversed(messages) if m["role"] == "user"), [])
     text = content if isinstance(content, str) else "\n".join(
@@ -109,9 +115,22 @@ def normalize_answer(messages, answer: str) -> str:
         point = json.loads(answer.strip())
     except ValueError:
         return answer
-    if not isinstance(point, dict) or point.keys() != {"x", "y"}:
+    if not isinstance(point, dict):
         return answer
-    if not all(type(v) is int or (isinstance(v, float) and math.isfinite(v)) for v in point.values()):
+    if point.keys() == {"candidates"}:
+        candidates = point["candidates"]
+        if not isinstance(candidates, list) or not candidates:
+            return answer
+        # The client inherits the top-level space. Leave mixed or explicit units alone.
+        if not all(
+            isinstance(item, dict) and item.keys() == {"label", "x", "y"}
+            and isinstance(item["label"], str) and item["label"].strip()
+            and finite_coordinate(item["x"]) and finite_coordinate(item["y"])
+            for item in candidates
+        ):
+            return answer
+        return json.dumps({"candidates": candidates, "space": "norm1000"}, separators=(",", ":"))
+    if point.keys() != {"x", "y"} or not all(map(finite_coordinate, point.values())):
         return answer
     return json.dumps({"x": point["x"], "y": point["y"], "space": "norm1000"}, separators=(",", ":"))
 

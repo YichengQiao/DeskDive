@@ -59,7 +59,7 @@ fn window(id: &str, title: &str) -> WindowInfo {
 mod launch {
     use super::*;
     use deskdive::{
-        control::{Evidence, ResultMsg, SessionState, Update, start_control},
+        control::{Action, Evidence, ResultMsg, SessionState, Update, start_control},
         desktop::{FocusCandidate, InputKind, InterventionSource, win32_plan},
     };
     use std::{env, fs, os::unix::fs::PermissionsExt, time::Duration};
@@ -69,8 +69,10 @@ mod launch {
     enum Case {
         Cold,
         Background,
+        Focus,
         WrongWindow,
         ActivationFailed,
+        BrainRecovery,
         Ambiguous,
         EnumerationFailed,
         Takeover,
@@ -85,6 +87,13 @@ mod launch {
     }
 
     impl DesktopBackend for Browser {
+        fn preflight<'a>(
+            &'a self,
+            target: &'a deskdive::desktop::TargetBinding,
+        ) -> BoxFuture<'a, deskdive::desktop::CheckResult> {
+            self.io.preflight(target)
+        }
+
         fn observe(
             &self,
             request: CaptureRequest,
@@ -107,7 +116,7 @@ mod launch {
         fn list_windows(&self) -> BoxFuture<'_, Result<Option<Vec<FocusCandidate>>, DesktopError>> {
             Box::pin(async move {
                 let first = self.enumerations.fetch_add(1, Ordering::SeqCst) == 0;
-                if first {
+                if first && self.case != Case::Focus {
                     // The launcher has exited. Only the foreground deadline remains.
                     tokio::time::pause();
                 }
@@ -142,8 +151,8 @@ mod launch {
             self.activations.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 match self.case {
-                    Case::Background => self.io.window.store(0x20, Ordering::SeqCst),
-                    Case::ActivationFailed => {
+                    Case::Background | Case::Focus => self.io.window.store(0x20, Ordering::SeqCst),
+                    Case::ActivationFailed | Case::BrainRecovery => {
                         return win32_plan::activation_result(0x20, true, 0x10);
                     }
                     Case::Interrupted => {
@@ -183,15 +192,13 @@ mod launch {
         }
     }
 
-    async fn exercise(case: Case) {
-        const LOG: &str = "DESKDIVE_TEST_LAUNCH_LOG";
-        let target = match case {
-            Case::Cold => "Microsoft Edge",
-            Case::Ambiguous => "Copilot",
-            _ => "Google Chrome",
-        };
+    const LOG: &str = "DESKDIVE_TEST_LAUNCH_LOG";
+
+    async fn in_launch_subprocess(expected_targets: &[&str]) -> bool {
         if env::var_os(LOG).is_none() {
-            // Isolate PATH so the real control path cannot start a browser.
+            // Isolate PATH so the real control path cannot start a browser, and
+            // the XDG data dirs so launch_app does not resolve against
+            // whatever desktop entries the host has installed.
             let dir = tempfile::tempdir().unwrap();
             let launcher = dir.path().join("gtk-launch");
             fs::write(
@@ -200,6 +207,7 @@ mod launch {
             )
             .unwrap();
             fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(dir.path().join("launches"), "").unwrap();
             let output = tokio::process::Command::new(env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -207,6 +215,8 @@ mod launch {
                     "--nocapture",
                 ])
                 .env("PATH", dir.path())
+                .env("XDG_DATA_HOME", dir.path())
+                .env("XDG_DATA_DIRS", dir.path())
                 .env(LOG, dir.path().join("launches"))
                 .output()
                 .await
@@ -217,12 +227,195 @@ mod launch {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert_eq!(
-                fs::read_to_string(dir.path().join("launches")).unwrap(),
-                format!("{target}\n")
-            );
+            let log = fs::read_to_string(dir.path().join("launches")).unwrap();
+            assert_eq!(log.lines().collect::<Vec<_>>(), expected_targets);
+            return false;
+        }
+        true
+    }
+
+    const CALCULATOR: &str = "org.gnome.Calculator";
+
+    fn desktop_entry(id: &str, name: &str) -> std::path::PathBuf {
+        let apps = Path::new(&env::var_os("XDG_DATA_HOME").unwrap()).join("applications");
+        fs::create_dir(&apps).unwrap();
+        let entry = apps.join(format!("{id}.desktop"));
+        fs::write(
+            &entry,
+            format!("[Desktop Entry]\nType=Application\nName={name}\n"),
+        )
+        .unwrap();
+        entry
+    }
+
+    fn launch_app(target: &str) -> Update {
+        Update::SemanticAction {
+            intent: "launch_app".into(),
+            target: target.into(),
+            expected_effect: "Application is in front".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_desktop_id_blocks_launch_by_display_name() {
+        use deskdive::control::ReviewPolicy::{Reduced, Standard, Unattended};
+
+        if !in_launch_subprocess(&[]).await {
             return;
+        }
+        let request = desktop_entry(CALCULATOR, "Calculator").with_file_name("request.json");
+        for tier in [Standard, Reduced, Unattended] {
+            let mut cfg = config();
+            cfg.review_policy = tier;
+            cfg.policy.allowed_apps.push(CALCULATOR.into());
+            cfg.policy.denied_apps.push(CALCULATOR.into());
+            cfg.policy.external = Some(deskdive::config::ExternalPolicy {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r#"read -r request && printf '%s' "$request" > "$0" && echo '{"verdict":"pass"}'"#
+                        .into(),
+                    request.to_str().unwrap().into(),
+                ],
+            });
+            let control = Arc::new(Harness::default()).start_with_config(cfg).await;
+            let header = envelope(&control.status().await.unwrap());
+            let result = control
+                .submit(header, launch_app("Calculator"))
+                .await
+                .unwrap();
+            assert_eq!(
+                result,
+                ResultMsg::Failed("policy_denied".into()),
+                "{tier:?}"
+            );
+            assert!(!request.exists(), "local denial invoked the evaluator");
+            control.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn focus_with_only_a_denylist_resolves_the_destination_app() {
+        for (denied, permitted) in [("chrome", false), ("other", true)] {
+            let io = Arc::new(Harness::default());
+            io.window.store(0x10, Ordering::SeqCst);
+            let desktop = Arc::new(Browser {
+                io: io.clone(),
+                case: Case::Focus,
+                enumerations: AtomicU64::new(0),
+                activations: AtomicU64::new(0),
+            });
+            let mut cfg = config();
+            cfg.policy.denied_apps.push(denied.into());
+            let control = start_control(cfg, desktop.clone(), io, None, offline())
+                .await
+                .unwrap();
+            let header = envelope(&control.status().await.unwrap());
+            let update = Update::SemanticAction {
+                intent: "focus_window".into(),
+                target: "Google Chrome".into(),
+                expected_effect: "Window focused".into(),
+            };
+            let result = control.submit(header, update).await.unwrap();
+            if permitted {
+                assert!(matches!(result, ResultMsg::Verified(_)), "{result:?}");
+            } else {
+                assert_eq!(result, ResultMsg::Failed("policy_denied".into()));
+            }
+            assert_eq!(
+                desktop.activations.load(Ordering::SeqCst),
+                u64::from(permitted)
+            );
+            control.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_and_confirmation_use_the_dispatched_desktop_id() {
+        use deskdive::control::ExecutionMode::{Standard, StepConfirm};
+
+        if !in_launch_subprocess(&[CALCULATOR, CALCULATOR]).await {
+            return;
+        }
+        let entry = desktop_entry(CALCULATOR, "Calculator");
+        for (allowed, target, mode) in [
+            ("calc", "calc", Standard),
+            (CALCULATOR, "Calculator", Standard),
+            (CALCULATOR, "Calculator", StepConfirm),
+        ] {
+            let io = Arc::new(Harness::default());
+            let mut cfg = config();
+            cfg.execution_mode = mode;
+            cfg.policy.allowed_apps = vec![allowed.into()];
+            let control = io.start_with_config(cfg).await;
+            let header = envelope(&control.status().await.unwrap());
+            let result = control.submit(header, launch_app(target)).await.unwrap();
+            if allowed == "calc" {
+                assert_eq!(result, ResultMsg::Failed("policy_denied".into()));
+            } else if mode == StepConfirm {
+                assert!(matches!(result, ResultMsg::Nack { .. }));
+                let id = control.status().await.unwrap().review_id.unwrap();
+                // The visible name now points elsewhere. Approval must keep the original id.
+                fs::rename(&entry, entry.with_file_name("other.desktop")).unwrap();
+                let mut outcomes = control.review_outcomes();
+                io.confirm(id);
+                let (review, result) =
+                    tokio::time::timeout(Duration::from_secs(3), outcomes.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(review, id);
+                assert!(matches!(result.unwrap(), ResultMsg::Verified(_)));
+            } else {
+                assert!(matches!(result, ResultMsg::Verified(_)), "{result:?}");
+            }
+            control.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn resolved_terminal_id_requires_confirmation_in_standard_mode() {
+        use deskdive::{control::ExecutionMode, overlay::ReviewAction};
+
+        const TERMINAL: &str = "org.gnome.Terminal";
+        if !in_launch_subprocess(&[TERMINAL]).await {
+            return;
+        }
+        desktop_entry(TERMINAL, "Term");
+        let io = Arc::new(Harness::default());
+        let mut cfg = config();
+        cfg.execution_mode = ExecutionMode::Standard;
+        let control = io.start_with_config(cfg).await;
+        let header = envelope(&control.status().await.unwrap());
+        let result = control.submit(header, launch_app("Term")).await.unwrap();
+        assert!(matches!(result, ResultMsg::Nack { .. }), "{result:?}");
+        let status = control.status().await.unwrap();
+        assert_eq!(status.state, SessionState::Reviewing);
+        let prompt = io.last_review();
+        assert_eq!(prompt.details.action, ReviewAction::LaunchApp);
+        assert_eq!(prompt.details.application.as_deref(), Some(TERMINAL));
+        assert_eq!(fs::read_to_string(env::var_os(LOG).unwrap()).unwrap(), "");
+
+        let mut outcomes = control.review_outcomes();
+        io.confirm(prompt.review_id);
+        let (review, result) = tokio::time::timeout(Duration::from_secs(3), outcomes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(review, prompt.review_id);
+        assert!(matches!(result.unwrap(), ResultMsg::Verified(_)));
+        control.stop().await.unwrap();
+    }
+
+    async fn exercise(case: Case) {
+        let target = match case {
+            Case::Cold => "Microsoft Edge",
+            Case::Ambiguous => "Copilot",
+            _ => "Google Chrome",
         };
+        if !in_launch_subprocess(&[target]).await {
+            return;
+        }
         let io = Arc::new(Harness::default());
         io.window.store(0x10, Ordering::SeqCst);
         let desktop = Arc::new(Browser {
@@ -233,19 +426,63 @@ mod launch {
         });
         let mut models = offline();
         models.verify = io.clone();
+        let launch = launch_app(target);
+        if case == Case::BrainRecovery {
+            models.brain = io.clone();
+        }
         let control = start_control(config(), desktop.clone(), io.clone(), None, models)
             .await
             .unwrap();
+        if case == Case::BrainRecovery {
+            control
+                .command("prepare the workspace".into())
+                .await
+                .unwrap();
+            let feedback = async |count| {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while io.brain_inputs.lock().unwrap().len() < count {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            };
+            feedback(2).await;
+            let tx = io.brains.lock().unwrap()[0].1.clone();
+            let opening = envelope(&control.status().await.unwrap());
+            let first = opening.observation_id.unwrap();
+            tx.unbounded_send(BrainEvent::Update {
+                envelope: opening,
+                update: launch,
+            })
+            .unwrap();
+            feedback(3).await;
+            assert!(matches!(&io.brain_inputs.lock().unwrap()[2],
+                BrainInput::ToolResult { result: ResultMsg::AppliedUnverified { receipt, reason }, .. }
+                if receipt.observation_id == first && reason.contains("0x20")));
+            let mut refresh = envelope(&control.status().await.unwrap());
+            assert_eq!(refresh.observation_id, None);
+            refresh.observation_id = Some(first);
+            tx.unbounded_send(BrainEvent::Update {
+                envelope: refresh,
+                update: Update::Ready(Action::Inspect { target: None }),
+            })
+            .unwrap();
+            feedback(5).await;
+            let current = control.status().await.unwrap().observation_id.unwrap();
+            assert!(current > first);
+            assert!(matches!(&io.brain_inputs.lock().unwrap()[3..],
+                [BrainInput::ToolResult { result: ResultMsg::Executed { receipt, .. }, .. },
+                 BrainInput::Observation { observation, .. }]
+                if receipt.observation_id == current && observation.observation_id == current));
+            assert_eq!(desktop.activations.load(Ordering::SeqCst), 1);
+            assert!(io.checks.lock().unwrap().is_empty());
+            control.stop().await.unwrap();
+            return;
+        }
         let before = control.observe(Default::default()).await.unwrap();
         let result = control
-            .submit(
-                envelope(&control.status().await.unwrap()),
-                Update::SemanticAction {
-                    intent: "launch_app".into(),
-                    target: target.into(),
-                    expected_effect: "Application is in front".into(),
-                },
-            )
+            .submit(envelope(&control.status().await.unwrap()), launch)
             .await
             .unwrap();
         let expected_activations = matches!(
@@ -308,6 +545,11 @@ mod launch {
     #[tokio::test]
     async fn unsettled_native_activation_keeps_the_launch_receipt() {
         exercise(Case::ActivationFailed).await;
+    }
+
+    #[tokio::test]
+    async fn brain_inspects_with_the_opening_id_after_unverified_launch_without_replay() {
+        exercise(Case::BrainRecovery).await;
     }
 
     #[tokio::test]
@@ -1162,6 +1404,27 @@ fn frame_gate_compares_against_the_acknowledged_scene() {
 }
 
 #[tokio::test]
+async fn distant_equal_luma_edit_cannot_confirm_the_blinking_target() {
+    let mut input = check(None);
+    let bounds = input.before.bounds;
+    input.target_roi = Some(deskdive::desktop::Rect {
+        width: 60,
+        ..bounds
+    });
+    Arc::make_mut(&mut input.before.frame).put_pixel(99, 45, image::Rgba([0, 128, 15, 255]));
+    let after = Arc::make_mut(&mut input.after.frame);
+    after.put_pixel(99, 45, image::Rgba([255, 0, 0, 255]));
+    for y in 10..26 {
+        after.put_pixel(10, y, image::Rgba([255; 4]));
+    }
+    let verifier = verify::build(&profile("os", None), None).unwrap();
+    assert!(matches!(
+        verifier.assess(ctx(), input).await.unwrap(),
+        Verdict::Uncertain { .. }
+    ));
+}
+
+#[tokio::test]
 async fn cloud_roi_resolves_caret_jitter_and_transitions_locally() {
     use deskdive::frame::{FrameGate, RoiComparison};
     let mut input = check(None);
@@ -1234,6 +1497,95 @@ fn dirty_bounds_cover_the_source_bin_on_a_scaled_capture() {
     );
     let dirty = gate.observe(&obs).dirty_rect.unwrap();
     assert_eq!((dirty.x, dirty.width), (-194, 2));
+}
+
+#[tokio::test]
+async fn explicit_max_size_preserves_one_observation_native_geometry_and_pointer() {
+    use deskdive::{
+        control::{ControlConfig, start_control},
+        desktop::{FakeDesktop, MonitorInfo, Rect},
+        host::{ExternalHost, ExternalReply, ExternalRequest, LocalHost, ObserveResult},
+        models::routing::{RoutingConfig, build_models},
+        overlay::FakeOverlay,
+    };
+    let bounds = Rect {
+        x: -301,
+        y: -10,
+        width: 301,
+        height: 171,
+    };
+    let monitor = MonitorInfo {
+        id: "retina".into(),
+        bounds,
+        scale_factor: 2.,
+        primary: true,
+        work_area: None,
+    };
+    let desktop = Arc::new(FakeDesktop::with_monitors(vec![monitor.clone()]).unwrap());
+    let control = start_control(
+        ControlConfig::default(),
+        desktop.clone(),
+        Arc::new(FakeOverlay::new()),
+        None,
+        build_models(&RoutingConfig::default()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let host = LocalHost::new(control.clone());
+    let ExternalReply::Registered(caps) =
+        host.request(ExternalRequest::RegisterClient).await.unwrap()
+    else {
+        panic!("registration")
+    };
+    let roi = Rect {
+        x: -250,
+        y: 0,
+        width: 120,
+        height: 80,
+    };
+    for (index, (roi, max_size, source, delivered)) in [
+        (None, Some((101, 100)), (101, 57), (101, 57)),
+        (Some(roi), Some((60, 60)), (301, 171), (60, 40)),
+        (None, None, (301, 171), (301, 171)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ExternalReply::Image {
+            result: ObserveResult::Full(frame),
+            viewport,
+        } = host
+            .request(ExternalRequest::Observe {
+                client: caps.client_scope,
+                include_image: true,
+                monitor_id: Some(monitor.id.clone()),
+                max_size,
+                roi,
+                since_observation_id: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("full clean image")
+        };
+        let history = desktop.observation_metadata();
+        assert_eq!(history.len(), index + 1);
+        assert_eq!(history[index].monitor_id.as_deref(), Some("retina"));
+        assert_eq!(history[index].frame_size, source);
+        assert_eq!(history[index].observation_id, frame.observation_id);
+        assert_eq!(viewport.source.observation_id.get(), frame.observation_id);
+        assert_eq!(viewport.source_raster, source);
+        assert_eq!(viewport.delivered_raster, delivered);
+        assert_eq!(viewport.source_bounds, bounds);
+        assert_eq!(frame.bounds, bounds);
+        assert_eq!(frame.monitors.as_slice(), std::slice::from_ref(&monitor));
+        let point = frame.pointer.unwrap().point;
+        assert_eq!(point.to_pixel(bounds).unwrap(), (bounds.x, bounds.y));
+        let decoded = image::load_from_memory(&frame.image).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), delivered);
+    }
+    assert_eq!(host.jpeg_encodes(), 3);
+    control.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -1464,4 +1816,1173 @@ async fn visual_verification_bounds_the_entire_http_response() {
         tokio::time::timeout(Duration::from_millis(10), assessment).await,
         Ok(Err(ModelError::DeadlineExceeded))
     ));
+}
+
+#[test]
+fn dependent_evidence_requires_current_clean_delivery_and_fresh_capture() {
+    use deskdive::{
+        control::RefusalCode::{ObservationExpired, StaleContext, StreamStalled},
+        desktop::{
+            ObservationIndex, ObservationRef, ObservationStamp, Rect,
+            index::{Freshness, ObservationScope, ProposalEvidence, Publication},
+        },
+        host::ClientId,
+        models::{FrameDelivery, FrameRecipient, FrameView},
+        surface::{SurfaceBindingRef, frame::FrameSequence},
+    };
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    let scope = ObservationScope {
+        instance_id: uuid::Uuid::nil(),
+        session_id: "verification",
+        binding: SurfaceBindingRef {
+            surface_id: 5,
+            binding_generation: 1,
+        },
+    };
+    let start = Instant::now();
+    let stamp = ObservationStamp {
+        observation: ObservationRef {
+            surface_id: 5,
+            observation_id: 887.try_into().unwrap(),
+        },
+        acquired_at: start,
+        bounds: Rect {
+            x: -200,
+            y: 50,
+            width: 201,
+            height: 101,
+        },
+        raster: (101, 51),
+        topology_revision: 1,
+        layout_revision: 1,
+        source_revision: 1,
+        scene_revision: 1,
+    };
+    let recipient = FrameRecipient::Client(ClientId(uuid::Uuid::nil()));
+    let proposal = |stamp: ObservationStamp| ProposalEvidence {
+        observation: stamp.observation,
+        retained: Some(stamp.observation),
+        scene_revision: stamp.scene_revision,
+        recipient,
+        stream_generation: 7,
+        delivery: Some(FrameDelivery {
+            source: stamp.observation,
+            recipient,
+            frame: FrameSequence {
+                stream_generation: 7,
+                sequence: 1,
+            },
+            view: FrameView::Clean,
+            acknowledged_baseline: None,
+        }),
+        region: None,
+        target_region: None,
+    };
+    let fresh = |now_mono_us| Freshness::External {
+        instance_start: start,
+        now_mono_us,
+        frame_period_us: 100_000,
+        max_age_us: None,
+    };
+    let mut index = ObservationIndex::new(scope);
+    index.publish(scope, Publication::Capture(stamp)).unwrap();
+    let evidence = proposal(stamp);
+    assert_eq!(index.eligible(scope, &evidence, fresh(250_000)), Ok(&stamp));
+    // Neither lack of a live raster nor expired capture time is a stale-context error.
+    assert_eq!(
+        index.eligible(
+            scope,
+            &ProposalEvidence {
+                retained: None,
+                ..proposal(stamp)
+            },
+            fresh(1)
+        ),
+        Err(ObservationExpired)
+    );
+    assert_eq!(
+        index.eligible(scope, &evidence, fresh(250_001)),
+        Err(ObservationExpired)
+    );
+    for publication in [Publication::Heartbeat, Publication::Repeat] {
+        index.publish(scope, publication).unwrap();
+    }
+    assert_eq!(
+        index.eligible(scope, &evidence, fresh(500_000)),
+        Err(StreamStalled)
+    );
+    assert_eq!(
+        index.lookup(scope, stamp.observation).unwrap().acquired_at,
+        start
+    );
+
+    let next = ObservationStamp {
+        observation: ObservationRef {
+            observation_id: 888.try_into().unwrap(),
+            ..stamp.observation
+        },
+        acquired_at: start + Duration::from_micros(500_000),
+        scene_revision: 2,
+        ..stamp
+    };
+    index.publish(scope, Publication::Capture(next)).unwrap();
+    assert_eq!(
+        index.eligible(scope, &evidence, fresh(500_000)),
+        Err(StaleContext)
+    );
+    let delivered = proposal(next).delivery.unwrap();
+    for delivery in [
+        None,
+        Some(FrameDelivery {
+            view: FrameView::Decorated,
+            ..delivered
+        }),
+        Some(FrameDelivery {
+            source: stamp.observation,
+            ..delivered
+        }),
+        Some(FrameDelivery {
+            frame: FrameSequence {
+                stream_generation: 6,
+                ..delivered.frame
+            },
+            ..delivered
+        }),
+        Some(FrameDelivery {
+            recipient: FrameRecipient::Client(ClientId(uuid::Uuid::from_u128(1))),
+            ..delivered
+        }),
+    ] {
+        assert_eq!(
+            index.eligible(
+                scope,
+                &ProposalEvidence {
+                    delivery,
+                    ..proposal(next)
+                },
+                fresh(500_000)
+            ),
+            Err(StaleContext)
+        );
+    }
+    assert_eq!(
+        index.eligible(scope, &proposal(next), fresh(500_000)),
+        Ok(&next)
+    );
+    for (code, wire) in [
+        (StaleContext, "stale_context"),
+        (ObservationExpired, "observation_expired"),
+        (StreamStalled, "stream_stalled"),
+    ] {
+        assert_eq!(serde_json::to_value(code).unwrap(), wire);
+    }
+}
+
+#[test]
+fn retained_task_verdicts_survive_conversation_eviction_and_memory_reload() {
+    use deskdive::{
+        config::{MemoryRevision, MemorySnapshot},
+        context::{SessionContext, TaskRecord},
+        control::{
+            DispatchDisposition, Effect, ExecutionEpoch, ProposalOrigin, StepRef,
+            VerificationDisposition,
+        },
+        desktop::ObservationRef,
+    };
+    let mut context = SessionContext::default();
+    let observation = |id: u64| ObservationRef {
+        surface_id: 5,
+        observation_id: id.try_into().unwrap(),
+    };
+    let dispositions = [
+        VerificationDisposition::Confirmed,
+        VerificationDisposition::Contradicted,
+        VerificationDisposition::Uncertain,
+        VerificationDisposition::Unavailable,
+    ];
+    for (i, disposition) in dispositions.into_iter().enumerate() {
+        let proposal_id = i as u64 + 1;
+        let step = StepRef {
+            origin: ProposalOrigin {
+                session_id: "verification".into(),
+                epoch: ExecutionEpoch(1),
+                generation_id: 1,
+                turn_id: proposal_id,
+            },
+            proposal_id,
+            step_index: 0,
+        };
+        let mut actuation = TaskRecord::new(step.clone(), Effect::DesktopInput);
+        actuation.dispatch = Some(DispatchDisposition::Dispatched);
+        actuation.evidence.dispatched_against = Some(observation(887 + 2 * proposal_id));
+        context.record_task(actuation);
+        let mut verified = TaskRecord::new(step, Effect::DesktopInput);
+        verified.verification = Some(disposition);
+        if disposition != VerificationDisposition::Unavailable {
+            verified.evidence.observed_after = Some(observation(888 + 2 * proposal_id));
+        }
+        context.record_task(verified);
+    }
+    let retained = context.tasks.clone();
+    for id in 1..=40 {
+        context.commit_turn(id, &"x".repeat(150), "next");
+    }
+    assert!(context.local_evictions > 0);
+    context
+        .reload_memory(Some(MemorySnapshot {
+            profile: Default::default(),
+            revision: MemoryRevision(1),
+            text: "reference".into(),
+        }))
+        .unwrap();
+    context.begin_flush();
+    context.finish_flush("replacement summary");
+    assert_eq!(context.tasks, retained);
+    let projection = context.interactive_projection();
+    assert_eq!(projection.tasks.len(), dispositions.len());
+    for (outcome, disposition) in projection.tasks.iter().zip(dispositions) {
+        assert_eq!(outcome.dispatch, Some(DispatchDisposition::Dispatched));
+        assert_eq!(outcome.verification, Some(disposition));
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod w34_native_settlement {
+    use super::*;
+    use deskdive::{
+        control::{
+            DispatchDisposition, HeldInputState, ResultMsg, Update, VerificationDisposition,
+            start_control,
+        },
+        desktop::{MouseButton, NormPoint},
+        models::{MotorGoal, Target, Verify},
+        session_events::{SessionEventStream, SessionFact},
+    };
+
+    struct FixedVerification(Option<Verdict>);
+
+    #[tokio::test]
+    async fn stale_post_action_samples_cannot_reach_verification_or_replay_input() {
+        for stale_count in [1, 2] {
+            let io = Arc::new(support::Harness::default());
+            let control = io.start().await;
+            let mut old = control.observe(Default::default()).await.unwrap();
+            old.captured_at -= std::time::Duration::from_secs(1);
+            io.observations
+                .lock()
+                .unwrap()
+                .extend(std::iter::repeat_n(old, stale_count));
+            let start = tokio::time::Instant::now();
+            let result = control
+                .submit(
+                    support::envelope(&control.status().await.unwrap()),
+                    support::query_click("Save"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(io.applied.lock().unwrap().len(), 1);
+            if stale_count == 1 {
+                assert!(matches!(result, ResultMsg::Verified(_)), "{result:?}");
+                assert!(io.checks.lock().unwrap()[0].after.captured_at >= start);
+            } else {
+                assert!(
+                    matches!(result, ResultMsg::AppliedUnverified { .. }),
+                    "{result:?}"
+                );
+                assert!(io.checks.lock().unwrap().is_empty());
+                assert!(control.status().await.unwrap().observation_id.is_none());
+            }
+            control.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn semantic_node_is_pinned_for_review_and_rejects_stale_or_protected_evidence() {
+        exercise_node_review(None).await;
+    }
+
+    #[tokio::test]
+    async fn destructive_semantic_node_uses_the_high_impact_review_band() {
+        use deskdive::control::ReviewPolicy::*;
+        for policy in [Standard, Reduced, Unattended] {
+            exercise_node_review(Some(policy)).await;
+        }
+    }
+
+    async fn exercise_node_review(policy: Option<deskdive::control::ReviewPolicy>) {
+        use deskdive::{
+            control::{Action, ExecutionMode},
+            desktop::{
+                EntryEvidence, Rect, SemanticSnapshot, WindowIdentity,
+                semantic::{SemanticNode, SemanticProvider, SnapshotLimits},
+            },
+            host::{ExternalHost, ExternalReply, ExternalRequest, LocalHost},
+            surface::SurfaceBindingRef,
+        };
+
+        struct Tree {
+            change: AtomicU64,
+            origin: std::sync::OnceLock<tokio::time::Instant>,
+        }
+        impl SemanticProvider for Tree {
+            fn snapshot<'a>(
+                &'a self,
+                binding: SurfaceBindingRef,
+                topology_revision: u64,
+                _: &'a [String],
+                _: SnapshotLimits,
+            ) -> BoxFuture<'a, Result<SemanticSnapshot, DesktopError>> {
+                let change = self.change.load(Ordering::SeqCst);
+                if change == 6 {
+                    // The first approval sample agrees. Only the last refresh drifts.
+                    self.change.store(3, Ordering::SeqCst);
+                }
+                let timestamp = self.origin.get().unwrap().elapsed().as_micros() as u64;
+                Box::pin(async move {
+                    Ok(SemanticSnapshot {
+                        binding,
+                        topology_revision,
+                        sampled_mono_us: if change == 4 { 0 } else { timestamp },
+                        window: WindowIdentity {
+                            id: "0".into(),
+                            app: Some("Editor".into()),
+                            process_id: None,
+                            lifetime: None,
+                        },
+                        nodes: vec![
+                            SemanticNode {
+                                id: 1,
+                                parent: None,
+                                role: "pane".into(),
+                                protected: false,
+                                name: Some(if change == 3 { "Archive" } else { "Draft" }.into()),
+                                bounds: None,
+                            },
+                            SemanticNode {
+                                id: 7,
+                                parent: Some(1),
+                                role: "button".into(),
+                                protected: change == 2,
+                                name: Some(if change == 7 { "Delete" } else { "Save" }.into()),
+                                bounds: Some(Rect {
+                                    x: if change == 1 { 200 } else { 100 },
+                                    y: 50,
+                                    width: 21,
+                                    height: 11,
+                                }),
+                            },
+                        ],
+                        truncated: false,
+                    })
+                })
+            }
+
+            fn focused_entry(&self) -> BoxFuture<'_, Result<EntryEvidence, DesktopError>> {
+                unreachable!()
+            }
+        }
+
+        struct Native(Arc<support::Harness>, Arc<Tree>);
+        impl DesktopBackend for Native {
+            fn hit_window(&self, _: (i32, i32), window: &WindowIdentity) -> Option<WindowIdentity> {
+                (self.1.change.load(Ordering::SeqCst) != 5).then(|| window.clone())
+            }
+            fn preflight<'a>(
+                &'a self,
+                target: &'a deskdive::desktop::TargetBinding,
+            ) -> BoxFuture<'a, deskdive::desktop::CheckResult> {
+                self.0.preflight(target)
+            }
+            fn observe(
+                &self,
+                request: CaptureRequest,
+            ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+                self.0.observe(request)
+            }
+            fn apply(
+                &self,
+                id: u64,
+                p: Primitive,
+                token: CancellationToken,
+            ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+                self.0.apply(id, p, token)
+            }
+            fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+                self.0.events()
+            }
+            fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+                self.0.release_all_inputs()
+            }
+            fn capabilities(&self) -> Capabilities {
+                self.0.capabilities()
+            }
+        }
+        let io = Arc::new(support::Harness::default());
+        let mut config = support::config();
+        if let Some(policy) = policy {
+            config.review_policy = policy;
+        } else {
+            config.execution_mode = ExecutionMode::StepConfirm;
+        }
+        let tree = Arc::new(Tree {
+            change: AtomicU64::new(if policy.is_some() { 7 } else { 0 }),
+            origin: Default::default(),
+        });
+        let mut models = offline();
+        models.motor = io.clone();
+        models.verify = io.clone();
+        let desktop = Arc::new(Native(io.clone(), tree.clone()));
+        let control = start_control(config, desktop, io.clone(), None, models)
+            .await
+            .unwrap();
+        let host = LocalHost::new(control.clone()).with_semantic_provider(tree.clone());
+        let ExternalReply::Registered(caps) =
+            host.request(ExternalRequest::RegisterClient).await.unwrap()
+        else {
+            panic!("registration")
+        };
+        tree.origin
+            .set(
+                control
+                    .observation_access(caps.client_scope)
+                    .await
+                    .unwrap()
+                    .clock_origin,
+            )
+            .unwrap();
+        let before = control.observe(Default::default()).await.unwrap();
+        let snapshot = || {
+            host.request(ExternalRequest::Observe {
+                client: caps.client_scope,
+                include_image: false,
+                monitor_id: None,
+                roi: None,
+                max_size: None,
+                since_observation_id: None,
+            })
+        };
+        let click = || async {
+            control
+                .submit(
+                    support::envelope(&control.status().await.unwrap()),
+                    Update::Ready(Action::Click {
+                        target: serde_json::from_value(json!({"node":7})).unwrap(),
+                        button: MouseButton::Left,
+                        count: 1,
+                    }),
+                )
+                .await
+                .unwrap()
+        };
+        assert!(matches!(
+            snapshot().await.unwrap(),
+            ExternalReply::Semantic(_)
+        ));
+        assert_eq!(io.captures.load(Ordering::SeqCst), 1);
+        if let Some(policy) = policy {
+            if policy == deskdive::control::ReviewPolicy::Unattended {
+                assert!(matches!(click().await, ResultMsg::Verified(_)));
+                snapshot().await.unwrap();
+                tree.change.store(2, Ordering::SeqCst);
+                assert_eq!(click().await, ResultMsg::Failed("protected_entry".into()));
+                assert_eq!(io.applied.lock().unwrap().len(), 1);
+            } else {
+                assert!(matches!(click().await, ResultMsg::Nack { .. }));
+                assert!(control.status().await.unwrap().review_id.is_some());
+                assert!(io.applied.lock().unwrap().is_empty());
+            }
+            control.stop().await.unwrap();
+            return;
+        }
+        assert!(matches!(click().await, ResultMsg::Nack { .. }));
+        assert!(io.applied.lock().unwrap().is_empty());
+        let mut outcomes = control.review_outcomes();
+        io.confirm(control.status().await.unwrap().review_id.unwrap());
+        let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(3), outcomes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result.unwrap(), ResultMsg::Verified(_)));
+        let expected = NormPoint::from_pixel(before.bounds, 110, 55).unwrap();
+        assert_eq!(
+            io.applied.lock().unwrap()[0].1,
+            Primitive::Click {
+                point: expected,
+                button: MouseButton::Left,
+                count: 1
+            }
+        );
+        assert!(io.probes.lock().unwrap().contains(&Some((110, 55))));
+
+        control
+            .set_execution_mode(ExecutionMode::Standard)
+            .await
+            .unwrap();
+        snapshot().await.unwrap();
+        assert!(matches!(click().await, ResultMsg::Verified(_)));
+        assert_eq!(io.applied.lock().unwrap().len(), 2);
+
+        snapshot().await.unwrap();
+        for change in [1, 3, 4, 5] {
+            tree.change.store(change, Ordering::SeqCst);
+            assert_eq!(
+                click().await,
+                ResultMsg::Failed("stale_target".into()),
+                "change {change}"
+            );
+        }
+        tree.change.store(2, Ordering::SeqCst);
+        snapshot().await.unwrap();
+        assert_eq!(click().await, ResultMsg::Failed("protected_entry".into()));
+        let paused = control.status().await.unwrap();
+        assert_eq!(paused.state, deskdive::control::SessionState::Paused);
+        assert!(
+            paused
+                .supervision
+                .unwrap()
+                .review
+                .unwrap()
+                .local_resume_required
+        );
+        assert!(control.resume().await.is_err());
+        control.resume_local().await.unwrap();
+        tree.change.store(0, Ordering::SeqCst);
+        snapshot().await.unwrap();
+        let mut moved = before.clone();
+        moved
+            .active_window
+            .as_mut()
+            .unwrap()
+            .bounds
+            .as_mut()
+            .unwrap()
+            .x += 1;
+        io.observations.lock().unwrap().push_back(moved);
+        assert_eq!(click().await, ResultMsg::Failed("stale_target".into()));
+        io.window.store(1, Ordering::SeqCst);
+        assert_eq!(click().await, ResultMsg::Failed("stale_target".into()));
+
+        io.window.store(0, Ordering::SeqCst);
+        control.observe(Default::default()).await.unwrap();
+        control
+            .set_execution_mode(ExecutionMode::StepConfirm)
+            .await
+            .unwrap();
+        snapshot().await.unwrap();
+        assert!(matches!(click().await, ResultMsg::Nack { .. }));
+        tree.change.store(6, Ordering::SeqCst);
+        io.confirm(control.status().await.unwrap().review_id.unwrap());
+        let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(3), outcomes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.unwrap(), ResultMsg::Failed("stale_target".into()));
+        assert_eq!(io.applied.lock().unwrap().len(), 2);
+        assert!(io.goals.lock().unwrap().is_empty());
+        control.stop().await.unwrap();
+    }
+
+    impl Verify for FixedVerification {
+        fn assess(&self, _: Ctx, check: Check) -> BoxFuture<'static, Result<Verdict, ModelError>> {
+            assert_ne!(check.before.observation_id, check.after.observation_id);
+            let result = self.0.clone().ok_or(ModelError::DeadlineExceeded);
+            Box::pin(async move { result })
+        }
+    }
+
+    #[tokio::test]
+    async fn drag_binds_the_drop_window_at_admission_review_and_dispatch() {
+        use deskdive::{
+            control::{Action, policy::ActionClass},
+            desktop::{CheckResult, TargetBinding, WindowIdentity},
+        };
+
+        struct Desktop {
+            io: Arc<support::Harness>,
+            drop_app: &'static str,
+            drift: bool,
+            drop_hits: AtomicU64,
+        }
+        impl DesktopBackend for Desktop {
+            fn hit_window(
+                &self,
+                point: (i32, i32),
+                window: &WindowIdentity,
+            ) -> Option<WindowIdentity> {
+                if point == (140, 250) {
+                    return Some(window.clone());
+                }
+                assert_eq!(point, (459, 250));
+                let n = self.drop_hits.fetch_add(1, Ordering::SeqCst);
+                let changed = self.drift && n > 0;
+                Some(WindowIdentity {
+                    id: if changed { "new" } else { "drop" }.into(),
+                    app: Some(self.drop_app.into()),
+                    ..window.clone()
+                })
+            }
+            fn observe(
+                &self,
+                request: CaptureRequest,
+            ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+                self.io.observe(request)
+            }
+            fn preflight<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+                self.io.preflight(target)
+            }
+            fn apply(
+                &self,
+                id: u64,
+                p: Primitive,
+                token: CancellationToken,
+            ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+                self.io.apply(id, p, token)
+            }
+            fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+                self.io.events()
+            }
+            fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+                self.io.release_all_inputs()
+            }
+            fn capabilities(&self) -> Capabilities {
+                self.io.capabilities()
+            }
+        }
+
+        for (drop_app, drift, review) in [
+            ("Blocked", false, false),
+            ("Files", false, false),
+            ("Files", true, false),
+            ("Files", false, true),
+            ("Files", true, true),
+        ] {
+            let io = Arc::new(support::Harness::default());
+            let desktop = Arc::new(Desktop {
+                io: io.clone(),
+                drop_app,
+                drift,
+                drop_hits: AtomicU64::new(0),
+            });
+            let mut cfg = support::config();
+            cfg.policy.denied_apps.push("Blocked".into());
+            if review {
+                cfg.policy.review_actions.push(ActionClass::Drag);
+            }
+            let mut models = offline();
+            models.verify = io.clone();
+            let c = start_control(cfg, desktop.clone(), io.clone(), None, models)
+                .await
+                .unwrap();
+            c.observe(Default::default()).await.unwrap();
+            let drag = Update::Ready(Action::Drag {
+                from: Target::Point(NormPoint { x: 0.25, y: 0.5 }),
+                to: Target::Point(NormPoint { x: 0.75, y: 0.5 }),
+            });
+            let mut result = c
+                .submit(support::envelope(&c.status().await.unwrap()), drag)
+                .await
+                .unwrap();
+            if review {
+                assert!(matches!(result, ResultMsg::Nack { .. }), "{result:?}");
+                assert!(io.applied.lock().unwrap().is_empty());
+                let mut outcomes = c.review_outcomes();
+                io.confirm(c.status().await.unwrap().review_id.unwrap());
+                let (_, outcome) =
+                    tokio::time::timeout(std::time::Duration::from_secs(3), outcomes.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                result = outcome.unwrap();
+            }
+            if drop_app == "Blocked" {
+                assert_eq!(result, ResultMsg::Failed("policy_denied".into()));
+            } else if drift {
+                assert!(matches!(result, ResultMsg::Failed(_)), "{result:?}");
+                assert!(desktop.drop_hits.load(Ordering::SeqCst) >= 2);
+                if review {
+                    assert!(io.probes.lock().unwrap().is_empty());
+                }
+            } else {
+                assert!(matches!(result, ResultMsg::Verified(_)), "{result:?}");
+            }
+            assert_eq!(
+                io.applied.lock().unwrap().len(),
+                usize::from(drop_app == "Files" && !drift)
+            );
+            c.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_actions_cover_resolved_paste_chords_and_literal_text() {
+        use deskdive::control::policy::ActionClass;
+
+        for (target, class) in [("", ActionClass::Key), ("contents", ActionClass::Text)] {
+            let io = Arc::new(support::Harness::default());
+            let mut config = support::config();
+            config.policy.denied_actions.push(class);
+            let control = io.start_with_config(config).await;
+            let update = Update::SemanticAction {
+                intent: "clipboard_paste".into(),
+                target: target.into(),
+                expected_effect: "Text inserted".into(),
+            };
+            let result = control
+                .submit(support::envelope(&control.status().await.unwrap()), update)
+                .await
+                .unwrap();
+            assert_eq!(
+                result,
+                ResultMsg::Failed("policy_denied".into()),
+                "{class:?}"
+            );
+            assert!(io.applied.lock().unwrap().is_empty());
+            control.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn semantic_click_dispatch_and_verification_have_independent_lineage() {
+        for (verdict, expected) in [
+            (
+                Some(Verdict::Confirmed {
+                    reason: "matched".into(),
+                }),
+                VerificationDisposition::Confirmed,
+            ),
+            (
+                Some(Verdict::Contradicted {
+                    reason: "unchanged".into(),
+                }),
+                VerificationDisposition::Contradicted,
+            ),
+            (
+                Some(Verdict::Uncertain {
+                    reason: "ambiguous".into(),
+                }),
+                VerificationDisposition::Uncertain,
+            ),
+            (None, VerificationDisposition::Unavailable),
+        ] {
+            let io = Arc::new(support::Harness::default());
+            let mut config = support::config();
+            config.session_events.enabled = true;
+            let mut models = offline();
+            models.motor = io.clone();
+            models.verify = Arc::new(FixedVerification(verdict.clone()));
+            let c = start_control(config, io.clone(), io.clone(), None, models)
+                .await
+                .unwrap();
+            let submit = |intent: &str, target: &str| {
+                let update = Update::SemanticAction {
+                    intent: intent.into(),
+                    target: target.into(),
+                    expected_effect: "Selection changes".into(),
+                };
+                let c = c.clone();
+                async move {
+                    c.submit(support::envelope(&c.status().await.unwrap()), update)
+                        .await
+                        .unwrap()
+                }
+            };
+            assert!(matches!(
+                submit("focus_window", "Editor").await,
+                ResultMsg::Verified(_)
+            ));
+            assert!(io.applied.lock().unwrap().is_empty());
+            assert!(io.goals.lock().unwrap().is_empty());
+            let result = submit("click", "Save").await;
+            match (verdict, result) {
+                (Some(expected), ResultMsg::Verified(evidence)) => {
+                    assert_eq!(evidence.verdict, expected)
+                }
+                (None, ResultMsg::AppliedUnverified { .. }) => {}
+                other => panic!("{other:?}"),
+            }
+            assert!(io.goals.lock().unwrap().iter().any(|goal| matches!(goal, MotorGoal::Locate { query: Target::Query(query) } | MotorGoal::Click { query: Target::Query(query), .. } if query == "Save")));
+            let (dispatched_id, primitive) = io.applied.lock().unwrap()[0].clone();
+            assert_eq!(io.applied.lock().unwrap().len(), 1);
+            let bounds = deskdive::desktop::Rect {
+                x: -20,
+                y: 10,
+                width: 640,
+                height: 480,
+            };
+            assert_eq!(
+                primitive,
+                Primitive::Click {
+                    point: NormPoint::from_pixel(bounds, 140, 369).unwrap(),
+                    button: MouseButton::Left,
+                    count: 1,
+                }
+            );
+            let facts = c.session_events().await.unwrap().read_after(0);
+            let settlements: Vec<_> = facts
+                .iter()
+                .filter_map(|event| match &event.fact {
+                    SessionFact::ActuationSettled {
+                        step,
+                        dispatch,
+                        adapter_received,
+                        application,
+                        held_inputs,
+                        evidence,
+                        ..
+                    } => {
+                        assert_eq!(held_inputs.state, HeldInputState::Known);
+                        assert_eq!(
+                            (
+                                held_inputs.keys,
+                                held_inputs.buttons,
+                                held_inputs.modifiers,
+                                held_inputs.unresolved
+                            ),
+                            (0, 0, 0, 0)
+                        );
+                        assert_eq!((*adapter_received, *application), (None, None));
+                        assert!(evidence.observed_after.is_none());
+                        Some((step, *dispatch, evidence.dispatched_against))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(settlements.len(), 2);
+            assert_eq!(
+                (settlements[0].1, settlements[0].2),
+                (DispatchDisposition::AlreadySatisfied, None)
+            );
+            let (step, dispatch, against) = settlements[1];
+            assert_eq!(dispatch, DispatchDisposition::Dispatched);
+            assert_eq!(against.unwrap().observation_id.get(), dispatched_id);
+            let verification = facts
+                .iter()
+                .find_map(|event| match &event.fact {
+                    SessionFact::VerificationSettled {
+                        step: verified,
+                        disposition,
+                        evidence,
+                    } if verified == step => Some((*disposition, *evidence)),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(verification.0, expected);
+            assert_eq!(verification.1.dispatched_against, against);
+            if expected == VerificationDisposition::Unavailable {
+                assert!(verification.1.observed_after.is_none());
+            } else {
+                assert!(
+                    verification.1.observed_after.unwrap().observation_id.get() > dispatched_id
+                );
+            }
+            c.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn semantic_click_rechecks_foreground_after_trusted_review() {
+        use deskdive::control::{ExecutionMode, SessionState};
+        for moved in [false, true] {
+            let io = Arc::new(support::Harness::default());
+            let mut config = support::config();
+            config.execution_mode = ExecutionMode::StepConfirm;
+            config.session_events.enabled = true;
+            let c = io.start_with_config(config).await;
+            let result = c
+                .submit(
+                    support::envelope(&c.status().await.unwrap()),
+                    Update::SemanticAction {
+                        intent: "click".into(),
+                        target: "Save".into(),
+                        expected_effect: "Selection changes".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(matches!(result, ResultMsg::Nack { .. }));
+            let status = c.status().await.unwrap();
+            assert_eq!(status.state, SessionState::Reviewing);
+            assert!(io.applied.lock().unwrap().is_empty());
+            assert_eq!(io.goals.lock().unwrap().len(), 1);
+            let id = status.review_id.unwrap();
+            let mut outcomes = c.review_outcomes();
+            if moved {
+                io.window.store(2, Ordering::SeqCst);
+            }
+            io.confirm(id);
+            let (settled, outcome) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), outcomes.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(settled, id);
+            if moved {
+                assert!(matches!(outcome.unwrap(), ResultMsg::Failed(_)));
+                assert!(io.applied.lock().unwrap().is_empty());
+                assert!(io.checks.lock().unwrap().is_empty());
+            } else {
+                assert!(matches!(outcome.unwrap(), ResultMsg::Verified(_)));
+                assert_eq!(io.applied.lock().unwrap().len(), 1);
+                assert_eq!(io.checks.lock().unwrap().len(), 1);
+            }
+            // The reviewed pixel is pinned. Confirmation never reruns the Motor.
+            assert_eq!(io.goals.lock().unwrap().len(), 1);
+            c.stop().await.unwrap();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod w34_adapter_settlement {
+    use super::*;
+    use deskdive::{
+        config::{ExternalSurfaceSettings, SurfaceSource},
+        control::{
+            Action, DispatchDisposition, HeldInputs, RefusalCode, StepRef, Update,
+            VerificationDisposition, start_control,
+        },
+        desktop::{CheckResult, MouseButton, NormPoint, ObservationRef, TargetBinding},
+        host::{
+            ActRequest, ExternalAction, ExternalHost, ExternalReply, ExternalRequest, RequestId,
+            RequestState, SurfaceCapabilities,
+        },
+        models::Target,
+        session_events::{SessionEventStream, SessionFact},
+        surface::{
+            ApplicationDisposition, GestureSet, SurfaceBinding, SurfaceBindingRef, SurfaceKind,
+            external::{
+                AdapterMessage, AdapterSettlement, Dispatch, ExternalActuator, ExternalSurface,
+            },
+            frame::FrameFormat,
+        },
+    };
+    use std::{sync::Mutex, time::Duration};
+    use tokio::sync::Notify;
+
+    struct Adapter {
+        io: support::Harness,
+        surface: ExternalSurface,
+        application: ApplicationDisposition,
+        sent: Mutex<Option<Dispatch>>,
+        dispatched: Notify,
+        settle: Notify,
+    }
+
+    impl DesktopBackend for Adapter {
+        fn binding(&self) -> SurfaceBinding {
+            SurfaceBinding {
+                reference: self.surface.binding(),
+                kind: SurfaceKind::ExternalControl,
+            }
+        }
+        fn external(&self) -> Option<(&ExternalSurface, &dyn ExternalActuator)> {
+            Some((&self.surface, self))
+        }
+        fn observe(
+            &self,
+            request: CaptureRequest,
+        ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+            self.io.observe(request)
+        }
+        fn preflight<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+            self.io.preflight(target)
+        }
+        fn apply(
+            &self,
+            _: u64,
+            _: Primitive,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+            panic!("external action reached native backend")
+        }
+        fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            DesktopBackend::events(&self.io)
+        }
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.io.capabilities()
+        }
+    }
+
+    impl ExternalActuator for Adapter {
+        fn dispatch(
+            &self,
+            request: Dispatch,
+        ) -> BoxFuture<'_, Result<AdapterSettlement, RefusalCode>> {
+            Box::pin(async move {
+                assert!(self.sent.lock().unwrap().replace(request.clone()).is_none());
+                self.dispatched.notify_one();
+                self.settle.notified().await;
+                Ok(AdapterSettlement {
+                    step: request.step,
+                    application: self.application,
+                    state_revision: 1,
+                    held_inputs: HeldInputs::default(),
+                    feedback: None,
+                })
+            })
+        }
+        fn cancel(&self, _: &StepRef) {}
+        fn release_all(
+            &self,
+            _: SurfaceBindingRef,
+        ) -> BoxFuture<'_, Result<HeldInputs, RefusalCode>> {
+            Box::pin(async { Ok(HeldInputs::default()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn adapter_receipt_does_not_determine_application_or_verification() {
+        for (application, dispatch, verification) in [
+            (
+                ApplicationDisposition::Applied,
+                DispatchDisposition::Dispatched,
+                Some(VerificationDisposition::NotRequested),
+            ),
+            (
+                ApplicationDisposition::Rejected,
+                DispatchDisposition::NotDispatched,
+                None,
+            ),
+            (
+                ApplicationDisposition::Partial,
+                DispatchDisposition::Partial,
+                Some(VerificationDisposition::Unavailable),
+            ),
+            (
+                ApplicationDisposition::Unknown,
+                DispatchDisposition::Uncertain,
+                Some(VerificationDisposition::Unavailable),
+            ),
+        ] {
+            let mut config = support::config();
+            config.session_events.enabled = true;
+            config.surface.source = SurfaceSource::External;
+            let settings = ExternalSurfaceSettings {
+                program: "loopback".into(),
+                args: vec![],
+                allow_control: true,
+                allow_text: false,
+            };
+            config.surface.external = Some(settings.clone());
+            let binding = SurfaceBindingRef {
+                surface_id: 7,
+                binding_generation: 8,
+            };
+            let surface = ExternalSurface::attach(
+                tempfile::tempfile().unwrap(),
+                binding,
+                SurfaceCapabilities {
+                    kind: SurfaceKind::ExternalControl,
+                    binding_generation: 8,
+                    gestures: GestureSet {
+                        click: true,
+                        ..Default::default()
+                    },
+                    max_hold_ms: 0,
+                    frame_formats: vec![FrameFormat::Rgb3],
+                    regions: vec![],
+                },
+                &settings,
+                250,
+            )
+            .unwrap();
+            let desktop = Arc::new(Adapter {
+                io: support::Harness::default(),
+                surface,
+                application,
+                sent: Mutex::default(),
+                dispatched: Notify::new(),
+                settle: Notify::new(),
+            });
+            let io = Arc::new(support::Harness::default());
+            let mut models = offline();
+            models.verify = io.clone();
+            let c = start_control(config, desktop.clone(), io.clone(), None, models)
+                .await
+                .unwrap();
+            let ExternalReply::Registered(caps) =
+                c.request(ExternalRequest::RegisterClient).await.unwrap()
+            else {
+                panic!()
+            };
+            let client = caps.client_scope;
+            assert!(matches!(
+                c.request(ExternalRequest::BeginTurn {
+                    client,
+                    request_id: RequestId(1)
+                })
+                .await
+                .unwrap(),
+                ExternalReply::Result(RequestState::Begun(_))
+            ));
+            let ExternalReply::Image { viewport, .. } = c
+                .request(ExternalRequest::Observe {
+                    client,
+                    include_image: true,
+                    monitor_id: None,
+                    roi: None,
+                    max_size: None,
+                    since_observation_id: None,
+                })
+                .await
+                .unwrap()
+            else {
+                panic!()
+            };
+            let observation: ObservationRef = viewport.source;
+            let req = ExternalRequest::Act {
+                client,
+                request_id: RequestId(2),
+                action: ActRequest {
+                    action: ExternalAction::Update(Update::Ready(Action::Click {
+                        target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
+                        button: MouseButton::Left,
+                        count: 1,
+                    })),
+                    observation,
+                    coordinates: Default::default(),
+                    options: Default::default(),
+                },
+            };
+            let submit = tokio::spawn({
+                let c = c.clone();
+                async move { c.request(req).await }
+            });
+            tokio::time::timeout(Duration::from_secs(3), desktop.dispatched.notified())
+                .await
+                .unwrap();
+            let sent = desktop.sent.lock().unwrap().clone().unwrap();
+            c.adapter_message(AdapterMessage::Received(sent.step.clone()))
+                .await
+                .unwrap();
+            // Receipt is only transport acceptance. Application is still outstanding.
+            let facts = c.session_events().await.unwrap().read_after(0);
+            assert!(!facts.iter().any(|f| matches!(&f.fact, SessionFact::ActuationSettled { step, .. } if step == &sent.step)));
+            desktop.settle.notify_one();
+            let _ = tokio::time::timeout(Duration::from_secs(3), submit)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let facts = c.session_events().await.unwrap().read_after(0);
+            let actuation = facts.iter().find(|f| matches!(&f.fact, SessionFact::ActuationSettled { step, .. } if step == &sent.step)).unwrap();
+            assert!(matches!(&actuation.fact, SessionFact::ActuationSettled {
+                dispatch: actual, application: Some(applied), adapter_received: Some(true), held_inputs, evidence, ..
+            } if *actual == dispatch && *applied == application && held_inputs.unresolved == 0 && evidence.observed_after.is_none()));
+            let observed = facts.iter().find_map(|f| match &f.fact {
+                SessionFact::VerificationSettled {
+                    step, disposition, ..
+                } if step == &sent.step => Some(*disposition),
+                _ => None,
+            });
+            assert_eq!(observed, verification);
+            assert!(io.checks.lock().unwrap().is_empty());
+            c.stop().await.unwrap();
+        }
+    }
 }

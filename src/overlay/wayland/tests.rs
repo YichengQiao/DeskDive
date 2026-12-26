@@ -7,6 +7,120 @@ use std::{
 use wayland_client::Connection;
 
 #[test]
+fn hud_keyboard_uses_the_selected_config_and_fails_closed() {
+    use std::io::Write;
+    let requested = |settings: &str| {
+        let mut config = tempfile::NamedTempFile::new().unwrap();
+        config.write_all(settings.as_bytes()).unwrap();
+        keyboard::configured([
+            std::ffi::OsStr::new("deskdive"),
+            std::ffi::OsStr::new("run"),
+            std::ffi::OsStr::new("--config"),
+            config.path().as_os_str(),
+        ])
+    };
+    assert!(!requested("version = 1\n[ui]"));
+    assert!(!requested(
+        "version = 1\n[ui]\nwayland_hud_keyboard = false"
+    ));
+    assert!(!requested("version = 1\n[ui]\nwayland_hud_keyboard = 1"));
+    assert!(requested("version = 1\n[ui]\nwayland_hud_keyboard = true"));
+}
+
+#[test]
+fn only_an_opted_in_interactive_pill_can_request_layer_keyboard_focus() {
+    use layer_shell::zwlr_layer_surface_v1::KeyboardInteractivity::{None, OnDemand};
+    let default = crate::config::UiSettings::default();
+    assert_eq!(
+        surface::keyboard_mode(default.wayland_hud_keyboard, 4, Role::Pill, true),
+        None
+    );
+    assert_eq!(surface::keyboard_mode(true, 3, Role::Pill, true), None);
+    assert_eq!(surface::keyboard_mode(true, 4, Role::Pill, true), OnDemand);
+    assert_eq!(surface::keyboard_mode(true, 5, Role::Pill, false), None);
+    for role in [Role::Panel, Role::Companion, Role::Canvas] {
+        assert_eq!(surface::keyboard_mode(true, 4, role, true), None);
+    }
+}
+
+#[test]
+fn text_input_commits_only_to_the_focused_editor_and_never_emits_review_edges() {
+    use display::State;
+    use wayland_client::{
+        Dispatch, Proxy,
+        protocol::{wl_compositor::WlCompositor, wl_seat::WlSeat},
+    };
+    use wayland_protocols::wp::text_input::zv3::client::{
+        zwp_text_input_manager_v3::ZwpTextInputManagerV3, zwp_text_input_v3::Event,
+    };
+    let (client, _server) = UnixStream::pair().unwrap();
+    let conn = Connection::from_socket(client).unwrap();
+    let queue = conn.new_event_queue::<State>();
+    let qh = queue.handle();
+    let registry = conn.display().get_registry(&qh, ());
+    let seat: WlSeat = registry.bind(1, 5, &qh, ());
+    let manager: ZwpTextInputManagerV3 = registry.bind(2, 1, &qh, ());
+    let compositor: WlCompositor = registry.bind(3, 4, &qh, ());
+    let surface = compositor.create_surface(&qh, ());
+    let text = manager.get_text_input(&seat, &qh, ());
+    let mut state = State::default();
+    let event = |state: &mut State, e| State::event(state, &text, e, &(), &conn, &qh);
+    let commit = || Event::CommitString {
+        text: Some("你好".into()),
+    };
+    event(
+        &mut state,
+        Event::Enter {
+            surface: surface.clone(),
+        },
+    );
+    event(&mut state, commit());
+    event(&mut state, Event::Done { serial: 0 });
+    assert!(state.keyboard.pending.is_empty());
+    state.keyboard = keyboard::Keyboard::new(Some(text.clone()));
+    state.keyboard.target(Some(surface.id()));
+    event(
+        &mut state,
+        Event::Enter {
+            surface: surface.clone(),
+        },
+    );
+    event(&mut state, commit());
+    event(&mut state, Event::Done { serial: 0 });
+    assert!(state.keyboard.pending.is_empty());
+    state.keyboard.edit(true);
+    event(
+        &mut state,
+        Event::PreeditString {
+            text: Some("ni".into()),
+            cursor_begin: 0,
+            cursor_end: 2,
+        },
+    );
+    assert!(state.keyboard.pending.is_empty());
+    event(&mut state, Event::Done { serial: 1 });
+    event(&mut state, commit());
+    event(&mut state, Event::Done { serial: 1 });
+    assert!(matches!(state.keyboard.pending.as_slice(),
+        [UiInput::Preedit(p), UiInput::CommitText(c)] if p.text == "ni" && c.text == "你好"));
+    state.keyboard.pending.clear();
+    event(&mut state, commit());
+    event(&mut state, Event::Leave { surface });
+    event(&mut state, Event::Done { serial: 1 });
+    assert!(
+        state
+            .keyboard
+            .pending
+            .iter()
+            .all(|e| matches!(e, UiInput::CancelComposition))
+    );
+    state.keyboard.edit(false);
+    event(&mut state, commit());
+    event(&mut state, Event::Done { serial: 2 });
+    assert!(state.keyboard.pending.is_empty());
+}
+
+#[test]
 fn kwin_fractional_output_starts_at_4608() {
     use crate::desktop::{kwin::LogicalOutput, wayland::overlay_monitors};
 
@@ -128,7 +242,7 @@ fn missing_layer_shell_reports_the_compositor_limitation() {
         server.write_all(&done).unwrap();
         server
     });
-    let result = Windows::from_connection(Connection::from_socket(client).unwrap());
+    let result = Windows::from_connection(Connection::from_socket(client).unwrap(), false);
     assert!(matches!(result, Err(OverlayError::Unavailable(reason))
         if reason.contains("compositor lacks zwlr_layer_shell_v1")));
     compositor.join().unwrap();
@@ -158,6 +272,61 @@ fn display_only_hud_sleeps_until_woken() -> ResultOf<()> {
     hud.wait(Some(Duration::from_secs(1)))?;
     assert!(start.elapsed() < Duration::from_millis(500));
     assert!(hud.poll()?.is_empty());
+    Ok(())
+}
+
+/// Run on a private niri display with the named window already focused.
+#[tokio::test]
+async fn niri_keeps_the_hud_and_observation_on_the_same_output() -> ResultOf<()> {
+    use crate::desktop::{CaptureRequest, DesktopBackend, wayland::WaylandDesktop};
+    let Ok(title) = std::env::var("DESKDIVE_TEST_NIRI_TITLE") else {
+        return Ok(());
+    };
+    let desktop = WaylandDesktop::new().map_err(backend)?;
+    let frame = desktop
+        .observe(CaptureRequest::default())
+        .await
+        .map_err(backend)?;
+    assert_eq!(frame.active_window.as_ref().unwrap().title, title);
+    let mut hud = Windows::from_connection(Connection::connect_to_env().unwrap(), true)?;
+    assert!(!hud.supports_confirmation());
+    let screen = &hud.displays()?[0];
+    let workspace = hud.workspace()?;
+    assert_eq!(workspace, frame.bounds);
+    let mut canvas = Pixmap::new(workspace.width, workspace.height).unwrap();
+    canvas.fill(tiny_skia::Color::from_rgba8(220, 31, 9, 255));
+    let mut pill = Pixmap::new(60, 40).unwrap();
+    pill.fill(tiny_skia::Color::from_rgba8(20, 95, 238, 255));
+    let bounds = Rect {
+        x: 300,
+        y: 90,
+        width: 60,
+        height: 40,
+    };
+    let mut update = pill_only_update(&pill, workspace, bounds, &screen.id);
+    update.canvas = Some(&canvas);
+    update.damage = None;
+    update.pill_input = Some(InputShape {
+        rect: Rect {
+            x: 0,
+            y: 0,
+            ..bounds
+        },
+        radius_px: 0,
+    });
+    hud.draw_update(update)?;
+    hud.set_visible(true)?;
+    hud.set_editing(true)?;
+    hud.confirm_pill_visible()?;
+    let shot = std::process::Command::new("grim")
+        .args(["-s", &screen.scale_factor.to_string(), "-"])
+        .output()
+        .unwrap();
+    let pixels = image::load_from_memory(&shot.stdout).unwrap().to_rgb8();
+    assert_eq!(pixels.get_pixel(308, 104).0, [20, 95, 238]);
+    assert_eq!(pixels.get_pixel(10, 10).0, [220, 31, 9]);
+    hud.set_editing(false)?;
+    hud.set_visible(false)?;
     Ok(())
 }
 
@@ -207,7 +376,7 @@ fn retained_canvas_survives_scale_only_redraw() -> ResultOf<()> {
     let displays = hud.displays()?;
     assert_eq!(hud.ui_scale(&displays[0])?, 1.);
     assert_eq!(hud.workspace()?, workspace);
-    hud.draw(None, &pill, workspace, bounds)?;
+    hud.draw_update(pill_only_update(&pill, workspace, bounds, &displays[0].id))?;
     hud.set_visible(true)?;
     let shot = std::process::Command::new("grim")
         .arg("-")
@@ -456,4 +625,98 @@ fn full_pill_mask_and_half_open_edges_survive_fractional_scaling() {
             height: 36
         }]
     );
+}
+
+fn pill_only_update<'a>(
+    pill: &'a Pixmap,
+    workspace: Rect,
+    bounds: Rect,
+    dock: &'a str,
+) -> DrawUpdate<'a> {
+    DrawUpdate {
+        canvas: None,
+        damage: Some(&[]),
+        pill,
+        pill_bounds: bounds,
+        workspace,
+        dock_id: dock,
+        face: FaceKind::Pill,
+        pill_dirty: true,
+        pill_damage: None,
+        panel: None,
+        panel_dirty: false,
+        pill_input: None,
+        panel_input: None,
+    }
+}
+
+#[test]
+fn absent_canvas_releases_planes_but_pill_only_damage_preserves_them() -> ResultOf<()> {
+    let (client, _server) = UnixStream::pair().unwrap();
+    let conn = Connection::from_socket(client).unwrap();
+    let queue = conn.new_event_queue::<display::State>();
+    let registry = conn.display().get_registry(&queue.handle(), ());
+    let mut state = display::State::default();
+    for (name, interface, version) in [
+        (1, "wl_compositor", 4),
+        (2, "zwlr_layer_shell_v1", 3),
+        (3, "wl_shm", 1),
+    ] {
+        state.globals.push(display::Global {
+            name,
+            interface: interface.into(),
+            version,
+        });
+    }
+    let workspace = Rect {
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 60,
+    };
+    let screen = Screen {
+        id: "left".into(),
+        output: registry.bind(4, 3, &queue.handle(), 4),
+        bounds: workspace,
+        size: (100, 60),
+        scale: 1.,
+    };
+    let display = Display {
+        conn,
+        queue,
+        registry,
+        state,
+    };
+    let mut hud = Windows {
+        canvases: vec![],
+        face: None,
+        panel: None,
+        visible: false,
+        canvas_reset: false,
+        shell: Shell::bind(&display)?,
+        display,
+        xdg: None,
+        screens: vec![screen],
+        usable: None,
+        relayout: false,
+        receiver: UnixStream::pair().unwrap().0,
+        wake: Arc::new(|| {}),
+    };
+    let bounds = Rect {
+        width: 40,
+        height: 20,
+        ..workspace
+    };
+    let pill = Pixmap::new(40, 20).unwrap();
+    hud.draw(None, &pill, workspace, bounds)?;
+    assert!(hud.canvases.is_empty());
+    let canvas = Pixmap::new(100, 60).unwrap();
+    hud.draw(Some(&canvas), &pill, workspace, bounds)?;
+    assert_eq!(hud.canvases.len(), 1);
+    hud.draw_update(pill_only_update(&pill, workspace, bounds, "left"))?;
+    assert_eq!(hud.canvases.len(), 1);
+    hud.draw(None, &pill, workspace, bounds)?;
+    assert!(hud.canvases.is_empty());
+    assert!(hud.face.is_some());
+    Ok(())
 }

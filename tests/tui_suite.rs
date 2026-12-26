@@ -1,6 +1,6 @@
 use crossterm::event::KeyCode::{self, Backspace, Char, Down, End, Enter, Esc, Home, Up};
 use deskdive::{
-    config::{AppConfig, EnvFileStore, PROVIDER_KINDS, QwenRegion, RoleRoute},
+    config::{AppConfig, EnvFileStore, PROVIDER_KINDS, QwenRegion, RoleRoute, SecretValue},
     control::{
         ActionPacing, ControlStatus, ExecutionMode, PauseCause, ReviewRejection, SessionState,
     },
@@ -95,6 +95,7 @@ fn draw(app: &Console, w: u16, h: u16) -> String {
         "MissingEnv",
         "{count}",
         "{ms}",
+        "{application}",
     ] {
         assert!(!rendered.contains(banned), "{rendered}")
     }
@@ -163,8 +164,11 @@ fn history_record(id: uuid::Uuid, ms: u64) -> HistoryRecord {
 }
 fn connected(app: &mut Console, nonce: uuid::Uuid, revision: u64, locale: Locale) {
     let status = DaemonStatus {
+        jpeg_bin_v1: false,
+        prompt_report: true,
         still_export: None,
         session: ControlStatus {
+            supervision: None,
             state: SessionState::Ready,
             session_id: String::new(),
             generation_id: 0,
@@ -175,6 +179,7 @@ fn connected(app: &mut Console, nonce: uuid::Uuid, revision: u64, locale: Locale
             execution_epoch: Default::default(),
             grant_owner: None,
             pause_cause: None,
+            error_pause: false,
         },
         grant_owner: None,
         settings: RuntimeSettings {
@@ -184,6 +189,9 @@ fn connected(app: &mut Console, nonce: uuid::Uuid, revision: u64, locale: Locale
         },
         active_route: Some("Studio / model".into()),
         watch: Default::default(),
+        shell_v1: false,
+        controller_v1: false,
+        shell: None,
         active_jobs: 0,
         permission_pending: false,
         instance: Some(InstanceMetadata {
@@ -330,12 +338,380 @@ fn terminal_matrix() {
             }
         }
     }
-    assert_eq!(counts, [96; 3]);
-    assert_eq!(breakpoints, [64; 3]);
+    assert_eq!(counts, [108; 3]);
+    assert_eq!(breakpoints, [72; 3]);
     assert_eq!(
         counts.iter().sum::<usize>() + breakpoints.iter().sum::<usize>(),
-        480
+        540
     );
+}
+
+#[test]
+fn hud_monitor_config_and_cli_override_are_independent_of_capture() {
+    use clap::Parser;
+    use deskdive::{cli::Cli, control::ControlConfig};
+
+    let (_dir, path, _) =
+        fixture("[control]\nmonitor_id='capture'\n[ui]\nhud_monitor='operator'\n");
+    let app = AppConfig::from_file(&path).unwrap();
+    assert_eq!(app.control.monitor_id.as_deref(), Some("capture"));
+    assert_eq!(app.ui.hud_monitor.as_deref(), Some("operator"));
+    let cli = Cli::try_parse_from(["deskdive", "--hud", "auto", "mcp"]).unwrap();
+    assert_eq!(cli.hud.as_deref(), Some("auto"));
+    assert_eq!(
+        cli.hud_options(&app).monitor_id.as_deref(),
+        Some("operator")
+    );
+    let override_cli = Cli::try_parse_from([
+        "deskdive",
+        "mcp",
+        "--hud-monitor",
+        "secondary",
+        "--hud=auto",
+    ])
+    .unwrap();
+    assert_eq!(
+        override_cli.hud_options(&app).monitor_id.as_deref(),
+        Some("secondary")
+    );
+    assert_eq!(
+        ControlConfig::from(&app).capture.monitor_id.as_deref(),
+        Some("capture")
+    );
+    let mut fallback = app.clone();
+    fallback.ui.hud_monitor = None;
+    assert_eq!(
+        cli.hud_options(&fallback).monitor_id.as_deref(),
+        Some("capture")
+    );
+    fallback.control.monitor_id = None;
+    assert_eq!(cli.hud_options(&fallback).monitor_id, None);
+    assert_eq!(
+        override_cli.hud_options(&fallback).monitor_id.as_deref(),
+        Some("secondary")
+    );
+    assert!(ControlConfig::from(&fallback).capture.monitor_id.is_none());
+    assert!(Cli::try_parse_from(["deskdive", "--hud-monitor=", "mcp"]).is_err());
+    assert!(Cli::try_parse_from(["deskdive", "--hud", "always", "mcp"]).is_err());
+    assert!(AppConfig::from_toml_str("version=1\n[ui]\nhud_monitor=' '").is_err());
+}
+
+#[test]
+fn live_supervision_discloses_hud_availability_and_acknowledged_frame_sharing_in_all_locales() {
+    use MsgKey::*;
+    use deskdive::{
+        control::{
+            HoldState, PolicyRestriction, SupervisionStatus, SurfaceKind,
+            policy::{ReviewReason, ReviewSource},
+        },
+        overlay::FrameTapState,
+    };
+    assert_eq!(
+        Locale::ALL.map(Locale::tag),
+        ["en", "zh-CN", "ja", "ko", "es", "pt-BR", "ru", "de", "tr"]
+    );
+    let (_dir, _path, mut app) = fixture("");
+    for locale in Locale::ALL {
+        connected(&mut app, uuid::Uuid::new_v4(), 1, locale);
+        let mut status = app.status.clone().unwrap();
+        let catalog = I18nCatalog::new(locale);
+        for ascii in [false, true] {
+            app.display.ascii = ascii;
+            let t = |key| {
+                assert!(MsgKey::ALL.contains(&key));
+                if ascii {
+                    catalog.ascii_text(key)
+                } else {
+                    catalog.text(key)
+                }
+            };
+            for (visible, confirmation, frame_tap, expected) in [
+                (true, true, FrameTapState::Disabled, vec![]),
+                (true, true, FrameTapState::Available, vec![]),
+                (true, true, FrameTapState::Sharing, vec![FrameTapSharing]),
+                (true, true, FrameTapState::Revoked, vec![FrameTapRevoked]),
+                (
+                    false,
+                    false,
+                    FrameTapState::Revoked,
+                    vec![FrameTapRevoked, HudAutoHidden],
+                ),
+                (
+                    true,
+                    false,
+                    FrameTapState::Disabled,
+                    vec![ConfirmationUnavailable],
+                ),
+                (true, true, FrameTapState::Disabled, vec![]),
+            ] {
+                status.session.supervision = Some(SupervisionStatus {
+                    surface: SurfaceKind::Native,
+                    external_working: false,
+                    hold: HoldState::Free,
+                    hud_visible: visible,
+                    confirmation_available: confirmation,
+                    frame_tap,
+                    companion: Default::default(),
+                    companion_connected: false,
+                    speech_gate: None,
+                    policy_reason: None,
+                    review: None,
+                });
+                app.receive(&StatusCurrent, Ok(Status(status.clone())));
+                let text = draw(&app, 120, 32);
+                for key in [
+                    FrameTapSharing,
+                    FrameTapRevoked,
+                    HudAutoHidden,
+                    ConfirmationUnavailable,
+                ] {
+                    assert_eq!(
+                        text.lines().any(|line| line.trim() == t(key)),
+                        expected.contains(&key),
+                        "{locale:?}, {ascii}, {key:?}\n{text}"
+                    );
+                }
+                assert!(text.contains(t(RecOff)), "{text}");
+            }
+            let mut review = status.clone();
+            review.session.state = SessionState::Reviewing;
+            let reasons = [
+                (
+                    ReviewSource::EntryEvidence,
+                    ReviewReason::UnknownFocus,
+                    ReviewUnknownFocus,
+                ),
+                (
+                    ReviewSource::LocalPolicy,
+                    ReviewReason::ActionRestricted,
+                    PolicyReviewActionRestricted,
+                ),
+                (
+                    ReviewSource::ExternalEvaluator,
+                    ReviewReason::EvaluatorRequested,
+                    PolicyReviewEvaluatorRequested,
+                ),
+            ];
+            for (source, reason, expected) in reasons {
+                let details = review.session.supervision.as_mut().unwrap();
+                details.policy_reason = Some(PolicyRestriction::RequireReview { source, reason });
+                assert_eq!(details.messages().next(), Some(expected));
+                app.receive(&StatusCurrent, Ok(Status(review.clone())));
+                let text = draw(&app, 120, 32);
+                assert_eq!(
+                    text.lines()
+                        .filter(|line| line.trim() == t(StatusReviewing))
+                        .count(),
+                    1
+                );
+                for (_, _, key) in reasons {
+                    let label = t(key).replace(
+                        "{application}",
+                        &format!("[{}]", t(DoctorDetailUnavailable)),
+                    );
+                    assert_eq!(
+                        text.lines().any(|line| line.trim() == label),
+                        key == expected,
+                        "{locale:?}, {ascii}, {reason:?}, {key:?}\n{text}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn live_selection_waits_for_authority_and_submits_only_one_correlated_shell_prompt() {
+    use deskdive::daemon::{ShellRequest, ShellStatus};
+    let (_root, _path, mut app) =
+        fixture("[shell]\nselected='work'\n[shells.work]\nkind='codex'\ndesktop='required'\n");
+    connected(&mut app, uuid::Uuid::new_v4(), 1, Locale::En);
+    assert_eq!(app.handle(Char('t')), Action::None);
+    assert!(!draw(&app, 120, 32).contains("Agent shell"));
+    let mut status = app.status.clone().unwrap();
+    status.shell_v1 = true;
+    status.shell = Some(ShellStatus {
+        selected: None,
+        phase: "idle".into(),
+        attachment: "none".into(),
+        error: None,
+    });
+    app.receive(&StatusCurrent, Ok(Status(status.clone())));
+    keys(&mut app, &[Char('t'), Down]);
+    assert!(draw(&app, 120, 32).contains("Agent shell / work"));
+    let select = IpcRequest::Shell(ShellRequest::Select {
+        profile: "work".into(),
+    });
+    assert_eq!(app.handle(Enter), Action::Request(select.clone()));
+    app.receive(&select, Ok(IpcResponse::Accepted));
+    assert!(draw(&app, 120, 32).contains("Local brain"));
+    assert_eq!(app.handle(Char('e')), Action::None);
+    assert_eq!(app.notice, Some(MsgKey::TuiBusy));
+    status.shell.as_mut().unwrap().selected = Some("work".into());
+    app.receive(&StatusCurrent, Ok(Status(status.clone())));
+    keys(&mut app, &[Char('t'), Up]);
+    let local = IpcRequest::Shell(ShellRequest::Select {
+        profile: String::new(),
+    });
+    assert_eq!(app.handle(Enter), Action::Request(local.clone()));
+    app.receive(&local, Ok(IpcResponse::Accepted));
+    status.shell.as_mut().unwrap().selected = None;
+    app.receive(&StatusCurrent, Ok(Status(status.clone())));
+    assert!(draw(&app, 120, 32).contains("Local brain"));
+    status.shell.as_mut().unwrap().selected = Some("work".into());
+    app.receive(&StatusCurrent, Ok(Status(status.clone())));
+    keys(&mut app, &[Char('e')]);
+    type_text(&mut app, "describe the workspace");
+    let Action::Request(start @ IpcRequest::Shell(ShellRequest::Start { request_id, .. })) =
+        app.handle(Enter)
+    else {
+        panic!("missing shell start")
+    };
+    assert!(!request_id.is_nil());
+    assert!(!format!("{start:?}").contains("describe"));
+    app.receive(&start, Err(io::ErrorKind::TimedOut.into()));
+    assert_eq!(app.handle(Char('e')), Action::None);
+    assert_eq!(app.notice, Some(MsgKey::TuiBusy));
+    app.receive(
+        &IpcRequest::Shell(ShellRequest::Read {
+            request_id: uuid::Uuid::new_v4(),
+        }),
+        Ok(IpcResponse::Shell {
+            outcome: Some(deskdive::control::CommandOutcome::Completed),
+            text: Some("unrelated private reply".into()),
+            error: None,
+        }),
+    );
+    assert!(!draw(&app, 120, 32).contains("unrelated"));
+    let shell = status.shell.as_mut().unwrap();
+    shell.phase = "terminal data".into();
+    shell.error = Some("sensitive raw tool arguments".into());
+    shell.attachment = "untrusted status".into();
+    app.receive(&StatusCurrent, Ok(Status(status)));
+    let screen = draw(&app, 120, 32);
+    assert!(
+        !screen.contains("terminal data")
+            && !screen.contains("sensitive")
+            && !screen.contains("untrusted")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_status_reads_the_additive_handoff_field_on_the_wire() {
+    use deskdive::daemon::{CurrentStatus, LocalIpcClient, ipc::IpcWireRequest};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixListener,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live.sock");
+    let server = UnixListener::bind(&path).unwrap();
+    let ipc = LocalIpcClient::new(path);
+    let mut app = Console::default();
+    connected(&mut app, uuid::Uuid::new_v4(), 1, Locale::En);
+    let value = CurrentStatus {
+        status: app.status.clone().unwrap(),
+        handoff_stop_failed: Some(true),
+        capabilities: None,
+    };
+    let send = async {
+        let (mut socket, _) = server.accept().await.unwrap();
+        let mut bytes = vec![0; socket.read_u32().await.unwrap() as usize];
+        socket.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(
+            rmp_serde::from_slice::<IpcWireRequest>(&bytes)
+                .unwrap()
+                .request,
+            StatusCurrent
+        );
+        let bytes = rmp_serde::to_vec_named(&std::collections::BTreeMap::from([("status", value)]))
+            .unwrap();
+        socket.write_u32(bytes.len() as u32).await.unwrap();
+        socket.write_all(&bytes).await.unwrap();
+    };
+    let (result, ()) = tokio::join!(app.send(&ipc, StatusCurrent), send);
+    result.unwrap();
+    assert_eq!(app.notice, Some(MsgKey::HandoffStopFailedNotice));
+}
+
+#[test]
+fn handoff_failure_is_authoritative_and_independent_of_recording_errors() {
+    let mut app = Console::default();
+    connected(&mut app, uuid::Uuid::new_v4(), 1, Locale::En);
+    let mut status = app.status.clone().unwrap();
+    for (failed, recording_error) in [
+        (Some(true), None),
+        (Some(false), Some(RecordingErrorCode::DiskFull)),
+        (None, Some(RecordingErrorCode::IoError)),
+    ] {
+        status.recording.error_code = recording_error;
+        app.receive_current(deskdive::daemon::CurrentStatus {
+            status: status.clone(),
+            handoff_stop_failed: failed,
+            capabilities: None,
+        });
+        assert_eq!(
+            app.notice == Some(MsgKey::HandoffStopFailedNotice),
+            failed == Some(true)
+        );
+    }
+}
+
+#[test]
+fn attached_review_is_read_only_and_gated_resume_stays_local() {
+    use deskdive::control::{
+        AppScope, HoldState, ReviewPolicy, ReviewStatus, SupervisionStatus, SurfaceKind,
+    };
+    let (_root, path, mut app) = fixture("");
+    connected(&mut app, uuid::Uuid::new_v4(), 1, Locale::ZhCn);
+    let mut status = app.status.clone().unwrap();
+    status.session.state = SessionState::Paused;
+    status.session.supervision = Some(SupervisionStatus {
+        surface: SurfaceKind::Native,
+        external_working: false,
+        hold: HoldState::Free,
+        hud_visible: true,
+        confirmation_available: true,
+        frame_tap: deskdive::overlay::FrameTapState::Disabled,
+        companion: Default::default(),
+        companion_connected: false,
+        speech_gate: None,
+        policy_reason: None,
+        review: Some(ReviewStatus {
+            review_policy: ReviewPolicy::Standard,
+            app_scope: AppScope::Denylist,
+            require_verified_non_protected_entry: true,
+            local_resume_required: true,
+            handoff_ready: Some(true),
+        }),
+    });
+    app.receive(&StatusCurrent, Ok(Status(status)));
+    let ui = I18nCatalog::new(Locale::ZhCn);
+    let live = draw(&app, 120, 32);
+    assert!(live.contains(ui.text(MsgKey::HandoffReadyNotice)), "{live}");
+    assert_eq!(app.handle(Char('r')), Action::None);
+    assert_eq!(app.notice, Some(MsgKey::ReviewLocalResumeRequired));
+    app.tab = Tab::System;
+    let settings = draw(&app, 120, 32);
+    for label in [
+        ui.text(MsgKey::TuiClientConfigPath),
+        ui.text(MsgKey::AppScopeDenylist),
+        ui.text(MsgKey::ReviewStrictEntry),
+        ui.text(MsgKey::TuiOn),
+        ui.text(MsgKey::ReviewPolicyStandard),
+        ui.text(MsgKey::ModelsNextStart),
+        path.to_str().unwrap(),
+    ] {
+        assert!(settings.contains(label), "{settings}");
+    }
+    for field in [
+        "review_policy",
+        "app_scope",
+        "require_verified_non_protected_entry",
+    ] {
+        assert!(!settings.contains(field), "{settings}");
+    }
 }
 
 #[test]
@@ -410,10 +786,19 @@ fn live_pause_reasons_follow_the_current_session_only() {
             data.session.pause_cause = cause;
             app.receive(&StatusCurrent, Ok(Status(data.clone())));
             let text = draw(&app, 60, 24);
-            assert_eq!(text.matches(t(StatusPaused)).count(), 1);
+            let key = if cause.is_some() {
+                StatusPaused
+            } else {
+                StatusPausedShort
+            };
+            assert_eq!(text.matches(t(key)).count(), 1);
             assert!(!text.contains(t(ReviewEntryBlocked)));
             assert_eq!(app.handle(Char('r')), Action::Request(IpcRequest::Resume));
         }
+        data.session.error_pause = true;
+        app.receive(&StatusCurrent, Ok(Status(data.clone())));
+        assert!(draw(&app, 79, 24).contains(t(StatusPausedError)));
+        data.session.error_pause = false;
     }
     data.session.state = SessionState::Ready;
     data.session.pause_cause = Some(PauseCause::Review(Expired));
@@ -426,6 +811,34 @@ fn live_pause_reasons_follow_the_current_session_only() {
     assert!(ready.contains(de.ascii_text(StatusReady)));
     assert!(!ready.contains(de.ascii_text(ReviewExpired)));
     assert_eq!(app.handle(Char('r')), Action::None);
+}
+
+#[test]
+fn a_stopped_session_offers_resume_instead_of_pause() {
+    use MsgKey::*;
+    let (_dir, _path, mut app) = fixture("");
+    connected(&mut app, uuid::Uuid::new_v4(), 1, Locale::En);
+    let en = I18nCatalog::new(Locale::En);
+    let resume = format!("[r] {}", en.text(BtnResume));
+    let pause = format!("[p] {}", en.text(BtnPause));
+    let mut data = app.status.clone().unwrap();
+
+    data.session.state = SessionState::Terminated;
+    app.receive(&StatusCurrent, Ok(Status(data.clone())));
+    let text = draw(&app, 79, 24);
+    assert!(text.contains(en.text(StatusStopped)), "{text}");
+    assert!(text.contains(&resume), "{text}");
+    assert!(!text.contains(&pause), "{text}");
+    assert_eq!(app.handle(Char('r')), Action::Request(IpcRequest::Resume));
+    assert_eq!(app.handle(Char('p')), Action::None);
+
+    data.session.state = SessionState::Listening;
+    app.receive(&StatusCurrent, Ok(Status(data)));
+    let text = draw(&app, 79, 24);
+    assert!(text.contains(&pause), "{text}");
+    assert!(!text.contains(&resume), "{text}");
+    assert_eq!(app.handle(Char('r')), Action::None);
+    assert_eq!(app.handle(Char('p')), Action::Request(IpcRequest::Pause));
 }
 
 #[test]
@@ -516,136 +929,6 @@ fn watcher_is_passive_and_localized_in_live() {
         assert_eq!(app.notice, None);
         assert_eq!(app.handle(Char('x')), Action::Request(IpcRequest::Stop));
     }
-}
-
-#[test]
-fn live_and_models_share_one_progress_line_and_a_job_scoped_steer_editor() {
-    use deskdive::daemon::{
-        JobRef, SteerDelivery, SteerReceipt, UplinkCapabilities, UplinkInfo, UplinkProgressEntry,
-        UplinkProgressPage,
-    };
-    let (_dir, _path, mut app) =
-        fixture("[uplinks.codex]\nkind='acp'\nenabled=true\nexecutable='codex'\n");
-    connected(&mut app, uuid::Uuid::new_v4(), 1, Locale::En);
-    let mut status = app.status.clone().unwrap();
-    status.active_jobs = 1;
-    app.receive(&IpcRequest::Status, Ok(IpcResponse::Status(status.clone())));
-    let job_ref = JobRef(uuid::Uuid::new_v4());
-    let list = |job| {
-        IpcResponse::Uplinks(vec![UplinkInfo {
-            name: "codex".into(),
-            kind: deskdive::config::UplinkKind::Acp,
-            active_job: Some(job),
-            permission_pending: false,
-            capabilities: UplinkCapabilities {
-                progress: true,
-                steer: true,
-                ..Default::default()
-            },
-        }])
-    };
-    app.receive(&IpcRequest::UplinkList, Ok(list(job_ref)));
-    let read = |after_seq| IpcRequest::UplinkProgress {
-        job_ref,
-        after_seq,
-        limit: Some(32),
-    };
-    let progress = |entries| {
-        IpcResponse::UplinkProgress(UplinkProgressPage {
-            job_ref,
-            entries,
-            next_cursor: 2,
-            finished: false,
-        })
-    };
-    app.receive(
-        &read(0),
-        Ok(progress(vec![
-            UplinkProgressEntry {
-                seq: 1,
-                timestamp_ms: 1,
-                message: "obsolete".into(),
-            },
-            UplinkProgressEntry {
-                seq: 2,
-                timestamp_ms: 2,
-                message: format!("current\nstep {} hidden", "字".repeat(1000)),
-            },
-        ])),
-    );
-    app.receive(&read(2), Ok(progress(vec![])));
-    let catalog = I18nCatalog::new(Locale::En);
-    for (tab, delivery, message) in [
-        (Tab::Live, SteerDelivery::Queued, MsgKey::UplinkSteerQueued),
-        (
-            Tab::Models,
-            SteerDelivery::Forwarded,
-            MsgKey::UplinkSteerForwarded,
-        ),
-    ] {
-        if tab == Tab::Models {
-            keys(&mut app, &[Char('2'), End]);
-        }
-        for width in [60, 79, 80, 119, 120] {
-            let text = draw(&app, width, 24);
-            assert_eq!(text.matches("current step").count(), 1, "{text}");
-            assert!(!text.contains("obsolete") && !text.contains("hidden"));
-            assert!(text.contains(catalog.text(MsgKey::UplinkSteer)));
-        }
-        keys(&mut app, &[Enter, Char('q'), Char('1'), Char('x')]);
-        app.paste(" go");
-        app.receive(&IpcRequest::Status, Ok(IpcResponse::Status(status.clone())));
-        app.receive(&IpcRequest::UplinkList, Ok(list(job_ref)));
-        assert!(draw(&app, 60, 24).contains("q1x go_"));
-        assert_eq!(app.tab, tab);
-        let steer = IpcRequest::UplinkSteer {
-            job_ref,
-            text: "q1x go".into(),
-        };
-        assert_eq!(app.handle(Enter), Action::Request(steer.clone()));
-        assert_eq!(app.handle(Enter), Action::None);
-        app.receive(
-            &steer,
-            Ok(IpcResponse::Steered(SteerReceipt { job_ref, delivery })),
-        );
-        assert!(draw(&app, 60, 24).contains(catalog.text(message)));
-    }
-    for (failure, key) in [
-        (Err(io::ErrorKind::TimedOut.into()), MsgKey::TuiTimedOut),
-        (
-            Ok(IpcResponse::Error {
-                code: "steer_timeout".into(),
-                message:
-                    "Steering timed out. Delivery unknown. Check job progress before retrying."
-                        .into(),
-            }),
-            MsgKey::TuiTimedOut,
-        ),
-        (
-            Ok(IpcResponse::Error {
-                code: "unavailable".into(),
-                message: "private".into(),
-            }),
-            MsgKey::UplinkSteerFailed,
-        ),
-    ] {
-        keys(&mut app, &[Enter, Char('a')]);
-        let Action::Request(req) = app.handle(Enter) else {
-            panic!()
-        };
-        app.receive(&req, failure);
-        assert_eq!(app.notice, Some(key));
-        app.receive(&IpcRequest::UplinkList, Ok(list(job_ref)));
-        keys(&mut app, &[Enter, Esc]);
-    }
-    keys(&mut app, &[Enter, Char('z')]);
-    app.receive(
-        &IpcRequest::UplinkList,
-        Ok(list(JobRef(uuid::Uuid::new_v4()))),
-    );
-    assert!(!draw(&app, 60, 24).contains("current step"));
-    assert_eq!(app.handle(Enter), Action::None);
-    assert!(!draw(&app, 60, 24).contains("z_"));
 }
 
 #[test]
@@ -812,6 +1095,53 @@ fn wizard_non_destructive() {
     assert!(!store.path.exists());
 }
 #[test]
+fn setup_paste_keeps_the_key_masked_until_explicit_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let store = EnvFileStore::new(dir.path().join("env"));
+    let mut wizard = Wizard::new(dir.path());
+    wizard.presets = vec![Preset::Anthropic];
+    wizard.display = Display::default();
+    for key in [Enter, Enter, Down, Down, Down] {
+        wizard.handle(key);
+    }
+    wizard.paste("test-model\r");
+    for key in [Enter, End, Up] {
+        wizard.handle(key);
+    }
+    let secret = "test-private-key";
+    wizard.paste("bad\nkey");
+    wizard.paste(&format!("{secret}\r\n"));
+    wizard.paste("\x1b[31m");
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    for ascii in [false, true] {
+        wizard.display.ascii = ascii;
+        term.draw(|f| wizard.render(f, "")).unwrap();
+        let text = screen(&term);
+        assert!(!text.contains(secret));
+        assert!(text.contains(if ascii { "****_" } else { "••••_" }));
+    }
+    wizard.handle(Enter);
+    term.draw(|f| wizard.render(f, "")).unwrap();
+    assert!(!screen(&term).contains(secret));
+    assert_eq!(wizard.step, Step::Model);
+    assert!(!store.path.exists());
+    wizard.handle(End);
+    wizard.paste("ignored\n");
+    assert_eq!(wizard.step, Step::Model);
+    wizard.handle(Enter);
+    assert_eq!(wizard.step, Step::Mode);
+    assert_eq!(wizard.handle(Enter), WizardAction::Save);
+    let cfg = wizard.save(&path, &store).unwrap();
+    assert_eq!(
+        cfg.providers["anthropic"].model.as_deref(),
+        Some("test-model")
+    );
+    assert!(!fs::read_to_string(path).unwrap().contains(secret));
+    assert!(store.lookup("ANTHROPIC_API_KEY").unwrap().unwrap().expose() == secret);
+}
+
+#[test]
 fn wizard_presets_and_custom_round_trip_without_secrets() {
     for preset in [
         Preset::SglangOmni,
@@ -824,7 +1154,6 @@ fn wizard_presets_and_custom_round_trip_without_secrets() {
         Preset::Gemini,
         Preset::GeminiHttp,
         Preset::Custom,
-        Preset::Acp("codex-acp".into()),
         Preset::Skip,
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -835,7 +1164,7 @@ fn wizard_presets_and_custom_round_trip_without_secrets() {
         w.locale = Locale::En;
         if preset == Preset::Skip {
             w.handle(End);
-            assert_eq!(w.locale, Locale::De);
+            assert_eq!(w.locale, Locale::Tr);
         }
         w.presets = vec![preset.clone()];
         w.handle(Enter);
@@ -902,7 +1231,6 @@ fn wizard_presets_and_custom_round_trip_without_secrets() {
         assert!(!raw.contains(secret) && !raw.contains("qwen3:8b") && !raw.contains("gpt-4o-mini"));
         match preset {
             Preset::Skip => assert!(cfg.providers.is_empty()),
-            Preset::Acp(_) => assert!(cfg.uplinks["codex-acp"].enabled),
             _ => {
                 let p = &cfg.providers[cfg.routing.brain.provider()];
                 assert_eq!(p.model.as_deref(), Some("Model42"));
@@ -991,6 +1319,97 @@ fn add_edit_delete_every_protocol() {
         assert!(fs::read_to_string(path).unwrap().contains("# keep this"));
     }
 }
+#[test]
+fn model_paste_replaces_a_browsed_value_and_inserts_in_a_draft_only() {
+    let (_dir, path, mut app) = fixture("[providers.studio]\nkind='ollama'\nmodel='original'\n");
+    keys(&mut app, &[Char('2'), Char('e'), Down, Down, Down]);
+    for ending in ["\r", "\n", "\r\n"] {
+        app.paste(&format!("model-42{ending}"));
+        assert!(draw(&app, 80, 24).contains("model-42_"));
+        keys(&mut app, &[Home]);
+        app.paste(&format!("new {ending}"));
+        assert!(draw(&app, 80, 24).contains("new _model-42"));
+        keys(&mut app, &[Esc]);
+        assert!(draw(&app, 80, 24).contains("original"));
+    }
+    app.paste("replacement\r\n");
+    keys(&mut app, &[Enter]);
+    let saved = || {
+        AppConfig::from_file(&path).unwrap().providers["studio"]
+            .model
+            .clone()
+    };
+    assert_eq!(saved().as_deref(), Some("original"));
+    keys(&mut app, &[End, Enter]);
+    assert_eq!(saved().as_deref(), Some("replacement"));
+}
+
+#[test]
+fn invalid_paste_neither_starts_nor_changes_a_draft() {
+    let (_dir, _path, mut app) = fixture("[providers.studio]\nkind='ollama'\nmodel='original'\n");
+    keys(&mut app, &[Char('2'), Char('e'), Down, Down, Down]);
+    for editing in [false, true] {
+        if editing {
+            keys(&mut app, &[Enter, Home]);
+        }
+        let before = draw(&app, 80, 24);
+        for invalid in [
+            "",
+            "\r\n",
+            "a\nb",
+            "a\rb",
+            "a\r\nb\r\n",
+            "a\n\n",
+            "a\tb",
+            "a\0b",
+            "\x1b[31m",
+            "a\x7fb",
+            "\u{9b}31m",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "\u{061c}a",
+            "a\u{200e}",
+            "\u{200f}a",
+            "a\u{202e}b",
+            "a\u{2066}b",
+            "a\u{2069}b",
+        ] {
+            app.paste(invalid);
+            assert_eq!(draw(&app, 80, 24), before, "{invalid:?}");
+        }
+    }
+}
+
+#[test]
+fn whitespace_paste_preserves_browsed_timeout_and_spaces_in_open_drafts() {
+    let (_dir, path, mut app) =
+        fixture("[providers.studio]\nkind='ollama'\nmodel='original'\ntimeout_secs=42\n");
+    keys(&mut app, &[Char('2'), Char('e'), End, Up, Up]);
+    let before = draw(&app, 80, 24);
+    for paste in ["   ", "　", " 　\r\n"] {
+        app.paste(paste);
+        assert_eq!(draw(&app, 80, 24), before);
+    }
+    keys(&mut app, &[Enter, Enter, End, Enter]);
+    assert_eq!(
+        AppConfig::from_file(&path).unwrap().providers["studio"].timeout_secs,
+        Some(42)
+    );
+
+    keys(&mut app, &[Char('e'), Down, Down, Down]);
+    app.paste("first ");
+    app.paste("  ");
+    app.paste("　");
+    app.paste("last");
+    keys(&mut app, &[Enter, End, Enter]);
+    assert_eq!(
+        AppConfig::from_file(&path).unwrap().providers["studio"]
+            .model
+            .as_deref(),
+        Some("first   　last")
+    );
+}
+
 #[test]
 fn provider_timeout_is_positive_or_inherited_and_saves_through_the_model_editor() {
     let (_dir, path, mut app) = fixture(
@@ -1090,6 +1509,237 @@ fn role_overrides_survive_rename_and_block_referenced_delete() {
     assert!(cfg.providers.contains_key("studio2"));
     assert_eq!(cfg.routing.brain.provider(), "disabled")
 }
+#[test]
+fn model_key_paste_never_echoes_or_writes_the_draft() {
+    let (root, path, mut app) = fixture("[providers.studio]\nkind='ollama'\nmodel='abc'\n");
+    let secret = "test-private-key";
+    let original = fs::read_to_string(&path).unwrap();
+    keys(&mut app, &[Char('2')]);
+    for open in [&[Char('e'), End, Up][..], &[Char('k')]] {
+        keys(&mut app, open);
+        app.paste(&format!("{secret}\n"));
+        app.paste("tail\r");
+        let text = draw(&app, 80, 24);
+        assert!(!text.contains(secret));
+        assert!(text.contains("••••_"));
+        assert!(app.notice.is_none());
+        keys(&mut app, &[Esc, Esc]);
+        assert!(!draw(&app, 80, 24).contains(secret));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(!root.path().join("env").exists());
+    }
+}
+
+fn pressed(key: KeyCode) -> crossterm::event::Event {
+    use crossterm::event::{Event, KeyEvent, KeyModifiers};
+    Event::Key(KeyEvent::new(key, KeyModifiers::NONE))
+}
+
+fn delayed_paste(editing: bool) -> (tokio::sync::oneshot::Sender<SecretValue>, PendingPaste) {
+    let (send, read) = tokio::sync::oneshot::channel();
+    (send, PendingPaste::new(async { read.await.ok() }, editing))
+}
+
+fn poll_paste(
+    pending: &mut PendingPaste,
+    app: &mut Console,
+    event: Option<crossterm::event::Event>,
+) -> Option<KeyCode> {
+    use futures::FutureExt;
+    let (tx, mut events) = tokio::sync::mpsc::channel(1);
+    if let Some(event) = event {
+        tx.try_send(Ok(event)).unwrap();
+    }
+    pending
+        .console(app, &mut events)
+        .now_or_never()
+        .expect("a buffered event or clipboard reply must be processed immediately")
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn pending_paste_precedes_immediate_enter_in_a_key_draft() {
+    let (root, path, mut app) =
+        fixture("[providers.studio]\nkind='openai-compat'\nendpoint='http://localhost:30000/v1'\n");
+    keys(&mut app, &[Char('2'), Char('k'), Enter]);
+    let (send, mut pending) = delayed_paste(true);
+    assert_eq!(
+        poll_paste(&mut pending, &mut app, Some(pressed(Enter))),
+        None
+    );
+    assert!(!root.path().join("env").exists());
+    send.send(SecretValue::new("test-pasted-value\r\n"))
+        .unwrap();
+    let key = poll_paste(&mut pending, &mut app, None).unwrap();
+    assert_eq!(key, Enter);
+    assert_eq!(app.handle(key), Action::None);
+    assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+    let saved = AppConfig::from_file(&path).unwrap();
+    let reference = saved.providers["studio"].credential_name.as_ref().unwrap();
+    let store = EnvFileStore::new(root.path().join("env"));
+    assert_eq!(
+        store.lookup(reference).unwrap().unwrap().expose(),
+        "test-pasted-value"
+    );
+    assert!(
+        !fs::read_to_string(path)
+            .unwrap()
+            .contains("test-pasted-value")
+    );
+}
+
+#[test]
+fn pending_paste_cancels_queued_enter_on_focus_or_draft_changes() {
+    use crossterm::event::Event;
+
+    let (_root, _path, mut app) = fixture("[providers.studio]\nkind='ollama'\nmodel='original'\n");
+    keys(&mut app, &[Char('2'), Char('k'), Enter]);
+    for (event, expected) in [
+        (pressed(Esc), Some(Esc)),
+        (pressed(KeyCode::Tab), Some(KeyCode::Tab)),
+        (pressed(Down), Some(Down)),
+        (Event::FocusLost, None),
+        (Event::Paste("new".into()), None),
+    ] {
+        let (send, mut pending) = delayed_paste(true);
+        assert_eq!(
+            poll_paste(&mut pending, &mut app, Some(pressed(Enter))),
+            None
+        );
+        assert_eq!(poll_paste(&mut pending, &mut app, Some(event)), expected);
+        assert!(send.is_closed());
+    }
+    let (send, mut pending) = delayed_paste(true);
+    assert_eq!(
+        poll_paste(&mut pending, &mut app, Some(pressed(Enter))),
+        None
+    );
+    send.send(SecretValue::new("already-ready")).unwrap();
+    assert_eq!(
+        poll_paste(&mut pending, &mut app, Some(pressed(Esc))),
+        Some(Esc)
+    );
+    for switch_tab in [true, false] {
+        let (send, mut pending) = delayed_paste(true);
+        if switch_tab {
+            app.tab = Tab::Live;
+        } else {
+            app.tab = Tab::Models;
+            app.handle(Esc);
+        }
+        assert_eq!(
+            poll_paste(&mut pending, &mut app, Some(Event::Resize(80, 24))),
+            None
+        );
+        assert!(send.is_closed());
+    }
+}
+
+#[test]
+fn pending_paste_replays_only_the_first_16_draft_keys_in_order() {
+    let (_root, _path, mut app) = fixture("[providers.studio]\nkind='ollama'\nmodel='original'\n");
+    keys(&mut app, &[Char('2'), Char('e'), Down, Down, Down]);
+    let (send, mut pending) = delayed_paste(false);
+    for key in "abcdefghijklmnopq".chars().map(Char).chain([Enter]) {
+        assert_eq!(poll_paste(&mut pending, &mut app, Some(pressed(key))), None);
+    }
+    send.send(SecretValue::new("model-")).unwrap();
+    for expected in "abcdefghijklmnop".chars().map(Char) {
+        let key = poll_paste(&mut pending, &mut app, None).unwrap();
+        assert_eq!(key, expected);
+        app.handle(key);
+    }
+    assert!(draw(&app, 120, 32).contains("model-abcdefghijklmnop_"));
+    assert_eq!(
+        poll_paste(&mut pending, &mut app, Some(pressed(Esc))),
+        Some(Esc)
+    );
+}
+
+#[test]
+fn pending_paste_replays_past_a_failed_enter_only_while_the_draft_stays_open() {
+    let (_root, _path, mut app) = fixture("[providers.studio]\nkind='ollama'\nmodel='original'\n");
+    keys(&mut app, &[Char('2'), Char('e'), End, Up, Up]);
+    let (send, mut pending) = delayed_paste(false);
+    for key in [Enter, Char('1'), Enter, Char('q')] {
+        assert_eq!(poll_paste(&mut pending, &mut app, Some(pressed(key))), None);
+    }
+    send.send(SecretValue::new("0")).unwrap();
+    for (expected, notice) in [
+        (Enter, Some(MsgKey::TuiSaveFailed)),
+        (Char('1'), None),
+        (Enter, None),
+    ] {
+        let key = poll_paste(&mut pending, &mut app, None).unwrap();
+        assert_eq!(key, expected);
+        app.handle(key);
+        assert_eq!(app.notice, notice);
+    }
+    assert_eq!(
+        poll_paste(&mut pending, &mut app, Some(pressed(Esc))),
+        Some(Esc)
+    );
+}
+
+#[test]
+fn binding_paste_edits_only_the_model_override() {
+    let (_root, path, mut app) = fixture("[providers.studio]\nkind='ollama'\nmodel='abc'\n");
+    keys(&mut app, &[Char('2'), Char('b'), Enter]);
+    app.paste("ignored\n");
+    keys(&mut app, &[End, Enter]);
+    app.paste("override\r\n");
+    assert!(draw(&app, 80, 24).contains("override_"));
+    keys(&mut app, &[Enter]);
+    app.paste("ignored\n");
+    assert_eq!(
+        AppConfig::from_file(&path)
+            .unwrap()
+            .routing
+            .brain
+            .provider(),
+        "disabled"
+    );
+    keys(&mut app, &[Enter]);
+    assert_eq!(
+        AppConfig::from_file(path).unwrap().routing.brain,
+        RoleRoute::WithModel {
+            provider: "studio".into(),
+            model: "override".into()
+        }
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clipboard_reader_discards_failed_incomplete_and_timed_out_output() {
+    use tokio::{
+        process::Command,
+        time::{Duration, timeout},
+    };
+    let read = |script: &str| {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        read_clipboard(cmd)
+    };
+    let text = read("printf 'model\\r\\n'").await.unwrap();
+    assert_eq!(text.expose(), "model\r\n");
+    assert!(
+        read("printf partial; printf private >&2; exit 1")
+            .await
+            .is_none()
+    );
+    assert!(read("printf '\\377'").await.is_none());
+    assert!(read("printf '%070000d' 1").await.is_none());
+    tokio::time::pause();
+    let result = timeout(
+        Duration::from_secs(2),
+        read("printf partial; exec sleep 10"),
+    )
+    .await;
+    assert!(result.unwrap().is_none());
+}
+
 #[test]
 fn credentials_never_leave_the_private_store() {
     let (root, path, mut a) =
@@ -1212,10 +1862,10 @@ async fn controls_and_replay() {
         a.status.as_mut().unwrap().session.state = state;
         assert_eq!(a.handle(Char('r')), Action::Request(req.clone()));
     }
-    a.status.as_mut().unwrap().permission_pending = true;
+    a.status.as_mut().unwrap().session.state = SessionState::Reviewing;
     assert_eq!(a.handle(Char('r')), Action::None);
     assert_eq!(a.notice, Some(MsgKey::PanelReplayBusy));
-    a.status.as_mut().unwrap().permission_pending = false;
+    a.status.as_mut().unwrap().session.state = SessionState::Paused;
     a.send(&Accepted, req).await.unwrap();
     assert_eq!(a.notice, Some(MsgKey::ReplayHint));
     keys(

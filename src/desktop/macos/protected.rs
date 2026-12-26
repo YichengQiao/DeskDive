@@ -1,4 +1,4 @@
-use super::{DesktopError, TextEntryEvidence};
+use super::{DesktopError, RefusalCode, TextEntryEvidence};
 use std::cell::RefCell;
 use tokio_util::sync::CancellationToken;
 
@@ -16,12 +16,26 @@ pub(crate) async fn with_reviewed_focus<T>(
         .await
 }
 
+// The press runs independently of the Hold timer. A parent task's
+// reviewed focus is not inherited across tokio::spawn.
+pub(crate) fn spawn_press<T: Send + 'static>(
+    entry: Option<TextEntryEvidence>,
+    press: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    if let Some(focus @ TextEntryEvidence::UnknownFocus { .. }) = entry {
+        tokio::spawn(with_reviewed_focus(focus, press))
+    } else {
+        tokio::spawn(press)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtectedEntryReason {
     SecureInput,
     Untrusted,
     SecureField,
     Unsupported,
+    CannotComplete,
     QueryFailed,
 }
 
@@ -57,6 +71,10 @@ pub fn merge_focus<T: PartialEq>(
         return Unavailable;
     }
     match (system, app) {
+        (Err(ProtectedEntryReason::SecureField | ProtectedEntryReason::SecureInput), _)
+        | (_, Err(ProtectedEntryReason::SecureField | ProtectedEntryReason::SecureInput)) => {
+            Protected
+        }
         (Err(reason), _) | (_, Err(reason)) => reason.evidence(),
         (Ok(Some(a)), Ok(Some(b))) if a == b => Clear,
         (Ok(None), Ok(None)) => UnknownFocus {
@@ -74,9 +92,14 @@ pub fn ax_attribute<T>(status: i32, value: Option<T>) -> Result<Option<T>, Prote
         (0, Some(value)) => Ok(Some(value)),
         (NO_VALUE, None) => Ok(None),
         (ATTRIBUTE_UNSUPPORTED, None) => Err(ProtectedEntryReason::Unsupported),
+        (AX_CANNOT_COMPLETE, None) => Err(ProtectedEntryReason::CannotComplete),
         _ => Err(ProtectedEntryReason::QueryFailed),
     }
 }
+
+// kAXErrorCannotComplete is a transient messaging failure. An invalid element,
+// malformed result, identity mismatch or missing value is not that evidence.
+const AX_CANNOT_COMPLETE: i32 = -25204;
 
 // On macOS 27, AXFocusedApplication can return the app with NoValue
 // when the app has no focused control.
@@ -84,6 +107,7 @@ pub fn ax_focused_application<T>(status: i32, value: Option<T>) -> Result<T, Pro
     const NO_VALUE: i32 = -25212;
     match (status, value) {
         (0 | NO_VALUE, Some(value)) => Ok(value),
+        (AX_CANNOT_COMPLETE, None) => Err(ProtectedEntryReason::CannotComplete),
         _ => Err(ProtectedEntryReason::QueryFailed),
     }
 }
@@ -152,7 +176,9 @@ pub fn require_clear(evidence: TextEntryEvidence) -> Result<(), DesktopError> {
     }
     let reason = match evidence {
         TextEntryEvidence::Clear => "FocusChanged",
-        TextEntryEvidence::Protected => "Protected",
+        TextEntryEvidence::Protected => {
+            return Err(DesktopError::Preflight(RefusalCode::ProtectedEntry));
+        }
         TextEntryEvidence::UnknownFocus { .. } => "UnknownFocus",
         TextEntryEvidence::Unavailable => "Unavailable",
     };
@@ -178,12 +204,12 @@ pub(super) fn is_command(lower: &str) -> bool {
     matches!(lower, "cmd" | "command" | "meta" | "super" | "win")
 }
 
-pub async fn before_key_down(
+pub(crate) async fn guard_key_down(
     key: &str,
     held: &[String],
     token: &CancellationToken,
     interrupted: &CancellationToken,
-    probe: impl FnOnce() -> TextEntryEvidence + Send + 'static,
+    probe: impl Future<Output = Result<TextEntryEvidence, DesktopError>>,
 ) -> Result<(), DesktopError> {
     let command = held.iter().any(|key| is_command(&key.to_ascii_lowercase()));
     if !is_protected_key_down(key, command) {
@@ -195,10 +221,26 @@ pub async fn before_key_down(
         biased;
         _ = token.cancelled() => Err(DesktopError::Cancelled),
         _ = interrupted.cancelled() => Err(DesktopError::Cancelled),
-        evidence = tokio::task::spawn_blocking(probe) => {
-            require_clear(evidence.map_err(|e| DesktopError::Backend(e.to_string()))?)
-        }
+        evidence = probe => require_clear(evidence?),
     }
+}
+
+// Standalone integration tests inject synchronous, controllably blocked probes.
+#[cfg(test)]
+#[allow(dead_code)]
+pub async fn before_key_down(
+    key: &str,
+    held: &[String],
+    token: &CancellationToken,
+    interrupted: &CancellationToken,
+    probe: impl FnOnce() -> TextEntryEvidence + Send + 'static,
+) -> Result<(), DesktopError> {
+    guard_key_down(key, held, token, interrupted, async {
+        tokio::task::spawn_blocking(probe)
+            .await
+            .map_err(|e| DesktopError::Backend(e.to_string()))
+    })
+    .await
 }
 
 /// Recording only blacks out on positive evidence. In particular the desktop
@@ -206,13 +248,41 @@ pub async fn before_key_down(
 #[cfg(target_os = "macos")]
 #[cfg_attr(test, allow(dead_code))]
 pub fn is_protected_input_active() -> bool {
-    use std::ffi::{CStr, c_char, c_void};
-
-    type CFRef = *const c_void;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
     #[link(name = "Carbon", kind = "framework")]
     unsafe extern "C" {
         fn IsSecureEventInputEnabled() -> u8;
     }
+    // The recording thread polls every 150 ms. Always sample Carbon directly,
+    // even if the previous AX field lookup never returned. Keep its last
+    // positive result until a fresh probe completes.
+    if unsafe { IsSecureEventInputEnabled() != 0 } {
+        return true;
+    }
+    static SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static SECURE: AtomicBool = AtomicBool::new(false);
+    if let Ok(guard) = SLOT.try_lock() {
+        let (done, wait) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("AX recording".into())
+            .spawn(move || {
+                SECURE.store(secure_field(), Ordering::Release);
+                drop(guard);
+                let _ = done.send(());
+            });
+        let _ = wait.recv_timeout(std::time::Duration::from_millis(150));
+    }
+    SECURE.load(Ordering::Acquire) || unsafe { IsSecureEventInputEnabled() != 0 }
+}
+
+#[cfg(target_os = "macos")]
+#[cfg_attr(test, allow(dead_code))]
+fn secure_field() -> bool {
+    use std::ffi::{CStr, c_char, c_void};
+    type CFRef = *const c_void;
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
         fn AXIsProcessTrusted() -> u8;
@@ -259,9 +329,6 @@ pub fn is_protected_input_active() -> bool {
     }
 
     unsafe {
-        if IsSecureEventInputEnabled() != 0 {
-            return true;
-        }
         if AXIsProcessTrusted() == 0 {
             return false;
         }
@@ -293,6 +360,55 @@ pub fn is_protected_input_active() -> bool {
 mod tests {
     use super::*;
     use ProtectedEntryReason::QueryFailed;
+
+    #[tokio::test]
+    async fn hold_press_task_uses_only_the_reviewed_focus() {
+        let focus = TextEntryEvidence::UnknownFocus {
+            application: "Editor".into(),
+            window_id: "42".into(),
+        };
+        let reviewed = focus.clone();
+        spawn_press(Some(focus.clone()), async move {
+            require_clear(reviewed.clone()).unwrap();
+            assert!(require_clear(TextEntryEvidence::Protected).is_err());
+            assert!(require_clear(reviewed).is_err());
+        })
+        .await
+        .unwrap();
+        assert!(require_clear(focus).is_err());
+    }
+
+    #[tokio::test]
+    async fn late_protection_refuses_before_posting_the_next_character() {
+        for prefix in ["", "a"] {
+            let mut posted = String::new();
+            let mut clear = prefix.chars();
+            let outcome = type_text(
+                "ab",
+                || {
+                    let sample = if clear.next().is_some() {
+                        TextEntryEvidence::Clear
+                    } else {
+                        TextEntryEvidence::Protected
+                    };
+                    std::future::ready(Ok(sample))
+                },
+                |ch| {
+                    posted.push(ch);
+                    Ok(())
+                },
+            )
+            .await;
+            assert_eq!(posted, prefix);
+            assert!(
+                matches!(
+                    outcome,
+                    Err(DesktopError::Preflight(RefusalCode::ProtectedEntry))
+                ),
+                "{outcome:?}"
+            );
+        }
+    }
 
     #[test]
     fn only_focused_application_accepts_no_value_with_an_element() {

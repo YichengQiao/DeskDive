@@ -1,8 +1,74 @@
 //! Local acoustic stop cue: three short, loud claps separated by quiet.
 //! Verbal commands still use the recognizer. This detector can only signal stop.
-use super::{Input, ModelError, Output, Pcm, SpeechEvent};
+use super::{Input, ModelError, Output, Pcm, SpeechEvent, VoiceGateHint, VoiceGateState};
+use crate::models::brain::echo::EchoGate;
 use futures::{StreamExt, stream};
-use tokio::sync::mpsc;
+use std::{
+    cell::OnceCell,
+    sync::{Arc, Mutex},
+};
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
+
+/// The playback device supplies levels and timing, never recorded samples.
+#[derive(Clone, Default)]
+pub(crate) struct PlaybackEcho(Arc<Mutex<EchoGate>>);
+
+tokio::task_local! {
+    static CAPTURE_ECHO: OnceCell<PlaybackEcho>;
+}
+
+impl PlaybackEcho {
+    /// Bind the reference when this microphone stream is first polled by
+    /// its monitor. Diagnostic capture and other sessions remain independent.
+    pub(crate) fn capture<T: Send + 'static>(&self, input: Input<T>) -> Input<T> {
+        let echo = self.clone();
+        stream::once(async move {
+            let _ = CAPTURE_ECHO.try_with(|slot| slot.set(echo));
+            input
+        })
+        .flatten()
+        .boxed()
+    }
+
+    pub(crate) fn speaker(&self, pcm: &[i16]) {
+        self.0.lock().unwrap().speaker(pcm);
+    }
+
+    pub(crate) fn interrupted(&self) {
+        self.0.lock().unwrap().interrupted();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Gate {
+    hint: VoiceGateHint,
+    epoch: u64,
+}
+
+impl Gate {
+    pub(super) fn update(&mut self, hint: VoiceGateHint) {
+        let now = Instant::now();
+        if hint.state(now) != VoiceGateState::Open {
+            self.hint = VoiceGateHint::default();
+            return;
+        }
+        // A renewal may keep queued samples only across uninterrupted opens.
+        if self.hint.state(now) != VoiceGateState::Open {
+            self.epoch += 1;
+        }
+        self.hint = hint;
+    }
+}
+
+pub(super) fn open_epoch(gate: Option<&watch::Receiver<Gate>>) -> Option<u64> {
+    let Some(rx) = gate else { return Some(0) };
+    rx.has_changed().ok()?; // A replaced or dropped sender revokes the stream.
+    let gate = rx.borrow();
+    (gate.hint.state(Instant::now()) == VoiceGateState::Open).then_some(gate.epoch)
+}
 
 #[derive(Default)]
 struct Detector {
@@ -59,31 +125,58 @@ impl Detector {
 /// A full audio queue must never splice unrelated speech into a command.
 pub(super) fn monitor(
     mut pcm: Input<Pcm>,
+    gate: Option<watch::Receiver<Gate>>,
+    filter_echo: bool,
     open: impl FnOnce(Input<Pcm>) -> Output<SpeechEvent>,
 ) -> Output<SpeechEvent> {
-    let (audio, mut frames) = mpsc::channel(1);
+    let (audio, mut frames) = mpsc::channel::<(u64, Pcm)>(1);
     let (urgent, mut cues) = mpsc::channel(1);
     let stop = crate::models::SPEECH_STOP
         .try_with(Clone::clone)
         .unwrap_or_else(|_| urgent.clone());
-    let mut events = open(stream::poll_fn(move |cx| frames.poll_recv(cx)).boxed());
-    tokio::spawn(async move {
+    // The recognizer can be stalled through an entire close and reopen.
+    let forwarding = gate.clone();
+    let mut events = open(
+        stream::poll_fn(move |cx| frames.poll_recv(cx))
+            .filter_map(move |(epoch, pcm)| {
+                std::future::ready((open_epoch(forwarding.as_ref()) == Some(epoch)).then_some(pcm))
+            })
+            .boxed(),
+    );
+    tokio::spawn(CAPTURE_ECHO.scope(OnceCell::new(), async move {
         let mut detector = Detector::default();
         let mut pending = Vec::new();
+        let mut epoch = 0;
         loop {
             tokio::select! {
                 biased;
                 _ = audio.closed() => return,
                 Ok(permit) = audio.reserve(), if !pending.is_empty() => {
-                    permit.send(std::mem::take(&mut pending));
+                    permit.send((epoch, std::mem::take(&mut pending)));
                 }
                 next = pcm.next() => {
                     let Some(frame) = next else {
-                        if !pending.is_empty() { let _ = audio.send(pending).await; }
+                        if !pending.is_empty() { let _ = audio.send((epoch, pending)).await; }
                         return;
                     };
                     if detector.push(&frame) {
                         let _ = stop.try_send(Ok(SpeechEvent::EmergencyStop));
+                    }
+                    if filter_echo && CAPTURE_ECHO.with(|slot| {
+                        slot.get().is_some_and(|echo| !echo.0.lock().unwrap().microphone(&frame))
+                    }) {
+                        tokio::task::consume_budget().await;
+                        continue;
+                    }
+                    // Never buffer closed audio, even while the consumer is blocked.
+                    let Some(current) = open_epoch(gate.as_ref()) else {
+                        pending.clear();
+                        tokio::task::consume_budget().await;
+                        continue;
+                    };
+                    if epoch != current {
+                        pending.clear();
+                        epoch = current;
                     }
                     // Coalesce bursts by sample count. Packet sizes vary by device.
                     if pending.is_empty() {
@@ -98,7 +191,7 @@ pub(super) fn monitor(
                 }
             }
         }
-    });
+    }));
     stream::poll_fn(move |cx| {
         if let std::task::Poll::Ready(Some(cue)) = cues.poll_recv(cx) {
             return std::task::Poll::Ready(Some(cue));

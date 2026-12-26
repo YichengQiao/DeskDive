@@ -11,17 +11,21 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
     task::AbortHandle,
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 
 use super::*;
+use crate::models::speech::PlaybackEcho;
 use crate::recording::audio::timestamp_ns;
 
 pub struct LinuxAudio {
     arecord: PathBuf,
     aplay: PathBuf,
+    pub(super) microphone: Option<String>,
+    voice_state: Arc<Mutex<VoiceDeviceState>>,
     output: Mutex<Output>,
+    echo: PlaybackEcho,
     tap: Option<Arc<AudioTap>>,
 }
 
@@ -62,7 +66,10 @@ impl LinuxAudio {
         Self {
             arecord: arecord.into(),
             aplay: aplay.into(),
+            microphone: None,
+            voice_state: Arc::default(),
             output: Mutex::default(),
+            echo: PlaybackEcho::default(),
             tap: None,
         }
     }
@@ -75,6 +82,10 @@ impl LinuxAudio {
             .as_ref()
             .is_some_and(|active| Arc::ptr_eq(active, &session))
         {
+            // The last pipe write may have raced the cancellation request.
+            if session.stop.is_cancelled() {
+                self.echo.interrupted();
+            }
             output.current = None;
         }
         result.map_err(AudioError::Playback)
@@ -90,16 +101,25 @@ impl Drop for LinuxAudio {
 }
 
 impl AudioBackend for LinuxAudio {
+    fn playback_precision(&self) -> PlaybackPrecision {
+        // aplay exposes pipe writes and process lifetime, but no keyed cursor.
+        PlaybackPrecision::Unknown
+    }
+
     fn capture_16k(&self) -> BoxStream<'static, Result<Pcm, AudioError>> {
         let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
-        let program = self.arecord.clone();
-        let tap = self.tap.clone();
-        tokio::spawn(async move {
-            if let Err(error) = capture(&program, &tx, tap.as_deref()).await {
-                let _ = tx.send(Err(error)).await;
-            }
-        });
-        capture_stream(rx)
+        tokio::spawn(capture(
+            self.arecord.clone(),
+            self.microphone.clone(),
+            tx,
+            self.tap.clone(),
+            self.voice_state.clone(),
+        ));
+        self.echo.capture(capture_stream(rx))
+    }
+
+    fn voice_device_state(&self) -> VoiceDeviceState {
+        self.voice_state.lock().unwrap().clone()
     }
 
     fn play_24k(&self, mut pcm: Pcm) -> BoxFuture<'_, Result<(), AudioError>> {
@@ -116,6 +136,7 @@ impl AudioBackend for LinuxAudio {
                             &self.aplay,
                             pcm,
                             self.tap.clone(),
+                            self.echo.clone(),
                         )?));
                         return Ok(());
                     };
@@ -141,6 +162,7 @@ impl AudioBackend for LinuxAudio {
                 let mut output = self.output.lock().unwrap();
                 output.generation += 1;
                 let Some(active) = &output.current else {
+                    self.echo.interrupted();
                     return Ok(());
                 };
                 active.stop.cancel();
@@ -182,41 +204,96 @@ fn check_exit(status: ExitStatus) -> io::Result<()> {
     }
 }
 
-async fn capture(
-    program: &Path,
-    tx: &mpsc::Sender<Result<Pcm, AudioError>>,
-    tap: Option<&AudioTap>,
-) -> Result<(), AudioError> {
-    let mut child = command(program, "16000")
-        .stdout(Stdio::piped())
-        .spawn()
+pub(super) async fn list_microphones() -> Result<Vec<Microphone>, AudioError> {
+    let program = Path::new("arecord");
+    let output = Command::new(program)
+        .arg("-L")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
         .map_err(|err| unavailable(program, err))?;
-    // Dropping a capture stream must also interrupt a read from a silent device.
-    let result = tokio::select! {
-        _ = tx.closed() => Ok(()),
-        result = read_frames(&mut child, tx, tap) => {
-            result.map_err(|err| AudioError::Capture(err.to_string()))
+    check_exit(output.status).map_err(|err| unavailable(program, err))?;
+    let listing = std::str::from_utf8(&output.stdout)
+        .map_err(|err| AudioError::Unavailable(format!("arecord -L: {err}")))?;
+    // ALSA prints each PCM ID on its own line, followed by indented descriptions.
+    let mut lines = listing.lines().peekable();
+    let mut devices = Vec::new();
+    while let Some(id) = lines.next() {
+        if id.is_empty() || id.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let name = lines
+            .peek()
+            .filter(|line| line.starts_with(char::is_whitespace))
+            .map_or(id, |line| line.trim());
+        devices.push(Microphone {
+            id: id.into(),
+            name: name.into(),
+        });
+    }
+    Ok(devices)
+}
+
+pub(super) async fn capture(
+    program: PathBuf,
+    device: Option<String>,
+    tx: mpsc::Sender<Result<Pcm, AudioError>>,
+    tap: Option<Arc<AudioTap>>,
+    state: Arc<Mutex<VoiceDeviceState>>,
+) {
+    let mut cmd = command(&program, "16000");
+    if let Some(id) = device.as_deref() {
+        cmd.args(["-D", id]);
+    }
+    let error = match cmd.stdout(Stdio::piped()).spawn() {
+        Err(err) => unavailable(&program, err),
+        Ok(mut child) => {
+            // Dropping a capture stream must also interrupt a read from a silent device.
+            let result = tokio::select! {
+                biased;
+                _ = tx.closed() => Ok(()),
+                result = read_frames(&mut child, &tx, tap.as_deref(), &state) => result,
+            };
+            if child.id().is_some() {
+                let _ = child.kill().await;
+            }
+            let Err(err) = result else { return };
+            AudioError::Capture(err.to_string())
         }
     };
-    if child.id().is_some() {
-        let _ = child.kill().await;
+    if !tx.is_closed() {
+        *state.lock().unwrap() = VoiceDeviceState::Degraded {
+            reason: error.to_string(),
+        };
+        let _ = tx.send(Err(error)).await;
     }
-    result
 }
 
 async fn read_frames(
     child: &mut Child,
     tx: &mpsc::Sender<Result<Pcm, AudioError>>,
     tap: Option<&AudioTap>,
+    state: &Mutex<VoiceDeviceState>,
 ) -> io::Result<()> {
     let mut stdout = child.stdout.take().unwrap();
     let mut frame = [0; CAPTURE_SAMPLES * 2];
     let mut filled = 0;
     let mut next_ns = 0;
+    let mut first = true;
+    let mut deadline = Instant::now() + PACKET_TIMEOUT;
     loop {
-        let read = stdout.read(&mut frame[filled..]).await?;
+        // Only a complete packet proves liveness, including a packet of zeros.
+        let expired = |_| io::Error::new(io::ErrorKind::TimedOut, packet_timeout(first));
+        let read = timeout_at(deadline, stdout.read(&mut frame[filled..]))
+            .await
+            .map_err(expired)??;
         filled += read;
         if filled == frame.len() || read == 0 {
+            if first && filled == frame.len() {
+                *state.lock().unwrap() = VoiceDeviceState::Healthy;
+            }
             if filled >= 2 {
                 let samples: Pcm = frame[..filled]
                     .as_chunks::<2>()
@@ -240,15 +317,26 @@ async fn read_frames(
                 if !filled.is_multiple_of(2) {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
-                return check_exit(child.wait().await?);
+                return check_exit(
+                    timeout_at(deadline, child.wait())
+                        .await
+                        .map_err(expired)??,
+                );
             }
             filled = 0;
+            first = false;
+            deadline = Instant::now() + PACKET_TIMEOUT;
         }
     }
 }
 
 impl Session {
-    fn start(program: &Path, first: Pcm, tap: Option<Arc<AudioTap>>) -> Result<Self, AudioError> {
+    fn start(
+        program: &Path,
+        first: Pcm,
+        tap: Option<Arc<AudioTap>>,
+        echo: PlaybackEcho,
+    ) -> Result<Self, AudioError> {
         let mut child = command(program, "24000")
             .stdin(Stdio::piped())
             .spawn()
@@ -260,7 +348,7 @@ impl Session {
             tokio::select! {
                 biased;
                 _ = cancelled.cancelled() => child.kill().await,
-                result = write_frames(&mut child, first, rx, tap.as_deref()) => {
+                result = write_frames(&mut child, first, rx, tap.as_deref(), &echo) => {
                     if result.is_err() && child.id().is_some() {
                         let _ = child.kill().await;
                     }
@@ -290,6 +378,7 @@ async fn write_frames(
     mut frame: Pcm,
     mut rx: mpsc::Receiver<Pcm>,
     tap: Option<&AudioTap>,
+    echo: &PlaybackEcho,
 ) -> io::Result<()> {
     // Allow two 20 ms packet intervals before signalling EOF to aplay.
     const IDLE: Duration = Duration::from_millis(40);
@@ -304,6 +393,7 @@ async fn write_frames(
                 *bytes = sample.to_le_bytes();
             }
             stdin.write_all(&buffer[..samples.len() * 2]).await?;
+            echo.speaker(samples);
             if let Some(tap) = tap.filter(|tap| tap.is_active()) {
                 // Pipe acceptance gives a recording timestamp. aplay exposes
                 // no device cursor that could confirm what the user heard.
@@ -337,6 +427,50 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn capture_health_tracks_failures_stalls_and_complete_packet_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = dir.path().join("record");
+        let script = recorder.with_extension("sh");
+        let audio = LinuxAudio::with_programs(&recorder, "/unused");
+        let missing = audio.capture_16k().next().await.unwrap().unwrap_err();
+        assert!(matches!(missing, AudioError::Unavailable(_)));
+        let degraded = VoiceDeviceState::Degraded {
+            reason: missing.to_string(),
+        };
+        assert_eq!(audio.voice_device_state(), degraded);
+
+        let fixture = Path::new(file!()).with_file_name("test_tool.sh");
+        symlink(fixture.canonicalize().unwrap(), &recorder).unwrap();
+        fs::write(&script, "head -c 638 /dev/zero").unwrap();
+        let mut partial = audio.capture_16k();
+        assert_eq!(partial.next().await.unwrap().unwrap().len(), 319);
+        assert!(partial.next().await.is_none());
+        assert_eq!(audio.voice_device_state(), degraded);
+
+        fs::write(&script, "head -c 640 /dev/zero\nexec sleep 30").unwrap();
+        let mut capture = audio.capture_16k();
+        assert_eq!(capture.next().await.unwrap().unwrap(), [0; CAPTURE_SAMPLES]);
+        assert_eq!(audio.voice_device_state(), VoiceDeviceState::Healthy);
+        tokio::time::pause();
+        tokio::time::advance(PACKET_TIMEOUT).await;
+        tokio::time::resume();
+        let stalled = capture.next().await.unwrap().unwrap_err();
+        assert!(matches!(&stalled, AudioError::Capture(reason) if reason.contains("stalled")));
+        assert_eq!(
+            audio.voice_device_state(),
+            VoiceDeviceState::Degraded {
+                reason: stalled.to_string(),
+            }
+        );
+        fs::write(script, "head -c 640 /dev/zero").unwrap();
+        assert_eq!(
+            audio.capture_16k().next().await.unwrap().unwrap(),
+            [0; CAPTURE_SAMPLES]
+        );
+        assert_eq!(audio.voice_device_state(), VoiceDeviceState::Healthy);
+    }
+
+    #[tokio::test]
     async fn failed_pipe_writes_do_not_reach_the_recorder() {
         let tap = AudioTap::new();
         let frames = tap.subscribe(1);
@@ -360,9 +494,15 @@ mod tests {
         assert!(broken, "pipe read end did not close after child exit");
         child.stdin = Some(pipe);
         let (_, rx) = mpsc::channel(1);
-        let error = write_frames(&mut child, vec![123; 480], rx, Some(&tap))
-            .await
-            .unwrap_err();
+        let error = write_frames(
+            &mut child,
+            vec![123; 480],
+            rx,
+            Some(&tap),
+            &PlaybackEcho::default(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
         assert!(frames.try_recv().is_err());
     }
@@ -380,6 +520,7 @@ mod tests {
         let tap = AudioTap::new();
         let frames = tap.subscribe(4);
         let mut audio = LinuxAudio::with_tap(Some(tap));
+        assert_eq!(audio.playback_precision(), PlaybackPrecision::Unknown);
         audio.arecord = program(
             "record",
             r"head -c 640 /dev/zero; printf '\064\022\000\200'",
@@ -399,6 +540,8 @@ mod tests {
 
         audio.play_24k(vec![123; 480]).await.unwrap();
         audio.play_24k(vec![-234; 480]).await.unwrap();
+        assert_eq!(audio.playback_precision(), PlaybackPrecision::Unknown);
+        assert!(audio.playback_position().is_none());
         timeout(Duration::from_secs(2), async {
             while audio.is_playing() {
                 tokio::time::sleep(Duration::from_millis(5)).await;

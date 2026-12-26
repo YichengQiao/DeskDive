@@ -1,4 +1,5 @@
 mod display;
+mod keyboard;
 pub mod layer_shell;
 mod output;
 mod pointer;
@@ -23,6 +24,7 @@ use std::{
 use surface::{Plane, Role, Shell};
 use tiny_skia::Pixmap;
 use wayland_client::Connection;
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -61,13 +63,21 @@ impl Windows {
         Self::from_connection(
             wayland_client::Connection::connect_to_env()
                 .map_err(|e| OverlayError::Unavailable(e.to_string()))?,
+            keyboard::configured(std::env::args_os()),
         )
     }
 
-    fn from_connection(connection: Connection) -> Result<Self, OverlayError> {
+    fn from_connection(connection: Connection, keyboard: bool) -> Result<Self, OverlayError> {
         let mut display = Display::open(connection, TIMEOUT)?;
-        let shell = Shell::bind(&display)?;
-        let _seat = display.bind::<wayland_client::protocol::wl_seat::WlSeat>();
+        let mut shell = Shell::bind(&display)?;
+        if let Some(seat) = display.bind::<wayland_client::protocol::wl_seat::WlSeat>()
+            && shell.enable_keyboard(keyboard)
+        {
+            let input = display
+                .bind::<ZwpTextInputManagerV3>()
+                .map(|manager| manager.get_text_input(&seat, &display.queue.handle(), ()));
+            display.state.keyboard = keyboard::Keyboard::new(input);
+        }
         let xdg = display.bind();
         let screens = display.screens(xdg.as_ref())?;
         let (receiver, sender) = UnixStream::pair().map_err(backend)?;
@@ -144,8 +154,36 @@ impl Windows {
                 mapped &= plane.mapped();
             }
         }
+        self.display
+            .state
+            .keyboard
+            .target(self.face.as_ref().and_then(Plane::editor_id));
         self.display.conn.flush().map_err(backend)?;
         Ok(mapped)
+    }
+
+    fn sync_layers(&mut self, wait_for_pill: bool) -> ResultOf<()> {
+        let deadline = Instant::now() + TIMEOUT;
+        while !self.present()?
+            || (wait_for_pill && !self.face.as_ref().is_some_and(Plane::frame_ready))
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || self.display.state.closed {
+                return Err(OverlayError::Unavailable(
+                    "Wayland layer did not map".into(),
+                ));
+            }
+            self.display.read(-1, Some(remaining))?;
+            self.display
+                .queue
+                .dispatch_pending(&mut self.display.state)
+                .map_err(backend)?;
+        }
+        self.display.sync(TIMEOUT)?;
+        if wait_for_pill && (self.display.state.closed || self.display.state.outputs_changed) {
+            return Err(OverlayError::Unavailable("Wayland layer changed".into()));
+        }
+        Ok(())
     }
 
     fn stage_canvas(
@@ -191,6 +229,7 @@ impl Windows {
         // The next layout resolves the saved monitor (or its fallback).
         self.face = None;
         self.panel = None;
+        self.display.state.keyboard.target(None);
         self.display.state.closed = false;
         self.screens = screens;
         self.usable = None;
@@ -215,6 +254,7 @@ impl Surfaces for Windows {
             && !self.display.state.outputs_changed
             && !self.display.state.closed
             && self.display.state.pointer.pending.is_empty()
+            && self.display.state.keyboard.pending.is_empty()
         {
             self.display.read(self.receiver.as_raw_fd(), timeout)?;
         }
@@ -223,6 +263,10 @@ impl Surfaces for Windows {
     }
     fn supports_confirmation(&self) -> bool {
         false
+    }
+
+    fn supports_text_entry(&self) -> bool {
+        self.shell.keyboard
     }
 
     fn workspace(&self) -> Result<Rect, OverlayError> {
@@ -282,6 +326,12 @@ impl Surfaces for Windows {
     fn draw_update(&mut self, update: DrawUpdate<'_>) -> ResultOf<()> {
         if let Some(image) = update.canvas {
             self.stage_canvas(image, update.workspace, update.damage)?;
+        } else if !update.damage.is_some_and(<[Rect]>::is_empty) {
+            // Empty partial damage means a pill-only repaint. An absent
+            // replacement canvas retires the planes, including their wl_shm
+            // slots, so no old marks reappear on the next show.
+            self.canvases.clear();
+            self.canvas_reset = false;
         }
         let screen = self
             .screens
@@ -348,27 +398,23 @@ impl Surfaces for Windows {
         true
     }
 
-    fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
-        self.visible = visible;
-        let deadline = Instant::now() + TIMEOUT;
-        while !self.present()? {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || self.display.state.closed {
-                return Err(OverlayError::Unavailable(
-                    "Wayland layer did not map".into(),
-                ));
-            }
-            self.display.read(-1, Some(remaining))?;
-            self.display
-                .queue
-                .dispatch_pending(&mut self.display.state)
-                .map_err(backend)?;
+    fn confirm_pill_visible(&mut self) -> ResultOf<()> {
+        if !self.visible || self.face.is_none() {
+            return Err(OverlayError::sharing_unavailable());
         }
-        self.display.sync(TIMEOUT)
+        // A same-size change can still be waiting for a free wl_shm slot.
+        // Wait for the frame callback on the committed Pill buffer too.
+        self.sync_layers(true)
     }
 
-    fn set_editing(&mut self, _editing: bool) -> Result<(), OverlayError> {
-        Ok(())
+    fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
+        self.visible = visible;
+        self.sync_layers(false)
+    }
+
+    fn set_editing(&mut self, editing: bool) -> Result<(), OverlayError> {
+        self.display.state.keyboard.edit(editing);
+        self.display.conn.flush().map_err(backend)
     }
 
     fn poll(&mut self) -> Result<Vec<UiInput>, OverlayError> {
@@ -394,6 +440,7 @@ impl Surfaces for Windows {
                 inputs.push(input);
             }
         }
+        inputs.append(&mut self.display.state.keyboard.pending);
         if self.display.state.outputs_changed {
             let screens = self.display.screens(self.xdg.as_ref())?;
             if self.screens != screens {

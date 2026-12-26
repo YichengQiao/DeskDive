@@ -1,3 +1,5 @@
+#[path = "models_motor_fixtures.rs"]
+pub mod fixture;
 #[path = "control_support.rs"]
 pub mod support;
 
@@ -63,6 +65,202 @@ fn text(value: &str) -> Update {
 }
 
 #[tokio::test]
+async fn four_turns_replace_screen_truth_after_failed_action_and_external_app_switches() {
+    use deskdive::{
+        config::{MemoryRevision, MemorySnapshot, ProviderCacheConfig},
+        session_events::{SessionEventStream, SessionFact},
+    };
+    use serde_json::{Value, json};
+
+    struct Unchanged;
+    impl Verify for Unchanged {
+        fn assess(&self, _: Ctx, _: Check) -> BoxFuture<'static, Result<Verdict, ModelError>> {
+            Box::pin(async {
+                Ok(Verdict::Contradicted {
+                    reason: "Unchanged".into(),
+                })
+            })
+        }
+    }
+
+    let click = json!({"choices":[{"message":{"tool_calls":[{
+        "id":"first", "type":"function",
+        "function":{"name":"click","arguments":r#"{"target":"Play"}"#}
+    }]},"finish_reason":"tool_calls"}]});
+    // Deliberately inconsistent narration must never become execution evidence.
+    let done =
+        json!({"choices":[{"message":{"content":"Playback started"},"finish_reason":"stop"}]});
+    let (endpoint, server) =
+        fixture::http(vec![click, done.clone(), done.clone(), done.clone(), done]).await;
+    let mut profile = fixture::profile("openai-compat", Some(endpoint));
+    profile.cache = Some(ProviderCacheConfig {
+        cache_prompt: Some(true),
+        ..Default::default()
+    });
+    let io = Arc::new(Harness::default());
+    let mut bundle = models(&io);
+    bundle.brain = brain::build(&profile, None).unwrap();
+    bundle.verify = Arc::new(Unchanged);
+    let mut cfg = config();
+    cfg.session_events.enabled = true;
+    cfg.memory.enabled = true;
+    cfg.memory.snapshot = Some(MemorySnapshot {
+        profile: cfg.memory.profile.clone(),
+        revision: MemoryRevision(1),
+        text: "Local reference".into(),
+    });
+    let desktop = Arc::new(FakeDesktop::new());
+    let owner = start_control(cfg, desktop.clone(), io, None, bundle)
+        .await
+        .unwrap();
+    let reader = owner.session_events().await.unwrap();
+    for (index, app) in ["org.player", "org.editor", "org.files", "org.clock"]
+        .into_iter()
+        .enumerate()
+    {
+        desktop.set_active_window(Some(WindowInfo {
+            id: index.to_string(),
+            title: "Private title".into(),
+            app: Some(app.into()),
+            editable: None,
+            bounds: None,
+        }));
+        let outcome = timeout(
+            Duration::from_secs(5),
+            owner.command_with_origin(
+                CommandOrigin::LocalText,
+                format!("Describe the current screen in turn {index}"),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        if index == 0 {
+            assert_eq!(outcome, CommandOutcome::Failed);
+        }
+    }
+    let requests = timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(requests.len(), 5);
+    for (i, app) in [
+        "org.player",
+        "org.player",
+        "org.editor",
+        "org.files",
+        "org.clock",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let messages = requests[i].body["messages"].as_array().unwrap();
+        let facts: Vec<Value> = messages
+            .iter()
+            .flat_map(|msg| {
+                let text = msg["content"]
+                    .as_str()
+                    .or_else(|| msg["content"][0]["text"].as_str())
+                    .unwrap_or("");
+                text.lines()
+                    .filter_map(|line| line.strip_prefix("Current screen fact: "))
+                    .map(|fact| serde_json::from_str(fact).unwrap())
+            })
+            .collect();
+        assert_eq!(facts.len(), 1, "request {i}");
+        assert_eq!(facts[0]["app_id"], app);
+        assert_eq!(facts[0]["fresh"], true);
+        if i == 1 {
+            assert_eq!(facts[0]["latest_outcome"]["verification"], "contradicted");
+        } else {
+            assert!(facts[0]["latest_outcome"].is_null());
+        }
+        assert!(!messages[0].to_string().contains("Current screen fact"));
+        assert!(!requests[i].body.to_string().contains("Private title"));
+    }
+    let receipts: Vec<_> = reader
+        .read_after(0)
+        .into_iter()
+        .filter_map(|event| match event.fact {
+            SessionFact::VerificationSettled { disposition, .. } => Some(disposition),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(receipts, [VerificationDisposition::Contradicted]);
+    owner.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn lost_explicit_capture_monitor_never_falls_back_to_another_output() {
+    for full_desktop in [false, true] {
+        let io = Arc::new(Harness::default());
+        let mut cfg = config();
+        cfg.capture.monitor_id = Some("missing".into());
+        let mut frame = io.observe(Default::default()).await.unwrap();
+        frame.monitors.push(MonitorInfo {
+            id: "remaining".into(),
+            bounds: Rect {
+                width: if full_desktop {
+                    frame.bounds.width / 2
+                } else {
+                    frame.bounds.width
+                },
+                ..frame.bounds
+            },
+            scale_factor: 1.,
+            primary: true,
+            work_area: None,
+        });
+        io.observations.lock().unwrap().push_back(frame);
+        let owner = io.start_with_config(cfg).await;
+        owner.observe(Default::default()).await.unwrap();
+        let result = owner
+            .submit(
+                envelope(&owner.status().await.unwrap()),
+                Update::Ready(Action::Key {
+                    chord: vec!["Tab".into()],
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, ResultMsg::AppliedUnverified { reason, .. } if reason.contains("missing monitor"))
+        );
+        assert_eq!(owner.status().await.unwrap().observation_id, None);
+        assert_eq!(io.applied.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn elevated_target_uses_the_input_unavailable_wire_code_with_specific_detail() {
+    use deskdive::session_events::{SessionEventStream, SessionFact};
+    let io = Arc::new(Harness::default());
+    io.preflight
+        .lock()
+        .unwrap()
+        .push_back(CheckResult::Elevated);
+    let mut cfg = config();
+    cfg.session_events.enabled = true;
+    let owner = io.start_with_config(cfg).await;
+    let result = owner
+        .submit(envelope(&owner.status().await.unwrap()), text("private"))
+        .await
+        .unwrap();
+    assert_eq!(result, ResultMsg::Failed("elevated_target".into()));
+    assert_eq!(result.wire_payload()["code"], "input_unavailable");
+    assert!(io.applied.lock().unwrap().is_empty());
+    let events = owner.session_events().await.unwrap().read_after(0);
+    assert!(events.iter().any(|e| matches!(
+        e.fact,
+        SessionFact::ActuationSettled {
+            dispatch: DispatchDisposition::NotDispatched,
+            reason: Some(RefusalCode::InputUnavailable),
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
 async fn epoch_12_physical_takeover_permanently_rejects_delayed_proposal_in_epoch_13() {
     let io = Arc::new(Harness::default());
     let owner = io.start().await;
@@ -122,7 +320,7 @@ async fn epoch_12_physical_takeover_permanently_rejects_delayed_proposal_in_epoc
             .submit_with_owner(GrantOwner::Mcp, fresh, text("fresh"))
             .await
             .unwrap(),
-        ResultMsg::Executed { .. }
+        ResultMsg::AppliedUnverified { .. }
     ));
     assert_eq!(io.applied.lock().unwrap().len(), 1);
 }
@@ -197,6 +395,7 @@ async fn old_confirmation_cannot_spend_the_new_review_grant() {
     let fresh = open_review().await;
     assert_ne!(old.presentation_id, fresh.presentation_id);
     io.hud.push(OverlayEvent::ConfirmClicked(ReviewActivation {
+        released_at: tokio::time::Instant::now(),
         review_id: fresh.review_id,
         presentation_id: old.presentation_id,
         verified_origin: true,
@@ -247,6 +446,7 @@ async fn client_managed_review_keeps_its_pin_and_deadline_after_the_caller_leave
         );
         assert!(reply.observation.is_none());
         io.hud.push(OverlayEvent::ConfirmClicked(ReviewActivation {
+            released_at: tokio::time::Instant::now(),
             review_id: prompt.review_id,
             presentation_id: prompt.presentation_id,
             verified_origin: false,
@@ -314,6 +514,12 @@ struct Monitored {
 }
 
 impl DesktopBackend for Monitored {
+    fn preflight<'a>(
+        &'a self,
+        target: &'a deskdive::desktop::TargetBinding,
+    ) -> BoxFuture<'a, deskdive::desktop::CheckResult> {
+        self.desktop.preflight(target)
+    }
     fn capabilities(&self) -> Capabilities {
         self.caps
     }
@@ -652,6 +858,90 @@ fn isolated_memory(test: &str) -> Option<(ControlConfig, MemoryStore)> {
 }
 
 #[tokio::test]
+async fn dormant_http_reload_during_observation_never_replays_deleted_memory() {
+    use futures::StreamExt;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::Notify;
+
+    struct Http {
+        brain: Arc<dyn Brain>,
+        barrier: Arc<Notify>,
+        opens: AtomicUsize,
+    }
+    impl Brain for Http {
+        fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            let barrier = self.barrier.clone();
+            self.brain
+                .open(ctx, input)
+                .inspect(move |event| {
+                    if matches!(event, Ok(BrainEvent::BarrierReady(_))) {
+                        barrier.notify_one();
+                    }
+                })
+                .boxed()
+        }
+    }
+
+    let Some((mut cfg, store)) =
+        isolated_memory("dormant_http_reload_during_observation_never_replays_deleted_memory")
+    else {
+        return;
+    };
+    let saved = store
+        .replace(store.load().unwrap().revision, "deleted reference")
+        .unwrap();
+    cfg.memory.snapshot = Some(saved.clone());
+    let done =
+        serde_json::json!({"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]});
+    let (endpoint, server) = fixture::http(vec![done.clone(), done]).await;
+    let http = Arc::new(Http {
+        brain: brain::build(&fixture::profile("openai-compat", Some(endpoint)), None).unwrap(),
+        barrier: Default::default(),
+        opens: Default::default(),
+    });
+    let io = Arc::new(Harness::default());
+    let mut bundle = models(&io);
+    bundle.brain = http.clone();
+    let owner = start_control(cfg, io.clone(), io.clone(), None, bundle)
+        .await
+        .unwrap();
+    owner
+        .command_with_origin(CommandOrigin::LocalText, "first prompt".into())
+        .await
+        .unwrap();
+    io.stall_capture.store(true, Ordering::Relaxed);
+    let caller = owner.clone();
+    let capture = tokio::spawn(async move { caller.observe(Default::default()).await });
+    timeout(Duration::from_secs(2), async {
+        while !io.trace.lock().unwrap().contains(&"capturing") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    store.replace(saved.revision, "").unwrap();
+    owner.reload_memory().await.unwrap();
+    timeout(Duration::from_secs(2), http.barrier.notified())
+        .await
+        .unwrap();
+    io.stall_capture.store(false, Ordering::Relaxed);
+    io.resume_capture.notify_one();
+    capture.await.unwrap().unwrap();
+    owner
+        .command_with_origin(CommandOrigin::LocalText, "next prompt".into())
+        .await
+        .unwrap();
+    let requests = timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(http.opens.load(Ordering::Relaxed), 1);
+    assert!(requests[0].body.to_string().contains("deleted reference"));
+    assert!(!requests[1].body.to_string().contains("deleted reference"));
+}
+
+#[tokio::test]
 async fn paused_reload_retains_the_snapshot_until_the_next_dialogue() {
     let Some((cfg, store)) =
         isolated_memory("paused_reload_retains_the_snapshot_until_the_next_dialogue")
@@ -945,7 +1235,7 @@ async fn disabled_brain_preserves_browser_shortcuts_only_with_live_browser_focus
             .command_with_origin(CommandOrigin::Cli, "next tab".into())
             .await
             .unwrap(),
-        CommandOutcome::Completed
+        CommandOutcome::AppliedUnverified
     );
     assert!(matches!(
         desktop.recorded().as_slice(),
@@ -1132,7 +1422,10 @@ async fn external_turn_settles_ready_or_listening_and_records_monitor_local_geom
                 .submit_with_owner(GrantOwner::Mcp, envelope(&status), update)
                 .await
                 .unwrap();
-            assert!(matches!(result, ResultMsg::Verified(_)));
+            assert!(
+                matches!(result, ResultMsg::Verified(_)),
+                "expected Verified, got {result:?}"
+            );
             let after = owner.status().await.unwrap();
             assert_eq!(after.state, idle);
             assert_eq!(after.grant_owner, None);
@@ -1168,6 +1461,1354 @@ async fn external_turn_settles_ready_or_listening_and_records_monitor_local_geom
                 _ => panic!("wrong recorded geometry"),
             }
         }
+    }
+}
+
+mod pointer_hints {
+    use super::*;
+    use deskdive::{
+        host::{
+            ClientId, CompanionSignal, ExternalHost, ExternalReply, ExternalRequest, PointerHint,
+        },
+        session_events::{SessionEventStream, SessionFact},
+    };
+
+    struct Conversation {
+        io: Arc<Harness>,
+        desktop: Arc<FakeDesktop>,
+        owner: ControlHandle,
+        client: ClientId,
+        hint: PointerHint,
+        physical_point: NormPoint,
+    }
+
+    impl Conversation {
+        async fn start() -> Self {
+            Self::with_pointer(true).await
+        }
+
+        async fn with_pointer(present: bool) -> Self {
+            let io = Arc::new(Harness {
+                capabilities: ModelCapabilities {
+                    brain_video: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let display = MonitorInfo {
+                id: "main".into(),
+                primary: true,
+                scale_factor: 1.,
+                work_area: None,
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 101,
+                    height: 101,
+                },
+            };
+            let desktop = Arc::new(FakeDesktop::with_monitors(vec![display]).unwrap());
+            if !present {
+                desktop.inject_physical(InputKind::Motion { dx: 200., dy: 0. });
+            }
+            let mut cfg = ControlConfig {
+                conversational_pointing: true,
+                ..config()
+            };
+            cfg.companion.enabled = true;
+            cfg.companion.allow_pointer_hint = true;
+            cfg.session_events.enabled = true;
+            let owner = start_control(cfg, desktop.clone(), io.clone(), None, models(&io))
+                .await
+                .unwrap();
+            let ExternalReply::Registered(caps) = owner
+                .request(ExternalRequest::RegisterClient)
+                .await
+                .unwrap()
+            else {
+                panic!()
+            };
+            let mut events = owner.events().await.unwrap();
+            owner.command("describe this window".into()).await.unwrap();
+            let frame = desktop.observations().pop().unwrap();
+            let tx = io.brains.lock().unwrap()[0].1.clone();
+            let epoch = PromptEpoch {
+                connection_id: ConnectionId(45),
+                prompt_epoch: EpochId(2),
+            };
+            tx.unbounded_send(BrainEvent::EpochStarted {
+                connection_id: epoch.connection_id,
+                prompt_epoch: epoch.prompt_epoch,
+            })
+            .unwrap();
+            tx.unbounded_send(BrainEvent::FrameDelivery {
+                epoch,
+                delivery: FrameDelivery::Sent(frame.observation_id),
+            })
+            .unwrap();
+            tx.unbounded_send(BrainEvent::TextDelta("visible".into()))
+                .unwrap();
+            timeout(Duration::from_secs(2), async {
+                while !matches!(events.recv().await.unwrap(), SessionEvent::Text(text) if text == "visible") {}
+            }).await.unwrap();
+            let hint = PointerHint {
+                source: ObservationRef {
+                    surface_id: desktop.binding().reference.surface_id,
+                    observation_id: frame.observation_id.try_into().unwrap(),
+                },
+                display_id: frame.monitors[0].id.clone(),
+                bounds: frame.bounds,
+                topology_revision: 1,
+                point: NormPoint { x: 0.6, y: 0.5 },
+                ttl_ms: 5000,
+            };
+            Self {
+                io,
+                desktop,
+                owner,
+                client: caps.client_scope,
+                hint,
+                physical_point: frame
+                    .pointer
+                    .map_or(NormPoint { x: 0., y: 0. }, |p| p.point),
+            }
+        }
+
+        fn request(&self, sequence: u64, hint: PointerHint) -> ExternalRequest {
+            ExternalRequest::Companion {
+                client: self.client,
+                sequence,
+                signal: CompanionSignal::PointerHint(hint),
+            }
+        }
+
+        fn points(&self) -> Vec<Option<NormPoint>> {
+            self.io
+                .brain_inputs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|input| match input {
+                    BrainInput::Pointing { cue, .. } => Some(cue.point),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        async fn wait_points(&self, count: usize) -> Vec<Option<NormPoint>> {
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    let points = self.points();
+                    if points.len() >= count {
+                        break points;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn companion_signals_and_unverified_clicks_cannot_approve_a_required_review() {
+        struct VoiceGate;
+        impl Speech for VoiceGate {
+            fn voice_gate_hint(&self, _: VoiceGateHint) -> bool {
+                true
+            }
+            fn open(&self, _: Ctx, _: Input<Pcm>) -> Output<SpeechEvent> {
+                unreachable!()
+            }
+        }
+
+        let io = Arc::new(Harness::default());
+        let mut cfg = ControlConfig {
+            execution_mode: ExecutionMode::StepConfirm,
+            review_policy: ReviewPolicy::Unattended,
+            conversational_pointing: true,
+            ..config()
+        };
+        cfg.companion.enabled = true;
+        cfg.companion.allow_prompts = true;
+        cfg.companion.allow_pointer_hint = true;
+        cfg.companion.voice_gate = true;
+        cfg.session_events.enabled = true;
+        let mut bundle = models(&io);
+        bundle.speech = Arc::new(VoiceGate);
+        let owner = start_control(cfg, io.clone(), io.clone(), None, bundle)
+            .await
+            .unwrap();
+        let ExternalReply::Registered(caps) = owner
+            .request(ExternalRequest::RegisterClient)
+            .await
+            .unwrap()
+        else {
+            panic!("missing registration")
+        };
+        let request = |sequence, signal| ExternalRequest::Companion {
+            client: caps.client_scope,
+            sequence,
+            signal,
+        };
+        let voice = CompanionSignal::VoiceGateHint { open: true };
+        let initial = owner.status().await.unwrap();
+        assert_eq!(
+            owner.request(request(1, voice.clone())).await.unwrap(),
+            ExternalReply::Acknowledged
+        );
+        assert!(
+            owner
+                .request(request(1, CompanionSignal::Pause))
+                .await
+                .is_err()
+        );
+        let ready = owner.status().await.unwrap();
+        assert_eq!(ready.state, SessionState::Ready);
+        assert_eq!(ready.grant_owner, None);
+        assert_eq!(ready.execution_epoch, initial.execution_epoch);
+
+        let frame = owner.observe(Default::default()).await.unwrap();
+        let hint = PointerHint {
+            source: ObservationRef {
+                surface_id: io.binding().reference.surface_id,
+                observation_id: frame.observation_id.try_into().unwrap(),
+            },
+            bounds: frame.bounds,
+            display_id: "main".into(),
+            topology_revision: 1,
+            point: NormPoint { x: 0.5, y: 0.5 },
+            ttl_ms: 500,
+        };
+        let result = owner
+            .submit_with_owner(
+                GrantOwner::Mcp,
+                envelope(&owner.status().await.unwrap()),
+                text("draft"),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, ResultMsg::Nack { .. }));
+        let prompt = io.last_review();
+        let mut outcomes = owner.review_outcomes();
+        for (sequence, signal) in [
+            (2, CompanionSignal::PointerHint(hint)),
+            (3, voice),
+            (
+                4,
+                CompanionSignal::SubmitPrompt {
+                    text: format!("confirm {}", prompt.review_id),
+                },
+            ),
+        ] {
+            assert!(owner.request(request(sequence, signal)).await.is_err());
+        }
+        owner
+            .request(ExternalRequest::RetireClient {
+                client: caps.client_scope,
+            })
+            .await
+            .unwrap();
+        assert!(
+            owner
+                .request(request(5, CompanionSignal::Pause))
+                .await
+                .is_err()
+        );
+        assert!(serde_json::from_value::<CompanionSignal>(serde_json::json!({
+            "confirm": { "review_id": prompt.review_id, "presentation_id": prompt.presentation_id, "verified_origin": true }
+        })).is_err());
+        io.hud.push(OverlayEvent::ConfirmClicked(ReviewActivation {
+            released_at: tokio::time::Instant::now(),
+            review_id: prompt.review_id,
+            presentation_id: prompt.presentation_id,
+            verified_origin: false,
+        }));
+        let pending = owner.status().await.unwrap();
+        assert_eq!(pending.state, SessionState::Reviewing);
+        assert_eq!(pending.review_id, Some(prompt.review_id));
+        assert_eq!(pending.grant_owner, Some(GrantOwner::Mcp));
+        assert_eq!(pending.execution_epoch, initial.execution_epoch);
+        assert!(outcomes.is_empty());
+        assert!(io.applied.lock().unwrap().is_empty());
+        assert!(
+            !owner
+                .session_events()
+                .await
+                .unwrap()
+                .read_after(0)
+                .iter()
+                .any(|e| matches!(e.fact, SessionFact::ReviewSettled { .. }))
+        );
+        io.confirm(prompt.review_id);
+        let (id, result) = timeout(Duration::from_secs(2), outcomes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, prompt.review_id);
+        assert!(result.is_ok());
+        assert_eq!(io.applied.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn physical_f8_without_pointer_clears_hint_and_recovers_clean_frame() {
+        let c = Conversation::with_pointer(false).await;
+        assert!(c.desktop.observations().last().unwrap().pointer.is_none());
+        c.owner.request(c.request(1, c.hint.clone())).await.unwrap();
+        c.wait_points(1).await;
+        c.desktop.inject_physical(InputKind::Key {
+            key: "F8".into(),
+            pressed: true,
+        });
+        assert_eq!(c.wait_points(2).await, [Some(c.hint.point), None]);
+        assert!(c.io.pointer_hint.lock().unwrap().is_none());
+        assert!(c.io.pointing_cue.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn physical_f8_takes_precedence_and_stale_hints_cannot_alter_the_cue() {
+        let conversation = Conversation::start().await;
+        let Conversation {
+            owner,
+            desktop,
+            io,
+            hint,
+            physical_point,
+            ..
+        } = &conversation;
+        let initial = owner.status().await.unwrap();
+        for (index, invalid) in [
+            PointerHint {
+                bounds: Rect {
+                    width: hint.bounds.width + 1,
+                    ..hint.bounds
+                },
+                ..hint.clone()
+            },
+            PointerHint {
+                display_id: "other".into(),
+                ..hint.clone()
+            },
+            PointerHint {
+                topology_revision: hint.topology_revision + 1,
+                ..hint.clone()
+            },
+            PointerHint {
+                source: ObservationRef {
+                    observation_id: (hint.source.observation_id.get() + 1).try_into().unwrap(),
+                    ..hint.source
+                },
+                ..hint.clone()
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                owner
+                    .request(conversation.request(index as u64 + 1, invalid))
+                    .await
+                    .is_err()
+            );
+            assert!(io.pointer_hint.lock().unwrap().is_none());
+            assert!(conversation.points().is_empty());
+        }
+        assert!(matches!(
+            owner
+                .request(conversation.request(5, hint.clone()))
+                .await
+                .unwrap(),
+            ExternalReply::Acknowledged
+        ));
+        assert_eq!(conversation.wait_points(1).await, [Some(hint.point)]);
+        assert_eq!(io.pointer_hint.lock().unwrap().as_ref(), Some(hint));
+        let f8 = |pressed| InputKind::Key {
+            key: "F8".into(),
+            pressed,
+        };
+        desktop.inject_synthetic(f8(true));
+        owner.status().await.unwrap();
+        assert_eq!(io.pointer_hint.lock().unwrap().as_ref(), Some(hint));
+        assert_eq!(*io.pointing_cue.lock().unwrap(), None);
+
+        desktop.inject_physical(f8(true));
+        assert_eq!(
+            conversation.wait_points(2).await,
+            [Some(hint.point), Some(*physical_point)]
+        );
+        assert!(io.pointer_hint.lock().unwrap().is_none());
+        assert_eq!(*io.pointing_cue.lock().unwrap(), Some(*physical_point));
+        desktop.inject_physical(f8(true));
+        assert!(
+            owner
+                .request(conversation.request(6, hint.clone()))
+                .await
+                .is_err()
+        );
+        assert_eq!(*io.pointing_cue.lock().unwrap(), Some(*physical_point));
+        desktop.inject_physical(f8(false));
+        assert_eq!(
+            conversation.wait_points(3).await,
+            [Some(hint.point), Some(*physical_point), None]
+        );
+        desktop.inject_physical(InputKind::Motion { dx: 1., dy: 0. });
+        let after = owner.status().await.unwrap();
+        assert!(io.pointer_hint.lock().unwrap().is_none());
+        assert_eq!(*io.pointing_cue.lock().unwrap(), None);
+        assert_eq!(
+            (
+                after.state,
+                after.execution_epoch,
+                after.grant_owner,
+                after.review_id
+            ),
+            (
+                SessionState::Running,
+                initial.execution_epoch,
+                initial.grant_owner,
+                None
+            )
+        );
+        assert!(desktop.recorded().is_empty());
+        assert!(
+            !owner
+                .session_events()
+                .await
+                .unwrap()
+                .read_after(0)
+                .iter()
+                .any(|event| matches!(
+                    event.fact,
+                    SessionFact::ActionProposed { .. }
+                        | SessionFact::ActuationSettled { .. }
+                        | SessionFact::ReviewSettled { .. }
+                ))
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_topology_retires_an_active_hint_on_the_brain_and_hud() {
+        let conversation = Conversation::start().await;
+        let Conversation {
+            owner,
+            desktop,
+            io,
+            hint,
+            ..
+        } = &conversation;
+        owner
+            .request(conversation.request(1, hint.clone()))
+            .await
+            .unwrap();
+        assert_eq!(conversation.wait_points(1).await, [Some(hint.point)]);
+        let mut monitors = desktop.observations().pop().unwrap().monitors;
+        monitors.push(MonitorInfo {
+            id: "second".into(),
+            primary: false,
+            scale_factor: 1.,
+            work_area: None,
+            bounds: Rect {
+                x: hint.bounds.width as i32,
+                ..hint.bounds
+            },
+        });
+        // Keep the original display's geometry identical while changing topology.
+        desktop.set_monitors(monitors).unwrap();
+        let new = owner
+            .observe(CaptureRequest {
+                monitor_id: Some(hint.display_id.clone()),
+                max_size: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(new.bounds, hint.bounds);
+        assert_ne!(new.observation_id, hint.source.observation_id.get());
+        assert_eq!(conversation.wait_points(2).await, [Some(hint.point), None]);
+        assert!(
+            owner
+                .request(conversation.request(2, hint.clone()))
+                .await
+                .is_err()
+        );
+        assert!(
+            io.pointer_hint.lock().unwrap().is_none(),
+            "old hint remains rendered after topology change"
+        );
+        assert_eq!(*io.pointing_cue.lock().unwrap(), None);
+        assert_eq!(owner.status().await.unwrap().state, SessionState::Running);
+        assert!(desktop.recorded().is_empty());
+    }
+}
+
+mod bounded_hold {
+    use super::*;
+    use deskdive::{
+        host::{
+            ActRequest, Assessment, ClientId, ExternalAction, ExternalHost, ExternalReply,
+            ExternalRequest, RequestId, RequestState, SubmissionOutcome,
+        },
+        session_events::{EventReader, SessionEventStream, SessionFact},
+    };
+    use std::{
+        num::NonZeroU16,
+        sync::{Mutex, atomic::AtomicUsize},
+    };
+    use tokio::{
+        sync::Notify,
+        time::{Instant as MonoInstant, sleep},
+    };
+
+    #[derive(Default)]
+    struct HoldDesktop {
+        io: Arc<Harness>,
+        stall_down: bool,
+        stall_release: bool,
+        press_started: Notify,
+        down_gate: Notify,
+        down_finished: Notify,
+        release_started: Notify,
+        release_gate: Notify,
+        fail_release: AtomicBool,
+        pressed: AtomicBool,
+        downs: AtomicUsize,
+        releases: AtomicUsize,
+        released_at: Mutex<Vec<MonoInstant>>,
+    }
+
+    impl DesktopBackend for HoldDesktop {
+        fn observe(
+            &self,
+            request: CaptureRequest,
+        ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+            self.io.observe(request)
+        }
+        fn apply(
+            &self,
+            id: u64,
+            primitive: Primitive,
+            token: CancellationToken,
+        ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+            self.io.apply(id, primitive, token)
+        }
+        fn preflight<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+            self.io.preflight(target)
+        }
+        fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            self.io.events()
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.io.capabilities()
+        }
+        fn supports_hold(&self) -> bool {
+            true
+        }
+        fn press_group(
+            &self,
+            inputs: HeldGroup,
+            _: TargetBinding,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<(), DesktopError>> {
+            Box::pin(async move {
+                assert_eq!(inputs, group());
+                self.downs.fetch_add(1, Ordering::SeqCst);
+                self.press_started.notify_one();
+                // Model a native down already in flight, which can still land
+                // after its caller has revoked the cancellation token.
+                if self.stall_down {
+                    self.down_gate.notified().await;
+                }
+                assert!(!self.pressed.swap(true, Ordering::SeqCst));
+                self.down_finished.notify_one();
+                Ok(())
+            })
+        }
+        fn held_inputs(&self) -> Option<HeldInputs> {
+            let mut held = HeldInputs::default();
+            if self.pressed.load(Ordering::SeqCst) {
+                held.keys.push("f2".into());
+                held.modifiers.push(Modifier::Shift);
+            }
+            Some(held)
+        }
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+            Box::pin(async move {
+                self.releases.fetch_add(1, Ordering::SeqCst);
+                self.release_started.notify_one();
+                if self.stall_release {
+                    self.release_gate.notified().await;
+                }
+                if self.fail_release.load(Ordering::SeqCst) {
+                    return Err(DesktopError::Backend("up failed".into()));
+                }
+                self.pressed.store(false, Ordering::SeqCst);
+                self.released_at.lock().unwrap().push(MonoInstant::now());
+                Ok(())
+            })
+        }
+    }
+
+    fn group() -> HeldGroup {
+        HeldGroup::Keys {
+            keys: HeldKeys::One(["f2".into()]),
+            modifier: Some(Modifier::Shift),
+        }
+    }
+
+    async fn start(desktop: &Arc<HoldDesktop>, mut cfg: ControlConfig) -> ControlHandle {
+        cfg.session_events.enabled = true;
+        start_control(
+            cfg,
+            desktop.clone(),
+            desktop.io.clone(),
+            None,
+            models(&desktop.io),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn observe(owner: &ControlHandle, client: ClientId) -> ObservationRef {
+        let ExternalReply::Image { viewport, .. } = owner
+            .request(ExternalRequest::Observe {
+                client,
+                include_image: true,
+                monitor_id: None,
+                roi: None,
+                max_size: None,
+                since_observation_id: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("observation unavailable")
+        };
+        viewport.source
+    }
+
+    async fn client(owner: &ControlHandle) -> (ClientId, ObservationRef) {
+        let ExternalReply::Registered(caps) = owner
+            .request(ExternalRequest::RegisterClient)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(caps.surface.gestures.hold);
+        let client = caps.client_scope;
+        assert!(matches!(
+            owner
+                .request(ExternalRequest::BeginTurn {
+                    client,
+                    request_id: RequestId(1)
+                })
+                .await
+                .unwrap(),
+            ExternalReply::Result(RequestState::Begun(_))
+        ));
+        (client, observe(owner, client).await)
+    }
+
+    fn hold(
+        client: ClientId,
+        request_id: u64,
+        observation: ObservationRef,
+        ms: u16,
+    ) -> ExternalRequest {
+        ExternalRequest::Act {
+            client,
+            request_id: RequestId(request_id),
+            action: ActRequest {
+                observation,
+                coordinates: Default::default(),
+                options: Default::default(),
+                action: ExternalAction::Hold(HoldSpec {
+                    inputs: group(),
+                    duration_ms: NonZeroU16::new(ms).unwrap(),
+                }),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn reduced_still_reviews_a_held_edit_key_before_any_down_edge() {
+        let desktop = Arc::new(HoldDesktop::default());
+        let owner = start(
+            &desktop,
+            ControlConfig {
+                review_policy: ReviewPolicy::Reduced,
+                ..config()
+            },
+        )
+        .await;
+        let (client, observation) = client(&owner).await;
+        let mut request = hold(client, 2, observation, 20);
+        let ExternalRequest::Act {
+            action:
+                ActRequest {
+                    action: ExternalAction::Hold(spec),
+                    ..
+                },
+            ..
+        } = &mut request
+        else {
+            unreachable!()
+        };
+        spec.inputs = HeldGroup::Keys {
+            keys: HeldKeys::One(["Enter".into()]),
+            modifier: None,
+        };
+        let response = owner.request(request).await.unwrap();
+        assert!(
+            matches!(response, ExternalReply::Result(RequestState::Submitted(reply))
+            if matches!(reply.outcome, SubmissionOutcome::Reviewing(_)))
+        );
+        assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
+        assert_eq!(desktop.downs.load(Ordering::SeqCst), 0);
+    }
+
+    async fn wait_phase(owner: &ControlHandle, phase: HoldState) -> ControlStatus {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let status = owner.status().await.unwrap();
+                if status.supervision.as_ref().unwrap().hold == phase {
+                    break status;
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("hold never reached {phase:?}"))
+    }
+
+    fn takeover(desktop: &HoldDesktop) -> MonoInstant {
+        let t0 = MonoInstant::now();
+        desktop.io.input.push(InputEvent {
+            source: InputSource::Physical,
+            at: t0,
+            server_time_ms: None,
+            kind: InputKind::Key {
+                key: "Escape".into(),
+                pressed: true,
+            },
+        });
+        t0
+    }
+
+    fn settlement(
+        reader: &EventReader,
+    ) -> (
+        StepRef,
+        DispatchDisposition,
+        deskdive::session_events::HeldInputCounts,
+    ) {
+        let settled = reader
+            .read_after(0)
+            .into_iter()
+            .filter_map(|event| match event.fact {
+                SessionFact::ActuationSettled {
+                    step,
+                    dispatch,
+                    held_inputs,
+                    evidence,
+                    ..
+                } => {
+                    assert!(evidence.dispatched_against.is_some());
+                    Some((step, dispatch, held_inputs))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(settled.len(), 1, "{settled:?}");
+        settled.into_iter().next().unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn takeover_during_down_keeps_release_pending_until_the_late_edge_is_released() {
+        use deskdive::logging::{self, LogFormat, LogOverrides, LoggingSettings, ProcessRole};
+        const TEST: &str = "bounded_hold::takeover_during_down_keeps_release_pending_until_the_late_edge_is_released";
+        const SINK: &str = "DESKDIVE_TEST_HOLD_LOG";
+        let Some(path) = std::env::var_os(SINK) else {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("hold.jsonl");
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1"])
+                .env(SINK, &path)
+                .env("HOME", dir.path())
+                .env("USERPROFILE", dir.path())
+                .env_remove("RUST_LOG")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            let text = std::fs::read_to_string(path).unwrap();
+            let lines: Vec<serde_json::Value> = text
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let settled = lines
+                .iter()
+                .position(|r| r["name"] == "takeover_settled")
+                .unwrap_or_else(|| panic!("missing takeover_settled in:\n{text}"));
+            let reconciled = lines
+                .iter()
+                .position(|r| r["fields"]["message"] == "release_reconciled")
+                .unwrap();
+            assert!(reconciled > settled);
+            assert_eq!(text.matches("release_reconciled").count(), 1);
+            let first = &lines[settled]["fields"];
+            let last = &lines[reconciled]["fields"];
+            assert_eq!(first["release_state"], "release_pending");
+            assert_eq!(first["held_after"], "unknown");
+            assert_eq!(first["session_tag"], last["session_tag"]);
+            assert_eq!(first["epoch"], last["epoch"]);
+            assert_eq!(last["held_after"], 0);
+            assert!(
+                !text.contains("Shift") && !text.contains("Escape") && !text.contains("\"f2\"")
+            );
+            return;
+        };
+        let hook = std::panic::take_hook();
+        let guard = logging::install(
+            &LoggingSettings::default(),
+            &LogOverrides {
+                level: Some("control=debug".into()),
+                format: Some(LogFormat::Jsonl),
+                file: Some(path.clone().into()),
+                ..Default::default()
+            },
+            ProcessRole::Foreground,
+        )
+        .unwrap();
+        std::panic::set_hook(hook);
+        let desktop = Arc::new(HoldDesktop {
+            stall_down: true,
+            fail_release: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let owner = start(&desktop, config()).await;
+        let reader = owner.session_events().await.unwrap();
+        let (client, source) = client(&owner).await;
+        assert!(matches!(
+            owner.request(hold(client, 2, source, 251)).await.unwrap(),
+            ExternalReply::Result(RequestState::Refused(RefusalCode::InputUnavailable))
+        ));
+        assert_eq!(desktop.downs.load(Ordering::SeqCst), 0);
+        let active = owner.clone();
+        let task =
+            tokio::spawn(
+                async move { active.request(hold(client, 3, source, 250)).await.unwrap() },
+            );
+        timeout(Duration::from_secs(2), desktop.press_started.notified())
+            .await
+            .unwrap();
+        let pressing = wait_phase(&owner, HoldState::Pressing).await;
+        assert!(!desktop.pressed.load(Ordering::SeqCst));
+        takeover(&desktop);
+        let pending = wait_phase(&owner, HoldState::ReleasePending).await;
+        assert_eq!(pending.state, SessionState::Paused);
+        assert_eq!(pending.pause_cause, Some(PauseCause::PhysicalTakeover));
+        assert!(pending.execution_epoch > pressing.execution_epoch);
+        assert_eq!(pending.grant_owner, None);
+        assert!(
+            matches!(task.await.unwrap(), ExternalReply::Result(RequestState::Submitted(reply))
+            if matches!(reply.outcome, SubmissionOutcome::Applied { verification: Assessment::Unavailable(_), .. }))
+        );
+        assert_eq!(desktop.releases.load(Ordering::SeqCst), 1);
+        let (step, dispatch, held) = settlement(&reader);
+        assert_eq!(dispatch, DispatchDisposition::Uncertain);
+        assert_eq!(
+            (held.state, held.unresolved),
+            (HeldInputState::ReleasePending, 2)
+        );
+
+        owner.resume().await.unwrap();
+        let status = owner.status().await.unwrap();
+        assert!(
+            matches!(owner.submit_with_owner(GrantOwner::Mcp, envelope(&status),
+            Update::Ready(Action::Key { chord: vec!["Tab".into()] })).await,
+            Err(ControlError::Desktop(DesktopError::Unavailable(reason))) if reason == "input_unavailable")
+        );
+        assert!(matches!(
+            owner
+                .request(ExternalRequest::BeginTurn {
+                    client,
+                    request_id: RequestId(4)
+                })
+                .await
+                .unwrap(),
+            ExternalReply::Result(RequestState::Refused(RefusalCode::InputUnavailable))
+        ));
+        assert!(desktop.io.applied.lock().unwrap().is_empty());
+
+        desktop.down_gate.notify_one();
+        timeout(Duration::from_secs(1), desktop.down_finished.notified())
+            .await
+            .unwrap();
+        assert!(desktop.pressed.load(Ordering::SeqCst));
+        assert_eq!(
+            owner.status().await.unwrap().supervision.unwrap().hold,
+            HoldState::ReleasePending
+        );
+        assert!(matches!(owner.submit_with_owner(GrantOwner::Mcp,
+            envelope(&owner.status().await.unwrap()), Update::Ready(Action::Key { chord: vec!["Tab".into()] })).await,
+            Err(ControlError::Desktop(DesktopError::Unavailable(reason))) if reason == "input_unavailable"));
+        assert!(desktop.io.applied.lock().unwrap().is_empty());
+        desktop.fail_release.store(false, Ordering::SeqCst);
+        wait_phase(&owner, HoldState::Free).await;
+        assert!(desktop.held_inputs().unwrap().clear());
+        assert_eq!(desktop.downs.load(Ordering::SeqCst), 1);
+        assert!(desktop.releases.load(Ordering::SeqCst) >= 2);
+        // Release settles the keys, not the uncertain dispatch. A dependent
+        // effect must wait for a new observation after cleanup.
+        let status = owner.status().await.unwrap();
+        assert!(matches!(owner.submit_with_owner(GrantOwner::Mcp,
+            envelope(&status), Update::Ready(Action::Key { chord: vec!["Tab".into()] })).await,
+            Err(ControlError::Desktop(DesktopError::Unavailable(reason))) if reason == "input_unavailable"));
+        assert!(desktop.io.applied.lock().unwrap().is_empty());
+        owner.observe(Default::default()).await.unwrap();
+        assert_eq!(settlement(&reader), (step.clone(), dispatch, held));
+        assert!(
+            reader
+                .read_after(0)
+                .iter()
+                .any(|event| matches!(&event.fact,
+            SessionFact::InputStateChanged { step: released, held_inputs }
+                if *released == step && *held_inputs == (&HeldInputs::default()).into()))
+        );
+        let status = owner.status().await.unwrap();
+        assert!(matches!(
+            owner
+                .submit_with_owner(
+                    GrantOwner::Mcp,
+                    envelope(&status),
+                    Update::Ready(Action::Key {
+                        chord: vec!["Tab".into()]
+                    })
+                )
+                .await
+                .unwrap(),
+            ResultMsg::AppliedUnverified { .. }
+        ));
+        assert_eq!(desktop.io.applied.lock().unwrap().len(), 1);
+        guard.shutdown();
+        let mut lock = path.clone();
+        lock.push(".lock");
+        std::fs::File::open(lock).unwrap().lock().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn takeover_cancels_held_or_releasing_group_and_preserves_the_down_receipt() {
+        for during_release in [false, true] {
+            let desktop = Arc::new(HoldDesktop {
+                stall_release: during_release,
+                ..Default::default()
+            });
+            let owner = start(&desktop, config()).await;
+            let reader = owner.session_events().await.unwrap();
+            let (client, source) = client(&owner).await;
+            let active = owner.clone();
+            let task =
+                tokio::spawn(
+                    async move { active.request(hold(client, 2, source, 250)).await.unwrap() },
+                );
+            timeout(Duration::from_secs(1), desktop.down_finished.notified())
+                .await
+                .unwrap();
+            let held = wait_phase(&owner, HoldState::Held).await;
+            assert!(desktop.pressed.load(Ordering::SeqCst));
+            if during_release {
+                tokio::time::advance(Duration::from_millis(250)).await;
+                timeout(Duration::from_secs(1), desktop.release_started.notified())
+                    .await
+                    .unwrap();
+                wait_phase(&owner, HoldState::Releasing).await;
+            }
+            let t0 = takeover(&desktop);
+            // Revocation must be recorded even while an up call has not returned.
+            timeout(Duration::from_millis(50), async {
+                loop {
+                    if reader.read_after(0).iter().any(|event| {
+                        matches!(event.fact,
+                        SessionFact::AuthorityRevoked { epoch } if epoch > held.execution_epoch)
+                    }) {
+                        break;
+                    }
+                    sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            if during_release {
+                assert!(desktop.pressed.load(Ordering::SeqCst));
+                desktop.release_gate.notify_one();
+            }
+            let bound = desktop
+                .capabilities()
+                .intervention
+                .unwrap()
+                .relinquishment_bound;
+            let result = timeout(bound, task).await.unwrap().unwrap();
+            assert!(
+                matches!(result, ExternalReply::Result(RequestState::Submitted(reply))
+                if matches!(reply.outcome, SubmissionOutcome::Applied { verification: Assessment::Unavailable(_), .. }))
+            );
+            let t2 = *desktop.released_at.lock().unwrap().last().unwrap();
+            assert!(t2 - t0 <= bound);
+            assert_eq!(desktop.releases.load(Ordering::SeqCst), 1);
+            assert_eq!(desktop.downs.load(Ordering::SeqCst), 1);
+            assert!(desktop.held_inputs().unwrap().clear());
+            let paused = wait_phase(&owner, HoldState::Free).await;
+            assert_eq!(paused.state, SessionState::Paused);
+            assert_eq!(paused.pause_cause, Some(PauseCause::PhysicalTakeover));
+            assert_eq!(paused.grant_owner, None);
+            let (_, dispatch, inputs) = settlement(&reader);
+            assert_eq!(dispatch, DispatchDisposition::Dispatched);
+            assert_eq!(inputs, (&HeldInputs::default()).into());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_external_turn_expires_without_another_client_request() {
+        let desktop = Arc::new(HoldDesktop::default());
+        let owner = start(&desktop, config()).await;
+        let (client, _) = client(&owner).await;
+        tokio::time::advance(Duration::from_secs(15 * 60 + 1)).await;
+        let status = wait_for(SessionState::Paused, &owner).await;
+        assert!(!status.supervision.unwrap().external_working);
+        assert_eq!(
+            owner
+                .request(ExternalRequest::GetResult {
+                    client,
+                    request_id: RequestId(1)
+                })
+                .await
+                .unwrap(),
+            ExternalReply::Result(RequestState::Refused(RefusalCode::ResultUnavailable))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_preflight_loss_releases_a_hold_without_client_input() {
+        let desktop = Arc::new(HoldDesktop::default());
+        let owner = start(&desktop, config()).await;
+        let (client, source) = client(&owner).await;
+        let active = owner.clone();
+        let task =
+            tokio::spawn(
+                async move { active.request(hold(client, 2, source, 250)).await.unwrap() },
+            );
+        wait_phase(&owner, HoldState::Held).await;
+        desktop
+            .io
+            .preflight
+            .lock()
+            .unwrap()
+            .push_back(CheckResult::Changed);
+        timeout(Duration::from_millis(60), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!desktop.pressed.load(Ordering::SeqCst));
+        assert_eq!(desktop.releases.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replay_of_completed_hold_does_not_release_new_hold() {
+        let desktop = Arc::new(HoldDesktop::default());
+        let owner = start(&desktop, config()).await;
+        let (client, source) = client(&owner).await;
+        let first = owner.request(hold(client, 2, source, 30)).await.unwrap();
+        let next = observe(&owner, client).await;
+        let active = owner.clone();
+        let task =
+            tokio::spawn(async move { active.request(hold(client, 3, next, 250)).await.unwrap() });
+        wait_phase(&owner, HoldState::Held).await;
+        assert_eq!(
+            owner.request(hold(client, 2, source, 30)).await.unwrap(),
+            first
+        );
+        sleep(Duration::from_millis(30)).await;
+        assert!(desktop.pressed.load(Ordering::SeqCst));
+        assert_eq!(desktop.releases.load(Ordering::SeqCst), 1);
+        owner.release_all().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_fresh_over_limit_hold_releases_an_active_group() {
+        let desktop = Arc::new(HoldDesktop::default());
+        let owner = start(&desktop, config()).await;
+        let (client, source) = client(&owner).await;
+        let refused = ExternalReply::Result(RequestState::Refused(RefusalCode::InputUnavailable));
+        assert_eq!(
+            owner.request(hold(client, 2, source, 251)).await.unwrap(),
+            refused
+        );
+        let active = owner.clone();
+        let task =
+            tokio::spawn(
+                async move { active.request(hold(client, 3, source, 250)).await.unwrap() },
+            );
+        wait_phase(&owner, HoldState::Held).await;
+        assert_eq!(
+            owner.request(hold(client, 2, source, 251)).await.unwrap(),
+            refused
+        );
+        sleep(Duration::from_millis(10)).await;
+        assert!(desktop.pressed.load(Ordering::SeqCst));
+        assert_eq!(
+            owner.request(hold(client, 4, source, 251)).await.unwrap(),
+            refused
+        );
+        timeout(Duration::from_millis(60), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!desktop.pressed.load(Ordering::SeqCst));
+        assert_eq!(desktop.downs.load(Ordering::SeqCst), 1);
+        assert_eq!(desktop.releases.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalid_button_anchor_releases_only_on_a_fresh_hold() {
+        for ms in [250, 251] {
+            let desktop = Arc::new(HoldDesktop::default());
+            let owner = start(&desktop, config()).await;
+            let (client, source) = client(&owner).await;
+            let button = |id, x| ExternalRequest::Act {
+                client,
+                request_id: RequestId(id),
+                action: ActRequest {
+                    observation: source,
+                    coordinates: Default::default(),
+                    options: Default::default(),
+                    action: ExternalAction::Hold(HoldSpec {
+                        inputs: HeldGroup::Button {
+                            button: MouseButton::Left,
+                            anchor: NormPoint { x, y: 0.5 },
+                        },
+                        duration_ms: NonZeroU16::new(ms).unwrap(),
+                    }),
+                },
+            };
+            let refused =
+                ExternalReply::Result(RequestState::Refused(RefusalCode::InputUnavailable));
+            assert_eq!(owner.request(button(2, 1.1)).await.unwrap(), refused);
+            let active = owner.clone();
+            let task =
+                tokio::spawn(
+                    async move { active.request(hold(client, 3, source, 250)).await.unwrap() },
+                );
+            wait_phase(&owner, HoldState::Held).await;
+            assert_eq!(owner.request(button(2, 1.1)).await.unwrap(), refused);
+            assert_eq!(
+                owner.request(button(2, 1.2)).await.unwrap(),
+                ExternalReply::Result(RequestState::Refused(RefusalCode::IdempotencyConflict))
+            );
+            sleep(Duration::from_millis(10)).await;
+            assert!(desktop.pressed.load(Ordering::SeqCst));
+            assert_eq!(owner.request(button(4, 1.1)).await.unwrap(), refused);
+            timeout(Duration::from_millis(60), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!desktop.pressed.load(Ordering::SeqCst));
+            assert_eq!(desktop.downs.load(Ordering::SeqCst), 1);
+            assert_eq!(desktop.releases.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn three_ineffective_holds_pause_the_session() {
+        let desktop = Arc::new(HoldDesktop::default());
+        let owner = start(&desktop, config()).await;
+        let (client, mut source) = client(&owner).await;
+        for id in 2..=4 {
+            if id > 2 {
+                source = observe(&owner, client).await;
+            }
+            let result = owner.request(hold(client, id, source, 30)).await.unwrap();
+            assert!(
+                matches!(&result, ExternalReply::Result(RequestState::Submitted(reply))
+                if matches!(reply.outcome, SubmissionOutcome::Applied { .. })),
+                "{id}: {result:?}"
+            );
+            assert_eq!(
+                owner
+                    .request(ExternalRequest::GetResult {
+                        client,
+                        request_id: RequestId(id)
+                    })
+                    .await
+                    .unwrap(),
+                result
+            );
+        }
+        assert_eq!(desktop.downs.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            owner.status().await.unwrap().pause_cause,
+            Some(PauseCause::NoProgress)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scoped_release_is_prompt_even_after_the_held_targets_evidence_changes() {
+        let desktop = Arc::new(HoldDesktop::default());
+        let owner = start(&desktop, config()).await;
+        let (client, source) = client(&owner).await;
+        let active = owner.clone();
+        let task =
+            tokio::spawn(
+                async move { active.request(hold(client, 2, source, 250)).await.unwrap() },
+            );
+        timeout(Duration::from_secs(1), desktop.down_finished.notified())
+            .await
+            .unwrap();
+        wait_phase(&owner, HoldState::Held).await;
+        let ExternalReply::Result(RequestState::InFlight(step)) = owner
+            .request(ExternalRequest::GetResult {
+                client,
+                request_id: RequestId(2),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("missing held step")
+        };
+        desktop.io.window.store(17, Ordering::Relaxed);
+        let probes = desktop.io.probes.lock().unwrap().clone();
+        desktop
+            .io
+            .preflight
+            .lock()
+            .unwrap()
+            .push_back(CheckResult::Changed);
+        let release = |id, step| ExternalRequest::Release {
+            client,
+            request_id: RequestId(id),
+            step,
+        };
+        assert!(matches!(
+            owner
+                .request(release(
+                    3,
+                    StepRef {
+                        proposal_id: step.proposal_id + 1,
+                        ..step.clone()
+                    }
+                ))
+                .await
+                .unwrap(),
+            ExternalReply::Result(RequestState::Refused(RefusalCode::StaleContext))
+        ));
+        assert!(desktop.pressed.load(Ordering::SeqCst));
+        let t0 = MonoInstant::now();
+        let bound = desktop
+            .capabilities()
+            .intervention
+            .unwrap()
+            .relinquishment_bound;
+        assert!(matches!(
+            timeout(bound, owner.request(release(4, step)))
+                .await
+                .unwrap()
+                .unwrap(),
+            ExternalReply::Result(RequestState::Completed)
+        ));
+        let result = timeout(bound, task).await.unwrap().unwrap();
+        assert!(
+            matches!(result, ExternalReply::Result(RequestState::Submitted(reply))
+            if matches!(reply.outcome, SubmissionOutcome::Applied { .. }))
+        );
+        assert!(*desktop.released_at.lock().unwrap().last().unwrap() - t0 <= bound);
+        assert!(desktop.held_inputs().unwrap().clear());
+        assert_eq!(*desktop.io.probes.lock().unwrap(), probes);
+        assert_eq!(owner.status().await.unwrap().grant_owner, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn physical_takeover_relinquishes_within_bound_during_a_stalled_policy_evaluator() {
+        use deskdive::config::ExternalPolicy;
+
+        let directory = tempfile::tempdir().unwrap();
+        let request_file = directory.path().join("policy-request");
+        let desktop = Arc::new(HoldDesktop::default());
+        let mut cfg = config();
+        // Signal only after reading the actual evaluation request, then leave
+        // the supervised evaluator blocked well past the relinquishment bound.
+        cfg.policy.external = Some(ExternalPolicy {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(),
+                "IFS= read -r request || exit 1; printf '%s\\n' \"$request\" > \"$1\"; exec /bin/sleep 30".into(),
+                "policy-stall".into(), request_file.to_str().unwrap().into()],
+        });
+        let owner = start(&desktop, cfg).await;
+        let before = owner.status().await.unwrap();
+        let active = owner.clone();
+        let task = tokio::spawn(async move {
+            active
+                .submit_with_owner(
+                    GrantOwner::Mcp,
+                    envelope(&before),
+                    Update::Ready(Action::Key {
+                        chord: vec!["Tab".into()],
+                    }),
+                )
+                .await
+        });
+        let request = timeout(Duration::from_secs(2), async {
+            loop {
+                assert!(
+                    !task.is_finished(),
+                    "policy evaluation settled before takeover"
+                );
+                if let Ok(bytes) = std::fs::read(&request_file)
+                    && let Ok(request) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                {
+                    break request;
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(request["action"], "key");
+        assert_eq!(request["effect"], "desktop_input");
+        let in_flight = owner.status().await.unwrap();
+        assert_eq!(in_flight.grant_owner, Some(GrantOwner::Mcp));
+        assert!(desktop.io.applied.lock().unwrap().is_empty());
+        assert!(desktop.released_at.lock().unwrap().is_empty());
+
+        let t0 = takeover(&desktop);
+        let bound = desktop
+            .capabilities()
+            .intervention
+            .unwrap()
+            .relinquishment_bound;
+        assert!(matches!(
+            timeout(bound, task).await.unwrap().unwrap(),
+            Err(ControlError::Blocked(SessionState::Paused))
+        ));
+        // Admission was still awaiting policy, so there were no down edges.
+        // t2 is the driver's completed unconditional release of the empty group.
+        let t2 = *desktop.released_at.lock().unwrap().last().unwrap();
+        eprintln!("stalled policy release t2 - t0 = {:?}", t2 - t0);
+        assert!(t2 - t0 <= bound, "relinquishment {:?} > {bound:?}", t2 - t0);
+        let paused = owner.status().await.unwrap();
+        assert_eq!(paused.state, SessionState::Paused);
+        assert_eq!(paused.pause_cause, Some(PauseCause::PhysicalTakeover));
+        assert!(paused.execution_epoch > in_flight.execution_epoch);
+        assert_eq!(paused.grant_owner, None);
+        assert!(desktop.held_inputs().unwrap().clear());
+        assert!(desktop.io.applied.lock().unwrap().is_empty());
+        assert!(owner.session_events().await.unwrap().read_after(0).iter().any(|event| matches!(
+            event.fact, SessionFact::ActuationSettled { dispatch: DispatchDisposition::NotDispatched, held_inputs, .. }
+            if held_inputs == (&HeldInputs::default()).into()
+        )));
     }
 }
 
@@ -1299,4 +2940,52 @@ async fn telemetry_counts_only_acknowledged_skips_and_bypassed_risk_calls() {
     };
     assert_eq!(usage.bytes_avoided, 64 * 48 * 4);
     assert_eq!(usage.decider_calls_saved, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_motion_keeps_only_post_release_samples_before_hud_activation() {
+    use tokio::time::Instant;
+    for (dx, takeover) in [(3.0, false), (3.1, true)] {
+        let io = Arc::new(Harness::default());
+        let owner = io.start().await;
+        let result = owner
+            .submit(
+                envelope(&owner.status().await.unwrap()),
+                Update::Ready(Action::Key {
+                    chord: vec!["Enter".into()],
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, ResultMsg::Nack { .. }));
+        let prompt = io.last_review();
+        let released_at = Instant::now();
+        for (ms, x) in [(0, 50.0), (1, 3.0), (2, dx)] {
+            io.input.push(InputEvent {
+                at: released_at + Duration::from_millis(ms),
+                source: InputSource::Physical,
+                server_time_ms: None,
+                kind: InputKind::Motion { dx: x, dy: 0.0 },
+            });
+        }
+        tokio::time::advance(Duration::from_millis(3)).await;
+        assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
+        let mut outcomes = owner.review_outcomes();
+        io.hud.push(OverlayEvent::ConfirmClicked(ReviewActivation {
+            review_id: prompt.review_id,
+            presentation_id: prompt.presentation_id,
+            verified_origin: true,
+            released_at,
+        }));
+        if takeover {
+            assert_eq!(
+                wait_for(SessionState::Paused, &owner).await.pause_cause,
+                Some(PauseCause::PhysicalTakeover)
+            );
+        } else {
+            outcomes.recv().await.unwrap().1.unwrap();
+        }
+        assert_eq!(io.applied.lock().unwrap().len(), usize::from(!takeover));
+        owner.stop().await.unwrap();
+    }
 }
