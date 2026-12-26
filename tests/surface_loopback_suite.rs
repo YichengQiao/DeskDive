@@ -7,7 +7,7 @@ pub mod fixtures;
 pub mod support;
 
 use deskdive::{
-    config::{AppConfig, ExternalPolicy, SurfaceSource},
+    config::{AppConfig, SurfaceSource},
     control::{
         Action, ActionPacing, DispatchDisposition, Effect, ExecutionMode, GrantOwner, HeldGroup,
         HeldInputState, HeldKeys, HoldSpec, InterventionKind, PauseCause, RefusalCode, ResultMsg,
@@ -300,20 +300,15 @@ async fn gate_02_allowlist(path: Path) {
 }
 
 async fn gate_02_evaluator_escalates(path: Path) {
-    let dir = tempfile::tempdir().unwrap();
-    let (program, args) = adapter::worker_command(dir.path(), "require_review");
+    let (policy, mut helper) = adapter::PolicyFixture::configure("require_review");
     let mut config = app(ExecutionMode::Standard);
     config.policy.allowed_apps = vec!["Editor".into()];
-    config.policy.external = Some(ExternalPolicy { program, args });
+    config.policy.external = Some(policy);
     let desktop = fake();
     let rig = fake_rig(path, config, desktop.clone()).await;
     let client = rig.register().await.client_scope;
     rig.observe(client).await;
-    let outcome = rig.submit(click(1)).await;
-    assert!(
-        !adapter::entries(dir.path()).is_empty(),
-        "configured evaluator was not invoked: {outcome:?}"
-    );
+    let (outcome, ()) = tokio::join!(rig.submit(click(1)), helper.require_review());
     assert!(
         matches!(outcome, SubmissionOutcome::Reviewing(_)),
         "require_review from real LF-framed evaluator: {outcome:?}"
@@ -2791,11 +2786,10 @@ async fn unattended_local_review_actions_require_confirmation(path: Path) {
 }
 
 async fn unattended_evaluator_review_without_local_confirmation(path: Path) {
-    let dir = tempfile::tempdir().unwrap();
-    let (program, args) = adapter::worker_command(dir.path(), "require_review");
+    let (policy, mut helper) = adapter::PolicyFixture::configure("require_review");
     let mut settings = app(ExecutionMode::Standard);
     settings.control.review_policy = deskdive::control::ReviewPolicy::Unattended;
-    settings.policy.external = Some(ExternalPolicy { program, args });
+    settings.policy.external = Some(policy);
     let desktop = fake();
     let io = Arc::new(Harness::default());
     let rig = Rig::start(
@@ -2816,11 +2810,12 @@ async fn unattended_evaluator_review_without_local_confirmation(path: Path) {
     let client = caps.client_scope;
     let view = rig.observe(client).await;
     let request = act(client, 1, view.source, ExternalAction::Update(click(1)));
-    let reply = timeout(Duration::from_secs(1), rig.request(request))
-        .await
-        .expect("missing confirmation must not wait for a review deadline");
+    let (reply, ()) = timeout(Duration::from_secs(1), async {
+        tokio::join!(rig.request(request), helper.require_review())
+    })
+    .await
+    .expect("missing confirmation must not wait for a review deadline");
     refused(reply, RefusalCode::ConfirmationUnavailable);
-    assert!(!adapter::entries(dir.path()).is_empty());
     assert!(rig.facts(client).await.iter().any(|fact| matches!(
         fact,
         Fact::PolicyEvaluated {
@@ -2924,10 +2919,9 @@ async fn protected_entry_retires_the_payload_and_redacts_client_reports(path: Pa
 }
 
 async fn gate_30_hung_evaluator_does_not_delay_stop(path: Path) {
-    let dir = tempfile::tempdir().unwrap();
-    let (program, args) = adapter::worker_command(dir.path(), "hang");
+    let (policy, helper) = adapter::PolicyFixture::configure("hang");
     let mut config = app(ExecutionMode::Standard);
-    config.policy.external = Some(ExternalPolicy { program, args });
+    config.policy.external = Some(policy);
     let rig = Rig::native(path, config).await;
     let client = rig.register().await.client_scope;
     rig.observe(client).await;
@@ -2935,12 +2929,8 @@ async fn gate_30_hung_evaluator_does_not_delay_stop(path: Path) {
     let header = envelope(&host.status().await.unwrap());
     let job =
         tokio::spawn(async move { host.submit(Some(GrantOwner::Mcp), header, click(1)).await });
-    until(|| {
-        adapter::entries(dir.path())
-            .iter()
-            .any(|e| e.event == "helper_entered")
-    })
-    .await;
+    helper.entered().await;
+    assert!(!job.is_finished());
     timeout(Duration::from_millis(150), rig.host.stop())
         .await
         .expect("hung evaluator delayed Owner Stop")
@@ -2954,7 +2944,7 @@ async fn gate_30_hung_evaluator_does_not_delay_stop(path: Path) {
     timeout(WAIT, job).await.unwrap().unwrap().ok();
     #[cfg(unix)]
     {
-        let pid = adapter::entries(dir.path())[0].pid;
+        let pid = helper.pid();
         until(|| !process_running(pid)).await;
     }
     rig.close().await;

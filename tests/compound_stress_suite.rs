@@ -1156,7 +1156,6 @@ mod compound {
 
     async fn capture_exclusion_tap_hung_helper(mut config: AppConfig, load: Load) {
         use deskdive::{
-            config::ExternalPolicy,
             desktop::{DesktopBackend, FocusCandidate},
             overlay::FrameTapState,
             surface::ConnectionScope,
@@ -1164,9 +1163,8 @@ mod compound {
         use fixtures::adapter;
         use tokio::io::AsyncReadExt;
 
-        let dir = tempfile::tempdir().unwrap();
-        let (program, args) = adapter::worker_command(dir.path(), "hang");
-        config.policy.external = Some(ExternalPolicy { program, args });
+        let (policy, helper) = adapter::PolicyFixture::configure("hang");
+        config.policy.external = Some(policy);
         config.privacy.excluded_apps.push("Private".into());
         config.frame_tap.enabled = true;
         let tier = config.control.review_policy;
@@ -1208,12 +1206,7 @@ mod compound {
             )
             .await
         });
-        until(|| {
-            adapter::entries(dir.path())
-                .iter()
-                .any(|e| e.event == "helper_entered")
-        })
-        .await;
+        helper.entered().await;
         assert!(!job.is_finished());
         desktop.set_windows(Some(vec![FocusCandidate {
             id: "private".into(),

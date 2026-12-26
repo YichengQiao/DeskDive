@@ -170,6 +170,81 @@ pub fn worker_command(directory: &Path, case: &str) -> (String, Vec<String>) {
     }
 }
 
+/// Real, single-request evaluator for the hanging and review-policy gates.
+pub struct PolicyFixture {
+    #[cfg(unix)]
+    dir: tempfile::TempDir,
+    #[cfg(windows)]
+    pipe: tokio::net::windows::named_pipe::NamedPipeServer,
+}
+
+impl PolicyFixture {
+    pub fn configure(case: &str) -> (deskdive::config::ExternalPolicy, Self) {
+        use deskdive::config::ExternalPolicy;
+
+        assert!(matches!(case, "hang" | "require_review"));
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (program, args) = worker_command(dir.path(), case);
+            (ExternalPolicy { program, args }, Self { dir })
+        }
+        #[cfg(windows)]
+        {
+            // Starting both cmd and a second copy of the test executable can
+            // exceed the 250 ms policy deadline before the helper is ready.
+            // Only open the pipe after reading stdin. A hanging evaluator never
+            // gets a verdict. Only the fixture's constant reply is expanded.
+            let name = format!(r"\\.\pipe\deskdive-policy-{}", uuid::Uuid::new_v4());
+            let pipe = tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&name)
+                .unwrap();
+            let program = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
+            let args = vec![
+                "/D".into(),
+                "/Q".into(),
+                "/V:ON".into(),
+                "/C".into(),
+                format!("set /p request=&&set /p verdict=<{name}&&echo !verdict!"),
+            ];
+            (ExternalPolicy { program, args }, Self { pipe })
+        }
+    }
+
+    pub async fn entered(&self) {
+        #[cfg(unix)]
+        super::until(|| {
+            entries(self.dir.path())
+                .iter()
+                .any(|e| e.event == "helper_entered")
+        })
+        .await;
+        #[cfg(windows)]
+        tokio::time::timeout(WAIT, self.pipe.connect())
+            .await
+            .expect("policy evaluator did not read its request")
+            .unwrap();
+    }
+
+    pub async fn require_review(&mut self) {
+        self.entered().await;
+        #[cfg(windows)]
+        {
+            use tokio::io::AsyncWriteExt;
+            self.pipe
+                .write_all(b"{\"verdict\":\"require_review\"}\r\n")
+                .await
+                .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn pid(&self) -> u32 {
+        entries(self.dir.path())[0].pid
+    }
+}
+
 pub struct WireAdapter {
     pub desktop: Arc<ExternalProbe>,
     pub settings: ExternalSurfaceSettings,
