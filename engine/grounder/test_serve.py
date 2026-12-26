@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 from io import BytesIO
 from types import SimpleNamespace
 
@@ -160,21 +161,69 @@ def test_normalize_answer_preserves_everything_except_bare_finite_points(answer)
 
 
 @pytest.mark.parametrize("prompt", ["Locate Close", "Localize the UI element", '"space":"norm1000"'])
-def test_normalize_answer_requires_both_markers_in_latest_user_turn(prompt):
+@pytest.mark.parametrize("answer", ['{"x":12,"y":34}', '{"candidates":[{"label":"A","x":12,"y":34}]}'])
+def test_normalize_answer_requires_both_markers_in_latest_user_turn(prompt, answer):
     messages = [
         {"role": "user", "content": GROUNDING_PROMPT},
         {"role": "user", "content": prompt},
         {"role": "assistant", "content": GROUNDING_PROMPT},
     ]
-    answer = '{"x":12,"y":34}'
     assert normalize_answer(messages, answer) == answer
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_completions_tag_bare_grounding_candidates_without_rescaling(count):
+    candidates = [
+        {"label": "Save", "x": 500, "y": 800},
+        {"label": "Save as", "x": 250, "y": 100},
+    ][:count]
+    app = create_app("test/model", lambda _: json.dumps({"candidates": candidates}), dict)
+    body = request(url())
+    body["messages"][-1]["content"][0]["text"] = GROUNDING_PROMPT + (
+        " For multiple plausible matches return a candidates array of labeled points "
+        "with x and y, and space norm1000."
+    )
+    response = send(app, "POST", "/v1/chat/completions", json=body)
+    answer = response.json()["choices"][0]["message"]["content"]
+    assert json.loads(answer) == {"candidates": candidates, "space": "norm1000"}
+
+
+@pytest.mark.parametrize("answer", [
+    '{"candidates":[]}', '{"candidates":null}', '{"candidates":[null]}',
+    '{"candidates":[{"x":1,"y":2}]}', '{"candidates":[{"label":" ","x":1,"y":2}]}',
+    '{"candidates":[{"label":"A","x":true,"y":2}]}',
+    '{"candidates":[{"label":"A","x":1,"y":1e999}]}',
+    '{"candidates":[{"label":"A","x":1,"y":2}],"coordinate_space":"pixel"}',
+    '{"candidates":[{"label":"A","x":1,"y":2},{"label":"B","x":3,"y":4,"space":"pixel"}]}',
+])
+def test_normalize_answer_preserves_malformed_or_explicit_candidates(answer):
+    assert normalize_answer([{"role": "user", "content": GROUNDING_PROMPT}], answer) == answer
 
 
 def test_disable_thinking_for_compatible_templates():
     class Current:
         def apply_chat_template(self, conversation, **kwargs):
             assert kwargs["enable_thinking"] is False
+            assert kwargs["thinking"] is False
             assert kwargs["return_dict"] and kwargs["tokenize"] and kwargs["add_generation_prompt"]
+            return conversation
+
+    class EnableThinkingOnly:
+        def apply_chat_template(
+            self, conversation, *, enable_thinking=True, return_dict, tokenize,
+            add_generation_prompt, return_tensors,
+        ):
+            assert enable_thinking is False
+            assert return_dict and tokenize and add_generation_prompt and return_tensors == "pt"
+            return conversation
+
+    class ThinkingOnly:
+        def apply_chat_template(
+            self, conversation, *, thinking=True, return_dict, tokenize,
+            add_generation_prompt, return_tensors,
+        ):
+            assert thinking is False
+            assert return_dict and tokenize and add_generation_prompt and return_tensors == "pt"
             return conversation
 
     class Older:
@@ -182,8 +231,20 @@ def test_disable_thinking_for_compatible_templates():
             assert return_dict and tokenize and add_generation_prompt and return_tensors == "pt"
             return conversation
 
-    for processor in [Current(), Older()]:
+    for processor in [Current(), EnableThinkingOnly(), ThinkingOnly(), Older()]:
         assert chat_inputs(processor, ["unchanged"]) == ["unchanged"]
+
+
+def test_disable_thinking_closes_holo2_think_block():
+    class Holo2Processor:
+        def apply_chat_template(self, conversation, **kwargs):
+            prompt = "<|im_start|>assistant\n<think>\n"
+            if kwargs.get("thinking") is False:
+                prompt += "\n</think>\n\n"
+            return prompt
+
+    rendered = chat_inputs(Holo2Processor(), [{"role": "user", "content": "Locate Close"}])
+    assert rendered.endswith("<think>\n\n</think>\n\n")
 
 
 def test_parse_args_device_defaults_and_validation():
