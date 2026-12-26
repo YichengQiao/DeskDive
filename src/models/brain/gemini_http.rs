@@ -294,8 +294,10 @@ fn generation_defaults_and_live_only_voice_are_validated_before_transport() {
     assert!(generation_config(&profile, None).is_err());
 
     // reasoning_effort = "none" maps to thinkingBudget = 0 and composes with thinking = false.
-    let mut none_profile = ProfileConfig::default();
-    none_profile.reasoning_effort = Some("none".into());
+    let mut none_profile = ProfileConfig {
+        reasoning_effort: Some("none".into()),
+        ..Default::default()
+    };
     assert_eq!(
         generation_config(&none_profile, None).unwrap()["thinkingConfig"],
         json!({"thinkingBudget":0})
@@ -310,9 +312,11 @@ fn generation_defaults_and_live_only_voice_are_validated_before_transport() {
 
     // thinking = false + reasoning_effort = "minimal" is valid for Gemini models that
     // reject thinkingBudget = 0 and require thinkingLevel = "MINIMAL".
-    let mut minimal_profile = ProfileConfig::default();
-    minimal_profile.thinking = Some(false);
-    minimal_profile.reasoning_effort = Some("minimal".into());
+    let mut minimal_profile = ProfileConfig {
+        thinking: Some(false),
+        reasoning_effort: Some("minimal".into()),
+        ..Default::default()
+    };
     assert_eq!(
         generation_config(&minimal_profile, None).unwrap()["thinkingConfig"],
         json!({"thinkingLevel":"MINIMAL"})
