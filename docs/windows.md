@@ -32,6 +32,30 @@ Focus must stay on the same child window or verified UIA editor throughout entry
 
 For app aliases use the exact executable name, such as `Code.exe`. The word `del` in prose, an app ID or a URL path alone does not act as a Delete key. Only URL and app launches skip the pixel comparison after approval. Both still check focus and display geometry.
 
+## Diagnose a physical-input pause
+
+If you see “Physical input paused automation”, keep takeover enabled. The process controlling the desktop (the Owner) records the **input class** after it finishes releasing inputs. A client attached to an existing daemon cannot change the daemon's log level. In that case, check the daemon's log and apply the flags below when you next start the daemon.
+
+For a standalone run in PowerShell, check whether `RUST_LOG` is set in the launching process. A valid value overrides `--log`. If you use a subprocess, check the environment passed to the child and omit `RUST_LOG` for this run. Use a fresh log for one reproduction.
+
+```powershell
+Test-Path Env:RUST_LOG
+$log = Join-Path $env:TEMP ("deskdive-" + [guid]::NewGuid() + ".jsonl")
+deskdive --log 'warn,control=debug' --log-format jsonl --log-file $log run --text-only
+```
+
+After the run exits, extract just the diagnostic fields. If `[logging] max_file_bytes = 0`, look on stderr instead. Keep the full log private.
+
+```powershell
+Get-Content -LiteralPath $log -Encoding UTF8 |
+    ForEach-Object { $_ | ConvertFrom-Json } |
+    Where-Object { $_.name -eq 'takeover_settled' } |
+    ForEach-Object { $_.fields } |
+    Select-Object backend, source, input_class, review_state, threshold_exceeded
+```
+
+`input_class` distinguishes `keyboard`, `button`, `scroll` and `motion`. For motion, `threshold_exceeded` indicates that movement crossed the takeover threshold. `review_state` distinguishes `none`, `reviewing` and `rechecking`. This event omits key names, pointer coordinates and device identity. Protected input suppresses the event, so an empty result alone cannot rule out a takeover.
+
 ## App identity and privilege boundaries
 
 Use the exact app identity for `[policy] allowed_apps` and `denied_apps`. Windows resolves `launch_app` targets to either an executable filename (such as `cmd.exe`) or a registered Start-app `AppUserModelID` (AUMID). For executable targets, `denied_apps` matches the exact filename or its `.exe` stem ignoring ASCII case: `cmd` blocks `CMD.EXE` while `mycmd.exe` remains a different program. An executable filename rule does not necessarily match a registered `AppUserModelID`, so list both the executable filename and the registered `AppUserModelID` when restricting a Start or packaged app. `allowed_apps` always requires the exact ID. Check the window owner when a shell runs inside Windows Terminal or an IDE. To hide content too, use `[privacy] excluded_apps` with the actual app IDs as in [recipe C](./configuration.md#c-shell-and-password-manager).
