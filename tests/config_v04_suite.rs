@@ -1787,49 +1787,107 @@ async fn public_probes_fall_back_to_sibling_models_without_inference() {
 
 #[tokio::test]
 async fn public_probes_fall_back_to_prefixed_ollama_tags_without_inference() {
-    for (endpoint, paths) in [
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("fixture.toml");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let provider = &["provider", "test", "local"][..];
+    for (kind, path, args, fallback) in [
+        ("ollama", "/proxy/api/", provider, &["/proxy/api/tags"][..]),
+        ("ollama", "/api/", provider, &["/api/tags"]),
+        ("ollama", "/proxy", provider, &["/proxy/api/tags"]),
         (
-            "/proxy/api/",
-            ["/proxy/api/", "/proxy/models", "/proxy/api/tags"],
+            "ollama",
+            "/proxy/api/chat",
+            &["doctor"],
+            &["/proxy/api/tags"],
         ),
-        ("/api/", ["/api/", "/models", "/api/tags"]),
+        (
+            "openai-compat",
+            "/proxy/api/",
+            provider,
+            &["/proxy/models", "/healthz"],
+        ),
+        (
+            "openai-compat",
+            "/proxy/api/",
+            &["doctor"],
+            &["/proxy/models", "/healthz"],
+        ),
     ] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = Url::parse(&format!(
-            "http://{}{endpoint}",
-            listener.local_addr().unwrap()
-        ))
-        .unwrap();
+        let ollama = kind == "ollama";
+        let config = format!(
+            r#"
+            version = 1
+            [routing]
+            brain = "local"
+            [providers.local]
+            kind = "{kind}"
+            model = "fixture"
+            endpoint = "{origin}{path}"
+            [control]
+            monitor_id = "missing"
+        "#
+        );
+        fs::write(&file, config).unwrap();
         let serve = async {
-            for path in paths {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut buf = [0; 2048];
-                let n = socket.read(&mut buf).await.unwrap();
-                let request = String::from_utf8_lossy(&buf[..n]);
-                assert!(request.starts_with(&format!("GET {path} ")), "{request}");
-                assert!(!request.to_ascii_lowercase().contains("authorization:"));
-                let status = if path.ends_with("/tags") {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            for target in std::iter::once(path).chain(fallback.iter().copied()) {
+                let status = if target.ends_with("/tags") {
                     "200 OK"
                 } else {
                     "404 Not Found"
                 };
-                socket
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        )
-                        .as_bytes(),
-                    )
-                    .await
-                    .unwrap();
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = String::new();
+                let mut input = BufReader::new(&mut socket);
+                while !request.ends_with("\r\n\r\n") {
+                    assert_ne!(input.read_line(&mut request).await.unwrap(), 0);
+                }
+                assert!(request.starts_with(&format!("GET {target} ")), "{request}");
+                assert!(!request.to_ascii_lowercase().contains("authorization:"));
+                let reply =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                socket.write_all(reply.as_bytes()).await.unwrap();
             }
         };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(doctor::probe(&url), serve)
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_deskdive"));
+        cmd.args(["--json", "--config"])
+            .arg(&file)
+            .args(args)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DESKDIVE_DOCTOR_ALL_ROUTES")
+            .kill_on_drop(true);
+        let (res, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(cmd.output(), serve)
         })
         .await
         .unwrap();
-        result.unwrap();
+        let res = res.unwrap();
+        assert!(res.status.success(), "{res:?}");
+        let report: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        if args[0] == "doctor" {
+            assert!(
+                report["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["name"] == origin && c["ok"] == ollama),
+                "{report}"
+            );
+        } else {
+            assert_eq!(
+                report["status"],
+                if ollama { "ok" } else { "failed" },
+                "{report}"
+            );
+            if !ollama {
+                assert_eq!(report["http_status"], 404);
+            }
+        }
     }
 }
 
