@@ -165,4 +165,8 @@ Default-off (`[frame_tap] enabled = false`) local frame sharing emits clean excl
 
 Local IPC remains at `IPC_PROTOCOL_VERSION = 2`. `DaemonStatus` exposes `prompt_report: true` so attached clients can send `PromptWithReport { text, nonce }` (matching the active daemon instance nonce) and receive both the terminal `CommandOutcome` and any typed `FailureDetail`, including when a terminal failure follows `AppliedUnverified`. Session status snapshots also expose `error_pause: bool`, distinguishing an error-triggered pause (when `pause_cause` is `None`) from an operator or physical takeover pause.
 
+For attached `run --text-only --prompt`, upgrade both the CLI and the running daemon to v0.5.2 or later to receive reply text. A successful `PromptReport` can include optional `text`. An empty response does not mean the prompt was never executed. Do not resend it automatically.
+
+The daemon keeps up to 1 MiB of UTF-8 reply data for the terminal, independently of the 2,000-character history limit. It filters private blocks before returning text and preserves leading indentation. If the raw stream exceeds the byte limit, the daemon stops at a complete character and appends `[DeskDive: reply truncated]` on a separate line when visible text remains. A reply with no visible text omits the field.
+
 See [`session-events.md`](./session-events.md) for the read-only event stream and [`realtime.md`](./realtime.md) for interactive model synchronization.

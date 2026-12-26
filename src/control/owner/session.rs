@@ -17,11 +17,60 @@ pub(super) struct Turn {
     pub(super) origin: ProposalOrigin,
     pub(super) heard: String,
     pub(super) answer: String,
+    report_tail: String,
+    report_truncated: bool,
     pub(super) speech_interrupted: bool,
     pub(super) deadline: Instant,
     started: Instant,
     generation_id: u64,
     steps: Vec<HistoryStep>,
+}
+
+impl Turn {
+    // Only the terminal needs text beyond the history and speech budget.
+    // Bound even an unending stream before filtering private blocks.
+    const MAX_REPORT_BYTES: usize = 1024 * 1024;
+
+    pub(super) fn append_answer(&mut self, delta: &str, terminal: bool) {
+        let mut chars = delta.chars();
+        let remaining = crate::models::brain::history::SessionMemory::MAX_CHARS
+            .saturating_sub(self.answer.chars().count());
+        self.answer.extend(chars.by_ref().take(remaining));
+        let tail = chars.as_str();
+        if !terminal || tail.is_empty() || self.report_truncated {
+            return;
+        }
+        let room =
+            Self::MAX_REPORT_BYTES.saturating_sub(self.answer.len() + self.report_tail.len());
+        let mut end = tail.len().min(room);
+        while !tail.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.report_tail.push_str(&tail[..end]);
+        self.report_truncated = end < tail.len();
+    }
+
+    pub(super) fn clear_answer(&mut self) {
+        self.answer.clear();
+        self.report_tail.clear();
+        self.report_truncated = false;
+    }
+
+    // Call only after committing history and scheduling speech. A private tag
+    // may span the history boundary, so filter the joined stream exactly once.
+    fn take_report_text(&mut self) -> Option<String> {
+        let mut raw = std::mem::take(&mut self.answer);
+        raw.push_str(&self.report_tail);
+        let visible = crate::models::voice_output::visible_answer(&raw);
+        if visible.trim().is_empty() {
+            return None;
+        }
+        let mut text = visible.into_owned();
+        if self.report_truncated {
+            text.push_str("\n[DeskDive: reply truncated]");
+        }
+        Some(text)
+    }
 }
 
 pub(super) enum ErrorReport<'a> {
@@ -595,7 +644,7 @@ impl Owner {
         }
         if let Some(turn) = &mut self.turn {
             turn.speech_interrupted = true;
-            turn.answer.clear();
+            turn.clear_answer();
         }
         self.retire_generation();
         if let Some(summary) = self.replacement_summary.take() {
@@ -856,6 +905,8 @@ impl Owner {
                 origin,
                 heard: String::new(),
                 answer: String::new(),
+                report_tail: String::new(),
+                report_truncated: false,
                 speech_interrupted: false,
                 still_requested: false,
                 started: Instant::now(),
@@ -1007,9 +1058,7 @@ impl Owner {
                     && self.report.outcome == CommandOutcome::Completed
                     && self.report.failure.is_none()
                 {
-                    let visible = crate::models::voice_output::visible_answer(&t.answer);
-                    let trimmed = visible.trim();
-                    self.report.text = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                    self.report.text = t.take_report_text();
                 }
             }
             self.context.retire_objective(self.turn_id);

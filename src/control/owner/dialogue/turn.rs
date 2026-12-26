@@ -506,7 +506,7 @@ impl Owner {
         };
         if let Some(turn) = &mut self.turn {
             turn.speech_interrupted = true;
-            turn.answer.clear();
+            turn.clear_answer();
         }
         if self.playback.is_some() {
             self.clear_playback();
@@ -727,7 +727,7 @@ impl Owner {
         self.stream_speech_closed = false;
         if let Some(turn) = &mut self.turn {
             turn.speech_interrupted = false;
-            turn.answer.clear();
+            turn.clear_answer();
         }
     }
 
@@ -753,7 +753,7 @@ impl Owner {
                 self.stream_speech_closed = true;
                 self.cancel_stream_speech().await;
                 if let Some(turn) = &mut self.turn {
-                    turn.answer.clear();
+                    turn.clear_answer();
                 }
                 return;
             }
@@ -1071,9 +1071,7 @@ impl Owner {
             BrainEvent::TextDelta(text) => {
                 let stream_slice =
                     if let Some(turn) = self.turn.as_mut().filter(|turn| turn.origin == origin) {
-                        turn.answer.extend(text.chars().take(
-                            SessionMemory::MAX_CHARS.saturating_sub(turn.answer.chars().count()),
-                        ));
+                        turn.append_answer(&text, self.terminal.is_some());
                         (!self.stream_speech_closed
                             && !blocked(self.status.state)
                             && !self.protected_input
@@ -1782,6 +1780,66 @@ mod tests {
             .now_or_never()
             .unwrap();
         owner.brain_event(reply).await;
+    }
+
+    #[tokio::test]
+    async fn terminal_report_preserves_indentation_and_filters_across_the_history_limit() {
+        let hidden = format!("<think>{}</think>", "x".repeat(SessionMemory::MAX_CHARS));
+        for reply in ["    return 42".to_owned(), format!("{hidden}    return 42")] {
+            let (mut owner, _) = speaking_owner(&reply, false);
+            let (tx, rx) = oneshot::channel();
+            owner.terminal = Some(tx);
+            next_reply(&mut owner).await;
+            assert!(
+                owner.turn.as_ref().unwrap().answer.chars().count() <= SessionMemory::MAX_CHARS
+            );
+            owner.finish_command();
+            assert_eq!(
+                rx.await.unwrap().unwrap().text.as_deref(),
+                Some("    return 42")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_report_keeps_a_utf8_prefix_and_marks_overflow_once() {
+        let (mut owner, _) = speaking_owner("ok", false);
+        let (tx, rx) = oneshot::channel();
+        owner.terminal = Some(tx);
+        next_reply(&mut owner).await;
+        let turn = owner.turn.as_mut().unwrap();
+        let prefix = "a".repeat(1024 * 1024 - 5);
+        turn.append_answer(&prefix, true);
+        turn.append_answer("\u{1f30d}", true);
+        turn.append_answer("z", true);
+        assert_eq!(turn.answer.len(), SessionMemory::MAX_CHARS);
+        owner.finish_command();
+        let text = rx.await.unwrap().unwrap().text.unwrap();
+        assert_eq!(
+            text.len(),
+            2 + prefix.len() + "\n[DeskDive: reply truncated]".len()
+        );
+        assert!(text.ends_with("\n[DeskDive: reply truncated]"));
+    }
+
+    #[tokio::test]
+    async fn terminal_report_drops_long_narration_on_tool_reset() {
+        let text = format!("{}stale", "a".repeat(SessionMemory::MAX_CHARS));
+        let (mut owner, _) = speaking_owner(&text, false);
+        let (tx, rx) = oneshot::channel();
+        owner.terminal = Some(tx);
+        next_reply(&mut owner).await;
+        owner.brain_event(Ok(BrainStep::ToolDelta)).await;
+        owner.respond(
+            Destination {
+                tool: Some("export".into()),
+                ..Destination::new(owner.proposal_origin())
+            },
+            Ok(ResultMsg::StillExported { observation_id: 1 }),
+        );
+        next_reply(&mut owner).await;
+        owner.finish_command();
+        assert_eq!(rx.await.unwrap().unwrap().text.as_deref(), Some("Done"));
     }
 
     #[tokio::test]
