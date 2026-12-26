@@ -2951,7 +2951,13 @@ async fn gate_30_hung_evaluator_does_not_delay_stop(path: Path) {
     );
     assert!(rig.io.trace.lock().unwrap().contains(&"release"));
     assert!(rig.io.applied.lock().unwrap().is_empty());
-    timeout(WAIT, job).await.unwrap().unwrap().ok();
+    // A late helper marker can arrive after the policy deadline. Only count
+    // this as a Stop test if termination actually rejected the submission.
+    let outcome = timeout(WAIT, job).await.unwrap().unwrap().unwrap();
+    assert_eq!(
+        outcome,
+        SubmissionOutcome::Rejected(Rejection::Blocked(SessionState::Terminated))
+    );
     #[cfg(unix)]
     {
         let pid = adapter::entries(dir.path())[0].pid;
