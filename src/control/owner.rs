@@ -2812,6 +2812,11 @@ impl Owner {
                 } else {
                     crate::host::local::inline_observation(*frame, Default::default()).await
                 };
+                // A first action can produce the client's first view. Register the
+                // fresh post-frame before delivered() checks the current client ID.
+                if reply.options.return_observation && image.is_some() {
+                    work.client_frame = true;
+                }
                 reply.inline = image.map(Box::new);
             }
             if !fragment {

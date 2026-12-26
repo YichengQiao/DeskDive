@@ -2616,6 +2616,53 @@ async fn client_managed_remains_point_only_and_read_only_updates_cannot_request_
 }
 
 #[tokio::test]
+async fn uncertain_click_keeps_a_requested_post_observation_without_a_prior_view() {
+    for remote in [false, true] {
+        let rig = Arc::new(Recorder::default());
+        let profile = toml::from_str("adapter='os'").unwrap();
+        let verify = deskdive::models::verify::build(&profile, None).unwrap();
+        let control = rig.start_with(rig.io.clone(), verify).await;
+        let target = json!({"point":{"x":0.1,"y":0.25}});
+        let click = json!({
+            "action":{"click":{"target":target,"button":"left","count":1}},
+            "return_observation":true
+        });
+        let movement = json!({"action":{"move":{"target":target}}, "post_action":"client_managed"});
+        let requests = [
+            call(1, "desktop_act", click),
+            call(2, "desktop_act", movement.clone()),
+            call(3, "desktop_observe", json!({})),
+            call(4, "desktop_act", movement),
+        ];
+        let replies = exchange_on(&control, remote, &requests).await;
+        let content = &replies[0]["result"]["content"];
+        let meta: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["status"], "verified");
+        assert!(meta["verdict"]["uncertain"].is_object(), "{meta}");
+        assert!(meta.get("observation_error").is_none(), "{meta}");
+        let id = meta["observation"]["observation_id"].as_u64().unwrap();
+        assert_eq!(meta["observation_id"], id);
+        assert_eq!(content[1]["mimeType"], "image/jpeg");
+        let jpeg = STANDARD
+            .decode(content[1]["data"].as_str().unwrap())
+            .unwrap();
+        assert!(image::load_from_memory(&jpeg).is_ok());
+
+        // Returning pixels must not bypass the fresh observation required after uncertainty.
+        let rejected = &replies[1]["result"]["structuredContent"];
+        assert_eq!(rejected["reason"], "input_unavailable");
+        let observed: Value =
+            serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let fresh = observed["observation_id"].as_u64().unwrap();
+        assert!(fresh > id);
+        let applied = rig.io.applied.lock().unwrap();
+        assert_eq!(applied.len(), 2);
+        assert_eq!(applied[1].0, fresh);
+    }
+}
+
+#[tokio::test]
 async fn a_returned_post_frame_is_the_next_implicit_action_target() {
     let target = json!({"point":{"x":0.25,"y":0.5}});
     let requests = [
