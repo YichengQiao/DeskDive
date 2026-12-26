@@ -5915,3 +5915,107 @@ async fn workflow_rejects_a_crop_even_without_requested_images_and_never_promote
     dispatcher.retire().await;
     control.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn first_post_frame_yields_to_a_fresh_foreground_view() {
+    use deskdive::desktop::{CaptureRequest, DesktopBackend, WindowInfo};
+    for remote in [false, true] {
+        let screen = |id: &str, x| MonitorInfo {
+            id: id.into(),
+            bounds: Rect {
+                x,
+                y: 0,
+                width: 200,
+                height: 100,
+            },
+            scale_factor: if x == 0 { 1.0 } else { 1.5 },
+            primary: x == 0,
+            work_area: None,
+        };
+        let left = screen("left", -200);
+        let desktop =
+            Arc::new(FakeDesktop::with_monitors(vec![screen("main", 0), left.clone()]).unwrap());
+        // Equal display sizes make dimensions alone insufficient to identify the source.
+        desktop
+            .set_frame(image::RgbaImage::from_fn(400, 100, |x, _| {
+                if x < 200 {
+                    image::Rgba([220, 0, 0, 255])
+                } else {
+                    image::Rgba([0, 220, 0, 255])
+                }
+            }))
+            .unwrap();
+        desktop.set_active_window(Some(WindowInfo {
+            id: "editor".into(),
+            app: Some("Editor".into()),
+            title: "Doc".into(),
+            editable: Some(true),
+            bounds: Some(left.bounds),
+        }));
+        let io = Arc::new(Recorder::default());
+        let profile = toml::from_str("adapter='os'").unwrap();
+        let verify = deskdive::models::verify::build(&profile, None).unwrap();
+        let control = io.start_with(desktop.clone(), verify).await;
+        let requests = [
+            call(
+                1,
+                "desktop_act",
+                json!({
+                    "coordinates":"source_normalized",
+                    "action":{"click":{"target":{"point":{"x":0.1,"y":0.25}},"button":"left","count":1}},
+                    "return_observation":true
+                }),
+            ),
+            call(2, "desktop_observe", json!({"max_size":[80,60]})),
+            call(
+                3,
+                "desktop_act",
+                json!({
+                    "action":{"move":{"target":{"point":{"x":0.5,"y":0.5}}}},
+                    "return_observation":true
+                }),
+            ),
+        ];
+        let replies = exchange_on(&control, remote, &requests).await;
+        let frame = |i: usize, expected| {
+            let content = &replies[i]["result"]["content"];
+            let data: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+            let bytes = STANDARD
+                .decode(content[1]["data"].as_str().unwrap())
+                .unwrap();
+            let image = image::load_from_memory(&bytes).unwrap().to_rgb8();
+            assert_eq!(image.dimensions(), expected);
+            assert!(image.get_pixel(10, 10)[0] > 200);
+            let far = image.get_pixel(image.width() - 10, 10);
+            if i == 0 {
+                assert!(far[1] > 200);
+            } else {
+                assert!(far[0] > 200);
+            }
+            data
+        };
+        // A source-normalized first click has no prior view to select a monitor.
+        let first = frame(0, (400, 100));
+        assert!(first["observation_id"].is_u64());
+        assert!(first["verdict"]["uncertain"].is_object());
+        assert_eq!(
+            first["observation"]["observation_id"],
+            first["observation_id"]
+        );
+        let observed = frame(1, (80, 40));
+        assert!(observed["observation_id"].is_u64());
+        assert_eq!(observed["monitor_id"], "left");
+        let moved = frame(2, (80, 40));
+        assert_eq!(moved["observation_id"], observed["observation_id"]);
+        assert_eq!(moved["observation"]["bounds"], json!(left.bounds));
+        let full = desktop.observe(CaptureRequest::default()).await.unwrap();
+        assert_eq!(
+            full.pointer.unwrap().point.to_pixel(full.bounds).unwrap(),
+            (-100, 50)
+        );
+        assert!(matches!(
+            desktop.recorded().as_slice(),
+            [Primitive::Click { .. }, Primitive::Move { .. }]
+        ));
+    }
+}
