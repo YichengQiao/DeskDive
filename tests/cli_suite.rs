@@ -4513,6 +4513,59 @@ fn preview_is_read_only_and_provider_edits_round_trip_through_the_binary() {
 }
 
 #[test]
+fn gemini_edits_require_an_endpoint_for_the_resolved_protocol() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("custom.toml");
+    let source = r#"version = 1
+[routing]
+brain = "peer"
+[providers.peer]
+kind = "gemini-live"
+model = "fixture"
+endpoint = "wss://example.invalid/live" # custom
+"#;
+    std::fs::write(&file, source.replace('\n', "\r\n")).unwrap();
+    let run = |args: &str, code| {
+        let mut cmd = management(dir.path(), &["provider"]);
+        cmd.args(args.split_ascii_whitespace())
+            .arg("--config")
+            .arg(&file)
+            .env_remove("DESKDIVE_SESSION");
+        json_result(cmd, code)
+    };
+    let rejected = |args: &str, scheme: &str| {
+        let before = std::fs::read(&file).unwrap();
+        let error = run(args, 3);
+        let detail = error["detail"].as_str().unwrap();
+        assert!(
+            detail.contains(scheme) && detail.contains("--endpoint"),
+            "{detail}"
+        );
+        assert!(!detail.contains("example.invalid"));
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+    };
+    rejected("edit peer --kind gemini-http --rename web", "https://");
+    rejected("edit peer --protocol gemini-http", "https://");
+    rejected(
+        "add extra --kind gemini-decisions --model m --endpoint ws://example.invalid",
+        "https://",
+    );
+
+    let saved = run(
+        "edit peer --kind gemini-http --rename web --endpoint https://example.invalid/v1",
+        0,
+    );
+    assert_eq!(saved["routing"]["brain"], "web");
+    assert_eq!(
+        saved["providers"]["web"]["endpoint"],
+        "https://example.invalid/v1"
+    );
+    rejected("edit web --kind gemini-live", "wss://");
+    let pinned = run("edit web --kind gemini-live --protocol gemini-http", 0);
+    assert_eq!(pinned["providers"]["web"]["protocol"], "gemini-http");
+}
+
+#[test]
 fn credentials_are_read_from_stdin_and_never_echoed_in_management_output() {
     use std::{io::Write, process::Stdio};
     let dir = tempfile::tempdir().unwrap();

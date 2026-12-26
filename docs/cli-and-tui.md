@@ -39,6 +39,8 @@ Most commands accept `--json` for machine-readable output (always English), plus
 
 For management commands with `--json`, invalid arguments produce a single English error object on stdout and exit code `2`. The error omits argument values. Help and version requests still exit with code `0`. MCP reserves stdout for JSON-RPC. Invalid MCP arguments send a redacted diagnostic to stderr even when an invalid global option precedes `mcp`.
 
+When switching a Gemini provider with a custom URL, pass `--endpoint` in the same `provider edit` command if the new protocol needs a different URL scheme. Gemini Live uses `ws://` or `wss://`. Gemini HTTP and Gemini Decisions use `http://` or `https://`. A mismatch leaves the file unchanged.
+
 ### Choosing review at Owner startup
 
 Pass `--review-policy <standard|reduced|unattended>` to the process that will own the desktop. Pick the invocation that matches how you start DeskDive.

@@ -3,6 +3,7 @@ use super::{
     AppConfig, ModelEdit, ProviderConfig, RecordingSettings, RoleRoute, credentials, looks_secret,
 };
 use crate::daemon::{RuntimeSettings, RuntimeSettingsPatch};
+use crate::models::{Catalog, WireProtocol};
 use std::{fs, io, path::Path};
 use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
@@ -147,6 +148,24 @@ fn sync_provider_table(target: &mut dyn TableLike, provider: &ProviderConfig) ->
     provider
         .validate()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    // Check the edited provider only. Existing mismatches must remain loadable for repair.
+    if let Some(endpoint) = &provider.endpoint
+        && let Ok(protocol) = Catalog::builtin().resolve_protocol(provider)
+    {
+        let url = url::Url::parse(endpoint).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let hint = match (protocol, url.scheme()) {
+            (WireProtocol::GeminiLive, "http" | "https") => Some(
+                "Gemini Live requires a ws:// or wss:// URL. Set --endpoint in the same command.",
+            ),
+            (WireProtocol::GeminiHttp | WireProtocol::GeminiDecisions, "ws" | "wss") => Some(
+                "Gemini HTTP and Decisions require an http:// or https:// URL. Set --endpoint in the same command.",
+            ),
+            _ => None,
+        };
+        if let Some(message) = hint {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+        }
+    }
     let serialized = toml::to_string(provider).map_err(|_| io::ErrorKind::InvalidData)?;
     let parsed = serialized
         .parse::<DocumentMut>()
