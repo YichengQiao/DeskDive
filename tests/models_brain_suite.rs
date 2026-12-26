@@ -1048,6 +1048,136 @@ async fn ollama_streams_ndjson_and_round_trips_named_tool_results_without_cloud_
 }
 
 #[tokio::test]
+async fn ollama_replays_normalized_tool_objects_with_named_results() {
+    for (function, expected) in [
+        (json!({"name":"inspect"}), json!({})),
+        (json!({"name":"clear","arguments":null}), json!({})),
+        (
+            json!({"name":"clear","arguments":"{\"finish_on_success\":false}"}),
+            json!({"finish_on_success":false}),
+        ),
+        (json!({"name":"inspect","arguments":{}}), json!({})),
+    ] {
+        for streamed in [false, true] {
+            let listener = bind().await;
+            let mut p = profile(&listener, "ollama");
+            p.endpoint = Some(format!("http://{}", listener.local_addr().unwrap()));
+            let model = brain::build(&p, None).unwrap();
+            let name = function["name"].clone();
+            let expected = expected.clone();
+            let call = json!({"id":"","function":function});
+            let server = tokio::spawn(async move {
+                let first = Request::read(&listener).await;
+                assert!(first.head.starts_with("POST /api/chat "));
+                let reply =
+                    json!({"message":{"role":"assistant","tool_calls":[call]},"done":!streamed});
+                if streamed {
+                    let end = json!({"message":{"content":""},"done":true});
+                    first
+                        .respond("application/x-ndjson", &format!("{reply}\n{end}\n"))
+                        .await;
+                } else {
+                    first.respond("application/json", &reply.to_string()).await;
+                }
+                let second = Request::read(&listener).await;
+                let body = second.json();
+                let messages = &body["messages"];
+                assert_eq!(
+                    messages[1]["tool_calls"][0]["function"],
+                    json!({"name":name,"arguments":expected})
+                );
+                assert_eq!(messages[2]["role"], "tool");
+                assert_eq!(messages[2]["tool_name"], name);
+                assert!(messages[2]["images"][0].is_string());
+                second
+                    .respond(
+                        "application/json",
+                        r#"{"message":{"content":"done"},"done":true}"#,
+                    )
+                    .await;
+            });
+            let events = run(
+                &*model,
+                vec![BrainInput::Text("check".into()), frame(1, 4, 4)],
+            )
+            .await;
+            let [BrainEvent::Update { envelope, .. }] = events.as_slice() else {
+                panic!("missing update for {function}: {events:?}")
+            };
+            assert!(!envelope.command_id.is_empty());
+            let response = run(
+                &*model,
+                vec![frame(2, 4, 4), tool_result(&envelope.command_id)],
+            )
+            .await;
+            assert_eq!(
+                response,
+                [BrainEvent::TextDelta("done".into()), BrainEvent::Finished]
+            );
+            server.await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn ollama_discards_the_entire_batch_if_a_later_record_is_malformed() {
+    for bad in [
+        json!({"name":"save_screenshot"}),
+        json!({"name":"save_screenshot","arguments":null}),
+        json!({"name":"clear","arguments":"not json"}),
+        json!({"name":"inspect","arguments":"[]"}),
+        json!({"name":"inspect","arguments":42}),
+        json!({"name":"","arguments":{}}),
+    ] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, "ollama"), None).unwrap();
+        let last = json!({"message":{"tool_calls":[{"function":bad}]},"done":true});
+        let server = tokio::spawn(async move {
+            let first = Request::read(&listener).await;
+            let good = json!({"message":{"tool_calls":[{"function":{"name":"clear","arguments":{}}}]},"done":false});
+            first
+                .respond("application/x-ndjson", &format!("{good}\n{last}\n"))
+                .await;
+            let second = Request::read(&listener).await;
+            let body = second.json();
+            let messages = body["messages"].as_array().unwrap();
+            assert!(
+                messages
+                    .iter()
+                    .all(|m| m.get("tool_calls").is_none() && m["role"] != "tool")
+            );
+            assert_eq!(messages.last().unwrap()["content"], "next turn");
+            second
+                .respond(
+                    "application/json",
+                    r#"{"message":{"content":"ok"},"done":true}"#,
+                )
+                .await;
+        });
+        let mut events = model.open(
+            context(),
+            stream::iter([BrainInput::Text("first".into()), frame(1, 4, 4)]).boxed(),
+        );
+        let mut rejected = false;
+        while let Some(event) = events.next().await {
+            match event {
+                Ok(BrainEvent::EpochStarted { .. } | BrainEvent::FrameDelivery { .. }) => {}
+                Err(ModelError::Protocol(_)) => rejected = true,
+                other => panic!("unexpected event for {bad}: {other:?}"),
+            }
+        }
+        assert!(rejected, "{bad}");
+        drop(events);
+        let recovered = run(&*model, vec![BrainInput::Text("next turn".into())]).await;
+        assert_eq!(
+            recovered,
+            [BrainEvent::TextDelta("ok".into()), BrainEvent::Finished]
+        );
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn ollama_sends_think_only_when_a_profile_requests_thinking_or_an_effort() {
     for (thinking, effort, expected) in [
         (Some(false), None, Some(json!(false))),
