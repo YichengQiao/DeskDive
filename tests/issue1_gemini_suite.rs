@@ -3117,7 +3117,7 @@ async fn dormant_socket_has_no_turn_timeout_and_graceful_close_allows_next_comma
 async fn trace_preheld_voice_on_fresh_and_retained_live() {
     use std::sync::atomic::Ordering;
     let mut violations = Vec::new();
-    for mode in ["ordinary", "held", "released"] {
+    for mode in ["ordinary", "held", "released", "focus"] {
         let mut config = support::config();
         config.conversational_pointing = true;
         let (listener, io, owner) = routed_live_with_config(config).await;
@@ -3156,6 +3156,9 @@ async fn trace_preheld_voice_on_fresh_and_retained_live() {
             }
             if mode == "released" && turn == 2 {
                 io.physical(f8(false));
+            }
+            if mode == "focus" {
+                io.hud.push(deskdive::overlay::OverlayEvent::FocusLost);
             }
             assert_eq!(owner.status().await.unwrap().state, SessionState::Listening);
             if let Some(ws) = &mut peer {
@@ -3260,6 +3263,14 @@ async fn trace_preheld_voice_on_fresh_and_retained_live() {
                         .unwrap();
                     assert_eq!(bytes, 1234_i16.to_le_bytes().repeat(more.len()));
                 }
+                if turn == 1 {
+                    io.physical(f8(false));
+                } else {
+                    io.hud.push(deskdive::overlay::OverlayEvent::FocusLost);
+                }
+            }
+            if mode == "focus" {
+                assert!(order.contains(&"clean"));
                 io.physical(f8(false));
             }
             if mode == "ordinary" {
@@ -3272,6 +3283,10 @@ async fn trace_preheld_voice_on_fresh_and_retained_live() {
                 let pic = decode(&clean);
                 assert!(pic.get_pixel(x, 24)[0] < 80 && pic.get_pixel(63 - x, 24)[0] < 80);
                 assert!(pic.get_pixel(2, 2)[1].abs_diff(green) < 8);
+                if turn == 2 {
+                    io.physical(f8(true));
+                    io.physical(f8(false));
+                }
                 Some(clean)
             } else {
                 None

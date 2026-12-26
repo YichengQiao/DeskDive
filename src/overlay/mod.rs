@@ -982,6 +982,7 @@ pub enum OverlayEvent {
     CancelClicked(u64),
     BeginEdit,
     CancelEdit,
+    FocusLost,
     SubmitCommand(String),
     ResumeClicked { verified_origin: bool },
 }

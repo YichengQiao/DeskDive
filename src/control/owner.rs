@@ -1334,6 +1334,17 @@ impl Owner {
             OverlayEvent::StopClicked => {
                 let _ = self.interrupt(Terminated).await;
             }
+            OverlayEvent::FocusLost => {
+                // Do not synthesize a release. Suppress key repeats until the
+                // real up edge, and leave companion hints alone.
+                self.cancel_opening_point();
+                if self.remote.hint.is_none() && matches!(self.input_use, InputUse::Pointing(_)) {
+                    self.retire_pointing();
+                    if let Err(error) = self.paint_pointing().await {
+                        self.report_error(error);
+                    }
+                }
+            }
             OverlayEvent::BeginEdit => {
                 let _ = self.begin_edit().await;
             }

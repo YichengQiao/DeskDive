@@ -2571,6 +2571,7 @@ fn pill_cancel_focus_loss_and_stop_restore_the_previous_dock() {
     let stop = hud.layout.as_ref().unwrap().stop;
     for interrupt in [UiInput::CancelDrag, UiInput::FocusLost, click(stop)] {
         let stopping = matches!(interrupt, UiInput::Click(..));
+        let lost_focus = matches!(interrupt, UiInput::FocusLost);
         hud.windows.inputs = vec![
             UiInput::Press(dock.x + 44, dock.y + 22),
             UiInput::Motion(700, 60),
@@ -2580,7 +2581,12 @@ fn pill_cancel_focus_loss_and_stop_restore_the_previous_dock() {
         hud.windows.inputs = vec![interrupt];
         hud.poll().unwrap();
         assert_eq!(hud.windows.pill_bounds, Some(dock));
-        if stopping {
+        if lost_focus {
+            assert_eq!(
+                events.next().now_or_never().unwrap().unwrap().unwrap(),
+                OverlayEvent::FocusLost
+            );
+        } else if stopping {
             assert_eq!(
                 events.next().now_or_never().unwrap().unwrap().unwrap(),
                 OverlayEvent::StopClicked

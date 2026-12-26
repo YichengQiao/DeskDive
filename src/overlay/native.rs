@@ -2358,6 +2358,8 @@ impl<S: Surfaces> Hud<S> {
                         self.finish_edit()?;
                         self.emit(OverlayEvent::CancelEdit)?;
                         repaint = true;
+                    } else {
+                        self.emit(OverlayEvent::FocusLost)?;
                     }
                 }
                 UiInput::CancelDrag => self.chrome.cancel_drag(),
