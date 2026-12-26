@@ -2243,18 +2243,18 @@ impl<S: Surfaces> Hud<S> {
             || predates
             || !current
             || source != InputSource::Physical
-            || !Chrome::allows_panel(state, &self.context.presentation)
+            || matches!(state, PillState::Reviewing(_) | PillState::Editing)
+            || matches!(self.context.presentation, HudPresentation::Trusted(_))
             || !self.chrome.body_contains(layout, local)
         {
             return Ok((false, false));
         }
-        if self.collapse_to_tray(state) {
-            return Ok((true, false));
-        }
         let was_open = self.chrome.open || self.chrome.dragging();
+        let cleared_voice = self.context.voice_line.take().is_some();
         self.chrome.cancel_drag();
         self.chrome.close();
-        Ok((false, was_open))
+        self.shared.actions.send(PanelAction::Quit);
+        Ok((false, was_open || cleared_voice))
     }
 
     fn poll(&mut self) -> ResultOf<()> {

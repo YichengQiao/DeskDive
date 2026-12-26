@@ -4122,7 +4122,7 @@ async fn a_long_review_scrolls_without_moving_actions_or_the_title() {
 }
 
 #[test]
-fn double_click_collapses_pill_and_companion_to_tray_while_preserving_buttons() {
+fn double_click_quits_deskdive_from_pill_and_companion_while_preserving_buttons() {
     let mut hud = live_on(960, 96);
     hud.chrome.tray = TrayAvailability::Available;
     let mut actions = hud.shared.actions.stream();
@@ -4130,7 +4130,7 @@ fn double_click_collapses_pill_and_companion_to_tray_while_preserving_buttons() 
     show(&mut hud, PillState::Ready);
     assert_eq!(hud.options.style, HudStyle::Pill);
 
-    // Double-clicking Stop triggers StopClicked and never collapses the HUD.
+    // Double-clicking Stop triggers StopClicked and never quits DeskDive.
     let stop = center(hud.layout.as_ref().unwrap().stop.unwrap());
     hud.windows.inputs.push(UiInput::PillDoubleClick(
         stop.0,
@@ -4143,10 +4143,9 @@ fn double_click_collapses_pill_and_companion_to_tray_while_preserving_buttons() 
         events.next().now_or_never().unwrap().unwrap().unwrap(),
         OverlayEvent::StopClicked
     );
-    assert_eq!(hud.options.style, HudStyle::Pill);
     assert!(actions.next().now_or_never().is_none());
 
-    // Double-clicking Voice/Mic button toggles mute and never collapses the HUD.
+    // Double-clicking Voice/Mic button toggles mute and never quits DeskDive.
     let voice = center(hud.layout.as_ref().unwrap().editor.unwrap());
     let before_voice = hud.pill.clone().unwrap();
     hud.windows.inputs.push(UiInput::PillDoubleClick(
@@ -4163,7 +4162,6 @@ fn double_click_collapses_pill_and_companion_to_tray_while_preserving_buttons() 
     assert!(events.next().now_or_never().is_none());
     assert!(hud.chrome.model.settings.muted);
     assert!(hud.pill.as_ref().unwrap().data() != before_voice.data());
-    assert_eq!(hud.options.style, HudStyle::Pill);
 
     // Synthetic double-clicks on the body are ignored.
     hud.windows.inputs.push(UiInput::PillDoubleClick(
@@ -4173,10 +4171,9 @@ fn double_click_collapses_pill_and_companion_to_tray_while_preserving_buttons() 
         Instant::now(),
     ));
     hud.poll().unwrap();
-    assert_eq!(hud.options.style, HudStyle::Pill);
     assert!(actions.next().now_or_never().is_none());
 
-    // Physical double-click sequence (click 1 toggles panel, click 2 collapses to TrayOnly).
+    // Physical double-click on Pill body closes Quick Panel and emits PanelAction::Quit.
     let b = hud.windows.pill_bounds.unwrap();
     hud.windows.inputs = vec![
         UiInput::Press(b.x + 44, b.y + 22),
@@ -4191,14 +4188,21 @@ fn double_click_collapses_pill_and_companion_to_tray_while_preserving_buttons() 
     ];
     hud.poll().unwrap();
     assert!(!hud.chrome.open);
-    assert_eq!(hud.options.style, HudStyle::TrayOnly);
-    assert_eq!(hud.pill.as_ref().unwrap().width(), 1);
-    assert_eq!(
-        actions.next().now_or_never(),
-        Some(Some(PanelAction::SetHudStyle(HudStyle::TrayOnly)))
-    );
+    assert_eq!(actions.next().now_or_never(), Some(Some(PanelAction::Quit)));
 
-    // Restoring to Companion and double-clicking the Companion icon collapses again.
+    // Double-clicking a Terminated Pill also quits cleanly.
+    show(&mut hud, PillState::Terminated);
+    hud.windows.inputs.push(UiInput::PillDoubleClick(
+        44,
+        22,
+        InputSource::Physical,
+        Instant::now(),
+    ));
+    hud.poll().unwrap();
+    assert_eq!(actions.next().now_or_never(), Some(Some(PanelAction::Quit)));
+
+    // Double-clicking a Companion icon also emits PanelAction::Quit.
+    show(&mut hud, PillState::Ready);
     hud.request(Command::Style(HudStyle::Companion)).unwrap();
     assert!(hud.chrome.compact && hud.pill.as_ref().unwrap().width() > 1);
     let orb = center(hud.layout.as_ref().unwrap().orb);
@@ -4209,12 +4213,18 @@ fn double_click_collapses_pill_and_companion_to_tray_while_preserving_buttons() 
         Instant::now(),
     ));
     hud.poll().unwrap();
-    assert_eq!(hud.options.style, HudStyle::TrayOnly);
-    assert_eq!(hud.pill.as_ref().unwrap().width(), 1);
-    assert_eq!(
-        actions.next().now_or_never(),
-        Some(Some(PanelAction::SetHudStyle(HudStyle::TrayOnly)))
-    );
+    assert_eq!(actions.next().now_or_never(), Some(Some(PanelAction::Quit)));
+
+    // Trusted Review Cards never quit on double-click.
+    show(&mut hud, review_state());
+    hud.windows.inputs.push(UiInput::PillDoubleClick(
+        44,
+        22,
+        InputSource::Physical,
+        Instant::now(),
+    ));
+    hud.poll().unwrap();
+    assert!(actions.next().now_or_never().is_none());
 }
 
 #[test]
@@ -4223,13 +4233,10 @@ fn collapse_fails_closed_without_tray_or_under_active_safety_indicators() {
     let mut hud = live_on(960, 96);
     let mut actions = hud.shared.actions.stream();
 
-    // Without an active tray icon, double-click and focused Escape never hide the HUD.
+    // Without an active tray icon, focused Escape never hides the HUD.
     hud.chrome.tray = TrayAvailability::Unavailable;
     show(&mut hud, PillState::Ready);
-    hud.windows.inputs = vec![
-        UiInput::PillDoubleClick(44, 22, InputSource::Physical, Instant::now()),
-        UiInput::Escape,
-    ];
+    hud.windows.inputs.push(UiInput::Escape);
     hud.poll().unwrap();
     assert_eq!(hud.options.style, HudStyle::Pill);
     assert!(hud.pill.as_ref().unwrap().width() > 1);
@@ -4252,12 +4259,7 @@ fn collapse_fails_closed_without_tray_or_under_active_safety_indicators() {
         }),
     )
     .unwrap();
-    hud.windows.inputs.push(UiInput::PillDoubleClick(
-        44,
-        22,
-        InputSource::Physical,
-        Instant::now(),
-    ));
+    hud.windows.inputs.push(UiInput::Escape);
     hud.poll().unwrap();
     assert_eq!(hud.options.style, HudStyle::TrayOnly);
     assert_eq!(hud.pill.as_ref().unwrap().width(), 1);
@@ -4308,10 +4310,7 @@ fn collapse_fails_closed_without_tray_or_under_active_safety_indicators() {
         ),
     ] {
         hud.present_context(scene(pill), Some(ctx)).unwrap();
-        hud.windows.inputs = vec![
-            UiInput::PillDoubleClick(44, 22, InputSource::Physical, Instant::now()),
-            UiInput::Escape,
-        ];
+        hud.windows.inputs.push(UiInput::Escape);
         hud.poll().unwrap();
         assert_eq!(hud.options.style, HudStyle::Pill);
         assert!(hud.pill.as_ref().unwrap().width() > 1);
