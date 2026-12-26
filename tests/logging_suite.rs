@@ -831,8 +831,8 @@ endpoint="http://{}/PRIVATE_CANARY/v1"
     if dev {
         cmd.arg("--dev");
     }
-    let work = async {
-        let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+    let work = async |stream: tokio::net::TcpStream| {
+        let mut stream = BufReader::new(stream);
         let mut size = None;
         loop {
             let mut field = String::new();
@@ -855,9 +855,27 @@ endpoint="http://{}/PRIVATE_CANARY/v1"
         stream.write_all(response.as_bytes()).await.unwrap();
     };
     let mut process = tokio::process::Command::from(cmd);
-    let output = process.kill_on_drop(true).output();
+    let mut output = std::pin::pin!(process.kill_on_drop(true).output());
     let (out, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(output, work)
+        let stream = tokio::select! {
+            biased;
+            accepted = listener.accept() => accepted.unwrap().0,
+            exited = &mut output => {
+                // A preflight failure leaves accept pending. Keep private output out of the panic.
+                let status = exited.unwrap().status;
+                let failure = fs::read_to_string(&log).unwrap_or_default()
+                    .lines().rev()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .find(|r| r["fields"]["message"] == "command_failed")
+                    .unwrap_or_default();
+                let fields = &failure["fields"];
+                panic!(
+                    "provider child exited before connecting ({status}), stage={}, kind={}",
+                    fields["stage"], fields["kind"]
+                );
+            }
+        };
+        tokio::join!(output, work(stream))
     })
     .await
     .unwrap();
