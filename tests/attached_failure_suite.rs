@@ -314,6 +314,31 @@ locale="en"
             result.unwrap(),
             (Some(CommandOutcome::Completed), None, Some("done".into()))
         );
+        // The terminal reply can be longer than the session history entry.
+        let prefix = "a".repeat(1999);
+        let expected = format!("{prefix}🌍尾");
+        let reply = async {
+            let mut socket = request(&listener, "LONG_REPLY").await;
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
+            for chunk in [prefix.as_str(), "🌍", "尾"] {
+                let data = serde_json::json!({"choices":[{"delta":{"content":chunk}}]});
+                socket
+                    .write_all(format!("data: {data}\n\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            socket
+                .write_all(b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(other.prompt("LONG_REPLY".into()), reply);
+        let (outcome, failure, answer) = result.unwrap();
+        assert_eq!(outcome, Some(CommandOutcome::Completed));
+        assert_eq!(failure, None);
+        let answer = answer.unwrap();
+        assert_eq!(answer.chars().count(), 2001);
+        assert_eq!(answer, expected);
         let (result, ()) = tokio::join!(
             other.prompt("PRIVATE_ACTION".into()),
             http_error_after_failed_recovery(&listener, &io)

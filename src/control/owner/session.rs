@@ -16,10 +16,35 @@ pub(super) struct Turn {
     pub(super) still_requested: bool,
     pub(super) origin: ProposalOrigin,
     pub(super) answer: String,
+    terminal_answer: String,
     pub(super) deadline: Instant,
     started: Instant,
     generation_id: u64,
     steps: Vec<HistoryStep>,
+}
+
+impl Turn {
+    pub(super) fn append_terminal_text(&mut self, text: &str) {
+        append_reply(&mut self.terminal_answer, text);
+    }
+}
+
+// The IPC reply has its own bound. A truncated prefix must not look complete.
+const MAX_REPLY_BYTES: usize = 1024 * 1024;
+
+fn append_reply(reply: &mut String, text: &str) {
+    let Some(mut remaining) = MAX_REPLY_BYTES.checked_sub(reply.len()) else {
+        return; // Already marked truncated.
+    };
+    if text.len() <= remaining {
+        reply.push_str(text);
+        return;
+    }
+    while !text.is_char_boundary(remaining) {
+        remaining -= 1;
+    }
+    reply.push_str(&text[..remaining]);
+    reply.push_str("\n[DeskDive: reply truncated]");
 }
 
 pub(super) enum ErrorReport<'a> {
@@ -824,6 +849,7 @@ impl Owner {
                 deadline,
                 origin,
                 answer: String::new(),
+                terminal_answer: String::new(),
                 still_requested: false,
                 started: Instant::now(),
                 generation_id: self.status.generation_id,
@@ -903,7 +929,7 @@ impl Owner {
     pub(super) fn finish_command(&mut self) {
         self.release_voice_grant();
         let shell = self.finish_shell();
-        let turn = self.turn.take();
+        let mut turn = self.turn.take();
         self.motion.clear();
         self.authority.retire();
         if self.report.outcome == CommandOutcome::Failed
@@ -920,7 +946,7 @@ impl Owner {
         } else {
             self.report.failure = None;
         }
-        if let Some(t) = &turn {
+        if let Some(t) = &mut turn {
             if !shell
                 && !self.protected_input
                 && !matches!(
@@ -935,8 +961,8 @@ impl Owner {
                     .map(|o| o.text.clone())
                     .unwrap_or_default();
                 self.context.commit_turn(self.turn_id, &user, &t.answer);
-                if !t.answer.trim().is_empty() {
-                    self.report.text = Some(t.answer.clone());
+                if !t.terminal_answer.trim().is_empty() {
+                    self.report.text = Some(std::mem::take(&mut t.terminal_answer));
                 }
                 if self.report.outcome.is_success() && !blocked(self.status.state) {
                     self.speak_final(&t.answer);
@@ -1200,5 +1226,26 @@ fn step_disposition(
         Err(ControlError::Blocked(_)) => D::Blocked,
         Err(ControlError::Model(ModelError::Cancelled)) => D::Cancelled,
         Err(_) => D::Failed,
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::{MAX_REPLY_BYTES, append_reply};
+
+    #[test]
+    fn terminal_reply_retains_a_utf8_prefix_and_marks_overflow_once() {
+        let mut text = "a".repeat(MAX_REPLY_BYTES - 4);
+        append_reply(&mut text, "🌍");
+        assert_eq!(text.len(), MAX_REPLY_BYTES);
+        assert!(text.ends_with('🌍'));
+        append_reply(&mut text, "x");
+        append_reply(&mut text, "ignored");
+        assert!(text.ends_with("🌍\n[DeskDive: reply truncated]"));
+
+        let mut text = "a".repeat(MAX_REPLY_BYTES - 3);
+        append_reply(&mut text, "b🌍");
+        append_reply(&mut text, "c");
+        assert!(text.ends_with("b\n[DeskDive: reply truncated]"));
     }
 }

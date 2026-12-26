@@ -991,6 +991,9 @@ impl Owner {
             }
             BrainEvent::TextDelta(text) => {
                 if let Some(turn) = self.turn.as_mut().filter(|turn| turn.origin == origin) {
+                    if self.terminal.is_some() && !self.protected_input {
+                        turn.append_terminal_text(&text);
+                    }
                     turn.answer.extend(text.chars().take(
                         SessionMemory::MAX_CHARS.saturating_sub(turn.answer.chars().count()),
                     ));
