@@ -58,6 +58,12 @@ unknown_text_focus = "block"
 interrupt_on_external_input = false
 wayland_monitor = false
 wayland_restore_token = false
+# Optional openai-grounding motor settings. Match the server's coordinate units.
+# grounding_space = "normalized"  # pixel, normalized or norm1000. Omit for automatic handling.
+# grounding_format = "json"       # json, bare_pair, answer_tag or tool_call
+# vision_format = "png"           # png or jpeg
+# grounding_max_tokens = 96       # example limit, unset by default
+# grounding_refine = "off"        # off, auto or always
 # Optional voice capture timing & wake words (wake_enabled = true requires a
 # loopback speech endpoint such as local Whisper on 127.0.0.1/localhost):
 # wake_enabled = false

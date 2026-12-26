@@ -412,6 +412,27 @@ The [options reference](#options-reference) covers execution mode, review and ho
 - `wayland_input` defaults to `false`. Opt-in gate for Wayland RemoteDesktop portal input experiments; remains hardware-gated without verified Hold release and confirmation origin on the target compositor.
 - `wayland_restore_token` defaults to `false`. It permits storing only the ScreenCast selection token privately so repeated Wayland captures can reuse the chosen screen. It grants no input or approval rights.
 
+### Grounding replies and image settings
+
+For an `openai-grounding` motor, put these options in `[control]`. Set `vision_max_edge` on the **provider** if you need to change the default 1280 px limit. Pixel coordinates refer to the image delivered to the model, including any crop or resize.
+
+When `grounding_space` is unset, DeskDive requests `norm1000` and honors a unit declared in the reply. For unlabelled coordinates, it accepts older normalized replies when every value is in the range 0 to 1 and at least one is fractional. A point made up of integers such as `[1, 1]` still uses `norm1000`. Set `grounding_space = "normalized"` for a service that always uses the unit interval.
+
+| Unlabelled point | Setting omitted | `"normalized"` | `"norm1000"` |
+| --- | --- | --- | --- |
+| `[500, 500]` | Center | Rejected | Center |
+| `[0.5, 0.5]` | Center | Center | Near top left |
+| `[1, 1]` | Near top left | Bottom right | Near top left |
+
+An explicit setting fixes the scale. DeskDive rejects a reply that declares a conflicting unit.
+
+| Key under `[control]` | Default | What to choose |
+| --- | --- | --- |
+| `grounding_format` | `"json"` | Use `"bare_pair"` for `[x,y]`, `"answer_tag"` for `<answer>{"coordinate":[x,y]}</answer>`, or `"tool_call"` for a tagged coordinate in message text. These formats supply a point only. DeskDive does not execute a model-proposed tool action. |
+| `vision_format` | `"png"` | Choose `"jpeg"` to send JPEG images to the grounder. This setting does not change Brain images. |
+| `grounding_max_tokens` | Unset | A positive integer sets `max_tokens` on grounding requests. Leave room for the entire reply or the server may truncate the coordinates. |
+| `grounding_refine` | `"off"` | For a single match, `"auto"` requests a second, cropped view if the first image was resized. `"always"` also refines full-resolution matches. DeskDive returns no target if the second position is too far from the first. |
+
 ### Local `llama-server` grounders
 
 When running a local `llama-server` (`llama.cpp`) vision model behind an `openai-grounding` route, start the server with `--image-min-tokens 1024`. Without a minimum vision-token floor, small UI targets can lose patch resolution on high-DPI desktops: in Windows 11 `2560x1440` (`125%` DPI, RTX 4060 Laptop 8 GB) `deskdive bench` testing with `Qwen3-VL-4B`, adding `--image-min-tokens 1024` lowered mean localization error from `621.74 px` (`2/3` pass) to `5.69 px` (`3/3` pass). On NVIDIA GPUs, prefer CUDA builds of `llama-server` over Vulkan to avoid small-crop stalls (observed as a `9.3 s` stall under default flags). See [#342](https://github.com/lymvista/DeskDive/issues/342) for full benchmark notes.
