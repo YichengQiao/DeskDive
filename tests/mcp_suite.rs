@@ -5518,6 +5518,59 @@ fn workflow_request(steps: Value, checkpoints: Value, terminal: bool) -> Value {
 }
 
 #[tokio::test]
+async fn workflow_review_keeps_the_standalone_pipe_responsive() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let (mut writer, mut lines, task) = spawn_standalone_pipe(control.clone());
+    let workflow = workflow_request(
+        json!([
+            {"type_text":{"text":"Line 1"}},
+            {"press_key":{"chord":["Return"]}},
+            {"type_text":{"text":"Line 2"}}
+        ]),
+        json!([]),
+        true,
+    );
+    let requests = [
+        call(1, "desktop_observe", json!({})),
+        workflow,
+        call(3, "desktop_observe", json!({})),
+        call(4, "overlay_annotate", json!({"shapes":[]})),
+        call(5, "session_status", json!({})),
+        call(6, "session_status", json!({"get_result":"1"})),
+    ];
+    let mut replies = Vec::new();
+    for request in requests {
+        let id = request["id"].clone();
+        send_rpc(&mut writer, request).await;
+        let reply = recv_rpc(&mut lines).await;
+        assert_eq!(reply["id"], id);
+        replies.push(reply);
+    }
+    let review = &replies[1]["result"]["structuredContent"];
+    assert_eq!(review["status"], "reviewing");
+    assert_eq!(
+        review["review_progress"],
+        json!({"completed_steps":1,"planned_steps":2})
+    );
+    assert_blocked(&replies[2], "reviewing");
+    assert_blocked(&replies[3], "reviewing");
+    let status = &replies[4]["result"]["structuredContent"];
+    assert_eq!(status["state"], "reviewing");
+    assert_eq!(status["review_id"], review["review_id"]);
+    assert_eq!(replies[5]["result"], replies[1]["result"]);
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+
+    send_rpc(&mut writer, call(7, "session_stop", json!({}))).await;
+    assert_eq!(
+        recv_rpc(&mut lines).await["result"]["structuredContent"]["state"],
+        "terminated"
+    );
+    task.await.unwrap().unwrap();
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn workflow_review_discards_checkpoint_and_tail_and_settles_once() {
     for (mode, completed) in [
         (ExecutionMode::Standard, 2),

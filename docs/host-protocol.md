@@ -96,9 +96,17 @@ The host checks the same surface binding, display layout, source bounds, foregro
 | Canonical request | 16,384 bytes including backing slots. |
 | Deadline | Earliest of turn expiry, grant expiry and 12 seconds after acceptance. Review, waits, capture and encoding count. |
 
-Standard execution applies the active review policy. Guide refuses workflows. Dry run returns a plan with no dispatch or images. Confirm all reviews the first step, including a leading wait. Any review discards the remaining steps and images. A pending receipt may include `review_progress` with completed and planned counts. Query `session_status` with `get_result` and the same ID for settlement. Finish is unavailable while work is pending.
+Standard execution applies the active review policy. Guide refuses workflows. Dry run returns a plan with no dispatch or images. Confirm all reviews the first step, including a leading wait. Finish is unavailable while work is pending.
 
 `checkpoints` accepts up to three strictly increasing, one-based step numbers before the final step. The example requests one checkpoint after the wait and a separate final image. Checkpoints are independent of `return_observation` and appear only on first delivery. Each JPEG has a limit of 786,432 bytes and a 100 ms encoding budget. At most four images travel in a reply. If the final image is unavailable, check `observation_error` and request a fresh observation. Do not repeat an action to recover an image. A lookup cannot replay or recapture them. Only a newly captured, delivered final image can become the next implicit target. Review, protected entry, exclusion, revocation and handoff suppress image delivery.
+
+#### Waiting for local confirmation
+
+When `desktop_act` returns `status: "reviewing"`, keep the original workflow and its `request_id`. If the receipt includes `review_progress`, use `completed_steps` as the zero-based index of the step awaiting confirmation. `planned_steps` counts all unfinished steps, including that step. For example, counts of 1 and 2 mean the second of three steps needs local confirmation. Review discards the images and cancels subsequent steps. Confirming step two does not execute step three.
+
+Call `session_status` with `{}` for the session state or with `{"get_result":"42","wait_ms":500}` to poll the example workflow by its original request ID. A pending receipt with `timed_out: true` means the poll expired. The workflow deadline is unchanged.
+
+During review, `desktop_observe` and `overlay_annotate` (even with `shapes: []`) can return a JSON-RPC error with code `-32001` and `error.data.state` set to `"reviewing"`. Check the top-level `error` field before reading `result`. Keep the connection open and poll for the outcome to avoid repeating completed actions.
 
 ### Post-action options
 
