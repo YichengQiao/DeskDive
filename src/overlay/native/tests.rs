@@ -2192,6 +2192,54 @@ async fn guide_keeps_its_source_through_finish_repaint_switch_and_append() {
 }
 
 #[test]
+fn hover_clear_survives_an_append_rebased_to_the_desktop() {
+    let mut hud = live_hud();
+    let mut layer = guide_layer(AnnotationLifecycle::ClearOnHover);
+    let show = |hud: &mut Hud<TestSurfaces>, layer: &AnnotationLayer| {
+        hud.present_context(
+            scene(PillState::Ready),
+            Some(HudContext {
+                annotations: Some(Arc::new(layer.clone())),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    };
+    show(&mut hud, &layer);
+    hud.windows.pointer = Some((-270, 220));
+    hud.poll().unwrap();
+    assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
+    hud.windows.pointer = None;
+
+    // Appending from another monitor expands the reference rectangle. The old
+    // circle still targets the same desktop pixel but has a new normalized center.
+    layer.source_bounds = Rect {
+        width: 640,
+        ..SCREEN
+    };
+    layer.source_observation.as_mut().unwrap().observation_id = 18.try_into().unwrap();
+    let OverlayShape::Circle { center, .. } = &mut layer.shapes[1] else {
+        unreachable!()
+    };
+    *center = NormPoint::from_pixel(layer.source_bounds, -220, 230).unwrap();
+    let added = OverlayShape::Box {
+        bounds: Rect {
+            x: -100,
+            y: 200,
+            width: 40,
+            height: 40,
+        },
+    };
+    layer.shapes.push(added.clone());
+    show(&mut hud, &layer);
+    assert_eq!(hud.scene.as_ref().unwrap().shapes, [added]);
+    redraw(&mut hud, 144);
+    let canvas = hud.windows.canvas.as_ref().unwrap();
+    assert_eq!(canvas.pixel(30, 230).unwrap().alpha(), 0);
+    assert!(canvas.pixel(220, 220).unwrap().alpha() > 0);
+}
+
+#[test]
 fn hover_clear_requires_a_native_hit_on_the_current_layer() {
     let mut hud = live_hud();
     let mut ctx = HudContext {

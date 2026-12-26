@@ -49,6 +49,30 @@ pub struct AnnotationLayer {
     pub lifecycle: AnnotationLifecycle,
 }
 
+impl AnnotationLayer {
+    /// The Owner retains hover-cleared shapes. A cross-display append rebases
+    /// that prefix, so compare it in the incoming layer's coordinate space.
+    pub(crate) fn retains_cleared_prefix(&self, cleared: &Self) -> bool {
+        if self.owner != cleared.owner
+            || self.lifecycle != cleared.lifecycle
+            || self.topology_revision != cleared.topology_revision
+        {
+            return false;
+        }
+        let appended = self.shapes.len() > cleared.shapes.len();
+        if self.source_bounds == cleared.source_bounds {
+            return (appended || self.source_observation == cleared.source_observation)
+                && self.shapes.starts_with(&cleared.shapes);
+        }
+        if !appended {
+            return false;
+        }
+        let mut prefix = cleared.shapes.clone();
+        rebase(&mut prefix, cleared.source_bounds, self.source_bounds).is_ok()
+            && self.shapes.starts_with(&prefix)
+    }
+}
+
 pub(super) fn append(
     scene: &mut crate::overlay::Scene,
     mut changes: Vec<OverlayShape>,

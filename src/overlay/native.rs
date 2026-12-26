@@ -830,15 +830,7 @@ impl<S: Surfaces> Hud<S> {
         if let Some(layer) = &context.annotations {
             scene.apply_layer(layer);
             if let Some(cleared) = &self.cleared {
-                // The Owner may resend the same layer, or append to its prefix.
-                if cleared.owner == layer.owner
-                    && cleared.lifecycle == layer.lifecycle
-                    && cleared.topology_revision == layer.topology_revision
-                    && cleared.source_bounds == layer.source_bounds
-                    && (cleared.source_observation == layer.source_observation
-                        || scene.shapes.len() > cleared.shapes.len())
-                    && scene.shapes.starts_with(&cleared.shapes)
-                {
+                if layer.retains_cleared_prefix(cleared) {
                     scene.shapes.drain(..cleared.shapes.len());
                 } else {
                     self.cleared = None;
