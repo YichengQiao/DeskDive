@@ -205,6 +205,8 @@ struct Playing {
 }
 
 pub(super) struct Dialogue {
+    pub(super) opening: Arc<AtomicU64>,
+    opening_frame: Option<(u64, u64)>,
     pub(super) projection: tokio::sync::watch::Sender<ExchangeSnapshot>,
     playing: Option<Playing>,
     pub(super) frames: TransmittedObservations,
@@ -560,6 +562,15 @@ impl Dialogue {
 
     pub(super) fn connected(&self) -> bool {
         !self.eof && !self.input.is_closed()
+    }
+
+    pub(super) fn opening_active(&self, id: u64, revision: u64) -> bool {
+        self.opening_frame == Some((id, revision))
+            && self.opening.load(Ordering::Acquire) == id
+            && self.epoch.is_some()
+            && self.connected()
+            && !self.dormant
+            && self.finishing == 0
     }
 
     pub(super) fn can_point(&self, observation_id: u64, revision: u64) -> bool {

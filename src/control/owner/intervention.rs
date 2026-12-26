@@ -218,7 +218,7 @@ impl Owner {
         }
     }
 
-    fn cue(&mut self, cue: PointingCue) {
+    pub(super) fn cue(&mut self, cue: PointingCue) {
         if let Some(brain) = &mut self.dialogue
             && let Some(epoch) = brain.epoch
             && let Some(frame) = &self.last
@@ -284,7 +284,57 @@ impl Owner {
         Ok(())
     }
 
+    // A decorated receipt may activate a cue, but is never clean evidence.
+    pub(super) async fn accept_opening_point(&mut self, id: u64) {
+        let point = self
+            .last
+            .as_ref()
+            .filter(|f| f.observation_id == id)
+            .and_then(|f| f.pointer)
+            .map(|p| p.point);
+        if self.f8_down
+            && self.status.state == Running
+            && self.job.is_none()
+            && self.pending.is_none()
+            && self.monitor == MonitorState::Healthy
+            && self.overlay.active_trusted().is_none()
+            && self.intervention_available()
+            && self
+                .dialogue
+                .as_ref()
+                .is_some_and(|d| d.opening_active(id, self.status.scene_revision))
+            && point.is_some()
+        {
+            self.input_use = InputUse::Pointing(PointingCue {
+                observation_id: id,
+                point,
+            });
+            match self.paint_pointing().await {
+                Ok(()) => return,
+                Err(error) => {
+                    self.report_error(error);
+                    self.retire_pointing();
+                    let _ = self.paint_pointing().await;
+                    return;
+                }
+            }
+        }
+        self.cancel_opening_point();
+        self.cue(PointingCue {
+            observation_id: id,
+            point: None,
+        });
+    }
+
+    pub(super) fn cancel_opening_point(&mut self) {
+        self.f8_armed = false;
+        if let Some(brain) = &self.dialogue {
+            brain.opening.store(0, Ordering::Release);
+        }
+    }
+
     pub(super) fn retire_pointing(&mut self) {
+        self.cancel_opening_point();
         self.hint_repaint = None;
         self.remote.hint = None;
         if let InputUse::Pointing(cue) = self.input_use {
@@ -316,6 +366,16 @@ impl Owner {
                     return true;
                 }
                 self.f8_down = true;
+                self.f8_armed = matches!(self.status.state, Ready | Listening)
+                    && self.monitor == MonitorState::Healthy
+                    && self.input_use == InputUse::Free
+                    && self.pending.is_none()
+                    && self.overlay.active_trusted().is_none()
+                    && !self.active_automated_control(event.at);
+                if self.f8_armed {
+                    // Never resolve the hold against a previous turn's capture.
+                    return true;
+                }
                 if self.remote.hint.is_some() {
                     if self.last.as_ref().and_then(|f| f.pointer).is_none() {
                         self.retire_pointing();
@@ -326,7 +386,10 @@ impl Owner {
                     self.input_use = InputUse::Free;
                 }
             }
-            Some(F8Edge::Up) => self.f8_down = false,
+            Some(F8Edge::Up) => {
+                self.f8_down = false;
+                self.cancel_opening_point();
+            }
             None if self.remote.hint.is_some() => return false,
             None => {}
         }
@@ -384,10 +447,11 @@ impl Owner {
             || self.monitor != MonitorState::Healthy
             || !self.intervention_available()
             || !self.models.brain.supports_pointing()
-            || !self
-                .dialogue
-                .as_ref()
-                .is_some_and(|d| d.can_point(frame.observation_id, self.status.scene_revision))
+            || !self.dialogue.as_ref().is_some_and(|d| {
+                d.can_point(frame.observation_id, self.status.scene_revision)
+                    || (matches!(self.input_use, InputUse::Pointing(_))
+                        && d.opening_active(frame.observation_id, self.status.scene_revision))
+            })
         {
             self.retire_pointing();
             return false;

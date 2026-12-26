@@ -222,6 +222,7 @@ impl Owner {
         self.review_ctrl = false;
         self.revoke_connections(true);
         self.motion.clear();
+        self.cancel_opening_point();
         self.status.state = Reviewing;
         self.status.review_id = Some(review_id);
         let original_bounds = if reply.local() {

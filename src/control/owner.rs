@@ -376,6 +376,7 @@ pub(super) struct Owner {
     input_use: InputUse,
     hint_repaint: Option<BoxFuture<'static, Result<(), OverlayError>>>,
     f8_down: bool,
+    f8_armed: bool,
     review_ctrl: bool,
     status: ControlStatus,
     events: broadcast::Sender<SessionEvent>,
@@ -579,6 +580,7 @@ impl Owner {
             input_use: InputUse::Free,
             hint_repaint: None,
             f8_down: false,
+            f8_armed: false,
             review_ctrl: false,
             events,
             status: ControlStatus {
@@ -670,6 +672,8 @@ impl Owner {
 
     fn set_monitor(&mut self, state: MonitorState) {
         self.motion.clear();
+        self.cancel_opening_point();
+        self.f8_down = false;
         self.monitor = state;
     }
 
@@ -2463,6 +2467,7 @@ impl Owner {
                 self.holding = Some(a.clone());
                 self.release_retry_finished = false;
             }
+            self.cancel_opening_point();
             self.input_use = InputUse::Actuating;
         }
         if let Some(changes) = canvas::changes(&update) {

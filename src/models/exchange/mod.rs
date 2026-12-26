@@ -101,6 +101,9 @@ pub struct ExchangeSnapshot {
 
 #[derive(Clone)]
 pub struct ExchangeContext {
+    // Only the Owner can authorize a marked first frame. A release can
+    // revoke it even while the transport is connecting or encoding.
+    opening: Arc<std::sync::atomic::AtomicU64>,
     state: watch::Receiver<ExchangeSnapshot>,
     position: Arc<dyn Fn() -> Option<crate::audio::PlaybackPosition> + Send + Sync>,
 }
@@ -125,7 +128,21 @@ impl ExchangeContext {
         (self.position)()
     }
 
+    pub(super) fn opening_id(&self) -> u64 {
+        self.opening.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     pub(crate) fn open<T>(
+        initial: ExchangeSnapshot,
+        position: impl Fn() -> Option<crate::audio::PlaybackPosition> + Send + Sync + 'static,
+        open: impl FnOnce() -> T,
+    ) -> (watch::Sender<ExchangeSnapshot>, T) {
+        Self::open_with_pointing(Default::default(), initial, position, open)
+    }
+
+    pub(crate) fn open_with_pointing<T>(
+        opening: Arc<std::sync::atomic::AtomicU64>,
         initial: ExchangeSnapshot,
         position: impl Fn() -> Option<crate::audio::PlaybackPosition> + Send + Sync + 'static,
         open: impl FnOnce() -> T,
@@ -135,6 +152,7 @@ impl ExchangeContext {
             tx,
             OPENING.sync_scope(
                 Self {
+                    opening,
                     state,
                     position: Arc::new(position),
                 },

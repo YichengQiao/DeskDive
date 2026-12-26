@@ -3111,10 +3111,9 @@ async fn dormant_socket_has_no_turn_timeout_and_graceful_close_allows_next_comma
     handle.stop().await.unwrap();
 }
 
-// Diagnostic for #160. Collect both turns before failing so a new connection
+// Collect both turns before failing so a new connection
 // cannot accidentally mask the retained-session case.
 #[tokio::test]
-#[ignore = "reproduce #160 on an unfixed Live session with --ignored --nocapture"]
 async fn trace_preheld_voice_on_fresh_and_retained_live() {
     use std::sync::atomic::Ordering;
     let mut violations = Vec::new();
@@ -3243,6 +3242,23 @@ async fn trace_preheld_voice_on_fresh_and_retained_live() {
                 );
                 if order != ["marked", "audio"] {
                     violations.push((turn, order.clone()));
+                } else {
+                    // The initial cue can move without a clean upload or recapture.
+                    let captures = io.captures.load(Ordering::Relaxed);
+                    let dx = if turn == 1 { 319.5 } else { -319.5 };
+                    io.physical(InputKind::Motion { dx, dy: 0. });
+                    let moved = decode(&receive(ws).await);
+                    assert!(moved.get_pixel(63 - x, 24)[0] > 120);
+                    assert!(moved.get_pixel(x, 24)[0] < 80);
+                    assert_eq!(io.captures.load(Ordering::Relaxed), captures);
+                    assert_eq!(owner.status().await.unwrap().state, SessionState::Running);
+                    let more = vec![1234_i16; 160];
+                    mic.unbounded_send(more.clone()).unwrap();
+                    let audio = receive(ws).await;
+                    let bytes = STANDARD
+                        .decode(audio["realtimeInput"]["audio"]["data"].as_str().unwrap())
+                        .unwrap();
+                    assert_eq!(bytes, 1234_i16.to_le_bytes().repeat(more.len()));
                 }
                 io.physical(f8(false));
             }
@@ -3251,9 +3267,15 @@ async fn trace_preheld_voice_on_fresh_and_retained_live() {
             } else if mode == "released" {
                 assert!(order.contains(&"clean"));
             }
-            if marked {
-                assert!(decode(&receive(ws).await).get_pixel(x, 24)[0] < 80);
-            }
+            let restored = if marked {
+                let clean = receive(ws).await;
+                let pic = decode(&clean);
+                assert!(pic.get_pixel(x, 24)[0] < 80 && pic.get_pixel(63 - x, 24)[0] < 80);
+                assert!(pic.get_pixel(2, 2)[1].abs_diff(green) < 8);
+                Some(clean)
+            } else {
+                None
+            };
             assert!(
                 timeout(Duration::from_millis(100), receive(ws))
                     .await
@@ -3262,7 +3284,11 @@ async fn trace_preheld_voice_on_fresh_and_retained_live() {
             io.physical(f8(true));
             assert!(decode(&receive(ws).await).get_pixel(x, 24)[0] > 120);
             io.physical(f8(false));
-            assert!(decode(&receive(ws).await).get_pixel(x, 24)[0] < 80);
+            let clean = receive(ws).await;
+            assert!(decode(&clean).get_pixel(x, 24)[0] < 80);
+            if let Some(restored) = restored {
+                assert_eq!(restored, clean);
+            }
             eprintln!(
                 "ORDER mode={mode} turn={turn} green={green} x={x} order={} idle_captures=0 active_mark=true",
                 order.join(",")

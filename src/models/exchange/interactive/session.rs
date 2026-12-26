@@ -151,7 +151,16 @@ impl Session {
         }
     }
 
+    pub(super) fn accepts_input(&self) -> bool {
+        self.opening_id.is_none()
+            || (self.encoding.is_empty() && self.latest.is_none())
+            || self.buffered_mic.len() < 16_000
+    }
+
     fn pointing_source(&self) -> Option<&CleanSource> {
+        if let Some((screen, _)) = &self.opening_screen {
+            return Some(&screen.source);
+        }
         self.baseline
             .as_ref()
             .filter(|b| b.pointable)
@@ -159,6 +168,7 @@ impl Session {
     }
 
     fn retire_pointing(&mut self) {
+        self.opening_screen = None;
         if let Some(base) = &mut self.baseline {
             base.pointable = false;
         }
@@ -216,6 +226,31 @@ impl Session {
             }
             other => other?,
         };
+        // Recheck after encoding. A release during setup or JPEG work
+        // leaves the normal clean frame and its original receipt intact.
+        let initial_mark = matches!(
+            &view,
+            View::Screen {
+                opening_mark: Some(_),
+                ..
+            }
+        ) && self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.opening_id() == id);
+        let view = match view {
+            View::Screen {
+                screen,
+                jpeg,
+                opening_mark: Some(data),
+                ..
+            } if initial_mark => {
+                self.opening_screen = Some((screen, jpeg));
+                View::Mark(data)
+            }
+            other => other,
+        };
+        let mark = matches!(view, View::Mark(_));
         let (kind, jpeg, unchanged) = match &view {
             View::Mark(data) => (FrameView::Decorated, data, None),
             View::Clear(data) => (FrameView::CleanPostPointing, data.as_ref(), None),
@@ -237,12 +272,17 @@ impl Session {
             if mark {
                 // Even a partially flushed mark may reach the peer during
                 // cancellation. Keep its replacement ready before polling reads.
-                let base = self.baseline.as_ref().ok_or_else(invalid_response)?;
+                let clean = self
+                    .opening_screen
+                    .as_ref()
+                    .map(|(_, jpeg)| jpeg)
+                    .or_else(|| self.baseline.as_ref().map(|base| &base.jpeg))
+                    .ok_or_else(invalid_response)?;
                 self.marked_source = Some(Replacement {
                     id,
                     revision,
                     exchange,
-                    jpeg: base.jpeg.clone(),
+                    jpeg: clean.clone(),
                 });
             }
             if !self
@@ -259,7 +299,11 @@ impl Session {
             return Ok(());
         }
         if mark {
-            return self.delivered(destination, delivery, None).await;
+            self.delivered(destination, delivery, None).await?;
+            if initial_mark {
+                self.pacer.feedback(FrameAck::Delivered(offered));
+            }
+            return Ok(());
         }
         let Some(ack) = delivery.inference_ack(exchange, offered, previous) else {
             return Ok(());
@@ -274,7 +318,15 @@ impl Session {
             return Ok(());
         }
         self.marked_source = None;
-        if let View::Screen { screen, jpeg, .. } = view {
+        if clear && let Some((screen, jpeg)) = self.opening_screen.take() {
+            self.baseline = Some(Baseline {
+                screen: *screen,
+                delivery,
+                jpeg,
+                pointable: true,
+            });
+        } else if let View::Screen { screen, jpeg, .. } = view {
+            self.opening_screen = None;
             // A fresh ID may point at the same pixels. Keep the actual
             // upload receipt as the sole base for subsequent aliases.
             let uploaded = if unchanged.is_some() {
@@ -352,6 +404,7 @@ impl Session {
 
     pub(super) fn quiet(&self) -> bool {
         !self.awaiting_turn
+            && self.opening_id.is_none()
             && self.visual.is_none()
             && !self.audio_pending
             && self.pending_interrupted.is_empty()
@@ -477,6 +530,10 @@ impl Session {
                 })
                 .map(|base| (base.jpeg.clone(), base.delivery.frame));
             let marked = self.marked_source.is_some();
+            let opening = (self.opening_id == Some(observation.observation_id))
+                .then_some(observation.pointer)
+                .flatten()
+                .map(|p| p.point);
             self.encoding.push(
                 async move {
                     let data = match cached {
@@ -490,6 +547,17 @@ impl Session {
                         .and_then(Baseline::cache_jpeg)
                         .map(|jpeg| (jpeg, None)),
                     };
+                    let opening_mark = if let Some(point) = opening {
+                        BrainVisual {
+                            source: &observation,
+                            scene_revision: revision,
+                        }
+                        .realtime_jpeg(image_limit, Some(point))
+                        .await
+                        .ok()
+                    } else {
+                        None
+                    };
                     EncodedFrame {
                         exchange,
                         offered,
@@ -497,6 +565,7 @@ impl Session {
                         revision,
                         view: data.map(|(jpeg, unchanged)| View::Screen {
                             screen: Box::new(screen),
+                            opening_mark,
                             jpeg,
                             unchanged,
                         }),
@@ -633,6 +702,9 @@ impl Session {
         events: &Events<BrainEvent>,
     ) -> Result<(), ModelError> {
         self.baseline = None;
+        self.opening_screen = None;
+        self.opening_id = None;
+        self.buffered_mic.clear();
         self.done_while_pending = false;
         self.awaiting_turn = false;
         if self.owner.is_some()
@@ -747,7 +819,32 @@ impl Session {
                 self.text_input = true;
             }
             BrainInput::Audio(pcm) => {
-                if !self.capabilities.audio_input || pcm.is_empty() || !self.echo.microphone(&pcm) {
+                if !self.capabilities.audio_input || pcm.is_empty() {
+                    return Ok(());
+                }
+                // Owner queues each voice onset immediately before its capture.
+                // Wait only on protocols that support an image before any PCM.
+                if self.opening_id.is_none()
+                    && self.baseline.is_none()
+                    && self.marked_source.is_none()
+                    && !self.awaiting_turn
+                    && self.capabilities.image_ready(false, false)
+                    && let Some(id) = self
+                        .owner
+                        .as_ref()
+                        .map(ExchangeContext::opening_id)
+                        .filter(|id| *id != 0)
+                {
+                    self.opening_id = Some(id);
+                }
+                if self.opening_id.is_some() {
+                    self.bind_response();
+                    if self.eligible() {
+                        self.buffered_mic.extend(pcm);
+                    }
+                    return Ok(());
+                }
+                if !self.echo.microphone(&pcm) {
                     return Ok(());
                 }
                 self.bind_response();
@@ -1312,6 +1409,9 @@ impl Session {
         self.visual = None;
         self.pacer.cancel();
         self.baseline = None;
+        self.opening_screen = None;
+        self.opening_id = None;
+        self.buffered_mic.clear();
         self.encoding.clear();
         self.pointing.clear();
         self.latest = None;

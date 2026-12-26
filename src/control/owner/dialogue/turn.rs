@@ -378,7 +378,25 @@ impl Owner {
         } else {
             self.dialogue = Some(self.open_brain());
         }
+        let opening = (std::mem::take(&mut self.f8_armed)
+            && self.f8_down
+            && matches!(prompt, BrainInput::Audio(_))
+            && self.input_use == InputUse::Free
+            && self.status.state == Running
+            && self.monitor == MonitorState::Healthy
+            && self.intervention_available()
+            && self.pending.is_none()
+            && self.overlay.active_trusted().is_none()
+            && self.models.brain.supports_pointing())
+        .then_some(self.last.as_ref())
+        .flatten()
+        .filter(|frame| frame.pointer.is_some())
+        .map(|frame| (frame.observation_id, self.status.scene_revision));
         let brain = self.dialogue.as_mut().unwrap();
+        brain.opening_frame = opening;
+        brain
+            .opening
+            .store(opening.map_or(0, |v| v.0), Ordering::Release);
         let exchange = brain.exchange;
         brain.enqueue(prompt, self.last.as_ref(), self.status.scene_revision);
         self.emit(SessionFact::ExchangeBound {
@@ -436,7 +454,9 @@ impl Owner {
             playback: None,
             tool: None,
         };
-        let (projection, events) = ExchangeContext::open(
+        let opening = Arc::new(AtomicU64::new(0));
+        let (projection, events) = ExchangeContext::open_with_pointing(
+            opening.clone(),
             snapshot,
             move || audio.as_ref()?.playback_position(),
             || {
@@ -446,6 +466,8 @@ impl Owner {
             },
         );
         Dialogue {
+            opening,
+            opening_frame: None,
             projection,
             still_enabled,
             playing: None,
@@ -738,6 +760,17 @@ impl Owner {
                     })
                 {
                     return;
+                }
+                let id = delivery.source.observation_id.get();
+                if brain.opening_frame == Some((id, self.status.scene_revision)) {
+                    if delivery.view == crate::models::FrameView::Decorated {
+                        if self.input_use == InputUse::Free {
+                            self.accept_opening_point(id).await;
+                        }
+                        return;
+                    }
+                    brain.opening.store(0, Ordering::Release);
+                    brain.opening_frame = None;
                 }
                 let Some(ack) =
                     delivery.inference_ack(brain.exchange, delivery.frame, brain.baseline)

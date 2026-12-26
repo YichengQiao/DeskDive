@@ -370,6 +370,7 @@ enum View {
         screen: Box<Screen>,
         jpeg: Arc<String>,
         unchanged: Option<FrameSequence>,
+        opening_mark: Option<String>,
     },
     Mark(String),
     Clear(Arc<String>),
@@ -848,6 +849,7 @@ impl Live {
                         ready_frame = None;
                     }
                     if open
+                        && session.accepts_input()
                         && let Some(item) = tokio::task::unconstrained(input.next()).now_or_never()
                     {
                         session
@@ -892,6 +894,7 @@ impl Live {
                     session
                         .publish(&ctx, &destination, &mut connection, &mut input, frame)
                         .await?;
+                    session.opening_id = None;
                     if !session.buffered_mic.is_empty() {
                         let audio = std::mem::take(&mut session.buffered_mic);
                         session
@@ -1084,7 +1087,7 @@ impl Live {
                         Some(false) => {}
                     }
                 }
-                item = input.next(), if open => {
+                item = input.next(), if open && session.accepts_input() => {
                     session
                         .handle_input(
                             &ctx,
@@ -1188,6 +1191,10 @@ struct Session {
     audio: bool,
     audio_pending: bool,
     buffered_mic: Pcm,
+    opening_id: Option<u64>,
+    // The clean copy has not been sent yet. Keep it separate from the
+    // acknowledged baseline until release really uploads it.
+    opening_screen: Option<(Box<Screen>, Arc<String>)>,
     text_input: bool,
     encoding: FuturesUnordered<BoxFuture<'static, EncodedFrame>>,
     awaiting_turn: bool,
