@@ -1092,3 +1092,37 @@ async fn preheld_voice_preserves_audio_prerequisite_and_the_clean_receipt() {
         if delivery.view==FrameView::Clean && delivery.source.observation_id.get()==2)
     );
 }
+
+#[tokio::test]
+async fn preheld_voice_splits_coalesced_pcm_without_reordering_samples() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let opening = Arc::new(std::sync::atomic::AtomicU64::new(2));
+    let mut client = Client::with_opening("gemini-live", opening).await;
+    // Capture may deliver more than one second in a single callback.
+    let samples = (0..30_400_i16).collect::<Vec<_>>();
+    let expected = samples
+        .iter()
+        .flat_map(|s| s.to_le_bytes())
+        .collect::<Vec<_>>();
+    client
+        .input
+        .unbounded_send(BrainInput::Audio(samples))
+        .unwrap();
+    client.offer(opening_page());
+    assert!(read(&mut client.ws).await["realtimeInput"]["video"].is_object());
+    let mut got = Vec::new();
+    while got.len() < expected.len() {
+        let packet = read(&mut client.ws).await;
+        let data = STANDARD
+            .decode(packet["realtimeInput"]["audio"]["data"].as_str().unwrap())
+            .unwrap();
+        assert!(!data.is_empty() && data.len() % 2 == 0);
+        assert!(
+            data.len() <= 32_000,
+            "{} samples in one packet",
+            data.len() / 2
+        );
+        got.extend(data);
+    }
+    assert!(got == expected);
+}

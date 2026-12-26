@@ -849,7 +849,7 @@ impl Live {
                         ready_frame = None;
                     }
                     if open
-                        && session.accepts_input()
+                        && session.accepts_input(ready_frame.is_some())
                         && let Some(item) = tokio::task::unconstrained(input.next()).now_or_never()
                     {
                         session
@@ -894,13 +894,7 @@ impl Live {
                     session
                         .publish(&ctx, &destination, &mut connection, &mut input, frame)
                         .await?;
-                    session.opening_id = None;
-                    if !session.buffered_mic.is_empty() {
-                        let audio = std::mem::take(&mut session.buffered_mic);
-                        session
-                            .send_admitted_audio(&ctx, &mut connection, audio)
-                            .await?;
-                    }
+                    session.flush_microphone(&ctx, &mut connection).await?;
                 }
             }
 
@@ -1087,7 +1081,7 @@ impl Live {
                         Some(false) => {}
                     }
                 }
-                item = input.next(), if open && session.accepts_input() => {
+                item = input.next(), if open && session.accepts_input(false) => {
                     session
                         .handle_input(
                             &ctx,

@@ -1,5 +1,9 @@
 use super::*;
 
+// One second of 16 kHz mono PCM. An upstream callback can already contain
+// more than this, so bound both the read-ahead and the flushed packets.
+const MIC_BATCH_SAMPLES: usize = 16_000;
+
 impl Session {
     pub(super) async fn start(
         &mut self,
@@ -142,7 +146,7 @@ impl Session {
                 },
                 // Keep capture moving for up to one second of 16 kHz audio.
                 // Leave non-audio commands in FIFO order for the main loop.
-                Some(BrainInput::Audio(_)) = Pin::new(&mut *input).peek(), if self.buffered_mic.len() < 16_000 => {
+                Some(BrainInput::Audio(_)) = Pin::new(&mut *input).peek(), if self.buffered_mic.len() < MIC_BATCH_SAMPLES => {
                     if let Some(BrainInput::Audio(pcm)) = input.next().await
                         && self.admit_microphone(&pcm)
                     {
@@ -153,10 +157,31 @@ impl Session {
         }
     }
 
-    pub(super) fn accepts_input(&self) -> bool {
+    pub(super) fn accepts_input(&self, frame_ready: bool) -> bool {
         self.opening_id.is_none()
-            || (self.encoding.is_empty() && self.latest.is_none())
-            || self.buffered_mic.len() < 16_000
+            || self.buffered_mic.len() < MIC_BATCH_SAMPLES
+            // The first observation follows the onset, even for a long onset.
+            || (!frame_ready && self.encoding.is_empty() && self.latest.is_none())
+    }
+
+    pub(super) async fn flush_microphone(
+        &mut self,
+        ctx: &Ctx,
+        connection: &mut Connection,
+    ) -> Result<(), ModelError> {
+        self.opening_id = None;
+        let audio = std::mem::take(&mut self.buffered_mic);
+        if audio.is_empty() {
+            return Ok(());
+        }
+        if audio.len() <= MIC_BATCH_SAMPLES {
+            return self.send_admitted_audio(ctx, connection, audio).await;
+        }
+        for chunk in audio.chunks(MIC_BATCH_SAMPLES) {
+            self.send_admitted_audio(ctx, connection, chunk.to_vec())
+                .await?;
+        }
+        Ok(())
     }
 
     fn pointing_source(&self) -> Option<&CleanSource> {
@@ -594,6 +619,10 @@ impl Session {
         loop {
             let mut drained = false;
             for _ in 0..MAX_COALESCED_OBSERVATIONS {
+                if !self.accepts_input(false) {
+                    drained = true;
+                    break;
+                }
                 match tokio::task::unconstrained(input.next()).now_or_never() {
                     None => {
                         drained = true;
@@ -758,7 +787,7 @@ impl Session {
         self.capabilities.audio_input && !pcm.is_empty() && self.echo.microphone(pcm)
     }
 
-    pub(super) async fn send_admitted_audio(
+    async fn send_admitted_audio(
         &mut self,
         ctx: &Ctx,
         connection: &mut Connection,
