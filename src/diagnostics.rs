@@ -207,9 +207,18 @@ pub enum ProbeFailure {
     WebSocketStatus(u16),
 }
 
+pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
+    probe_inner(url, false).await
+}
+
+/// Public reachability check, including Ollama's catalog under a gateway prefix.
+pub async fn probe_ollama(url: &Url) -> Result<(), ProbeFailure> {
+    probe_inner(url, true).await
+}
+
 // Resolve once and pin a single address. Neither redirects nor the HTTP client's
 // protocol retries may turn a failed attempt into a successful diagnostic.
-pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
+async fn probe_inner(url: &Url, ollama: bool) -> Result<(), ProbeFailure> {
     use ProbeFailure::*;
     use tokio::net::{TcpStream, lookup_host};
     use tokio_tungstenite::tungstenite::Error as WsError;
@@ -273,9 +282,23 @@ pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
     {
         return Ok(());
     }
+    let mut failure = Status(status.as_u16());
     // Holo and VLX expose POST-only inference routes. Check liveness
     // without submitting a synthetic inference or resending credentials.
     if matches!(status.as_u16(), 404 | 405) {
+        if ollama {
+            let tags = models_url(url, Some("ollama"));
+            // A public health page cannot establish access to a protected catalog.
+            match client.get(tags).send().await {
+                Ok(response) => match response.status().as_u16() {
+                    200..=299 => return Ok(()),
+                    code @ (401 | 403) => return Err(Status(code)),
+                    404 | 405 => {}
+                    code => failure = Status(code),
+                },
+                Err(_) => failure = Http,
+            }
+        }
         let sibling = (url.path() != "/").then(|| models_url(url, None));
         let mut health = url.clone();
         health.set_path("/healthz");
@@ -296,7 +319,7 @@ pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
             }
         }
     }
-    Err(Status(status.as_u16()))
+    Err(failure)
 }
 
 fn http_failure(url: &Url, error: reqwest::Error) -> ProbeFailure {

@@ -1698,6 +1698,79 @@ async fn public_probes_recognize_post_only_routes_and_healthz_without_inference(
 }
 
 #[tokio::test]
+async fn ollama_probes_fall_back_to_tags_under_the_proxy_prefix() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("fixture.toml");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    for (path, args) in [
+        ("/proxy/api/", &["provider", "test", "local"][..]),
+        ("/proxy/api/chat", &["doctor"][..]),
+    ] {
+        let config = format!(
+            r#"
+            version = 1
+            [routing]
+            brain = "local"
+            [providers.local]
+            kind = "ollama"
+            model = "fixture"
+            endpoint = "{origin}{path}"
+            [control]
+            monitor_id = "missing"
+        "#
+        );
+        fs::write(&file, config).unwrap();
+        let serve = async {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            for (target, status) in [(path, "404 Not Found"), ("/proxy/api/tags", "200 OK")] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = String::new();
+                let mut input = BufReader::new(&mut socket);
+                while !request.ends_with("\r\n\r\n") {
+                    assert_ne!(input.read_line(&mut request).await.unwrap(), 0);
+                }
+                assert!(request.starts_with(&format!("GET {target} ")), "{request}");
+                assert!(!request.to_ascii_lowercase().contains("authorization:"));
+                let reply =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        };
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_deskdive"));
+        cmd.args(["--json", "--config"])
+            .arg(&file)
+            .args(args)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DESKDIVE_DOCTOR_ALL_ROUTES")
+            .kill_on_drop(true);
+        let (res, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(cmd.output(), serve)
+        })
+        .await
+        .unwrap();
+        let res = res.unwrap();
+        assert!(res.status.success(), "{res:?}");
+        let report: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        if args[0] == "doctor" {
+            assert!(
+                report["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["name"] == origin && c["ok"] == true),
+                "{report}"
+            );
+        } else {
+            assert_eq!(report["status"], "ok", "{report}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn public_probes_fall_back_to_sibling_models_without_inference() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!(
