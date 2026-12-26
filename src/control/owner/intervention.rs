@@ -68,7 +68,7 @@ impl MotionWindow {
         &mut self,
         released_at: Instant,
         deadband_px: f64,
-    ) -> Option<InputSource> {
+    ) -> Option<(InputSource, Instant)> {
         let review = std::mem::take(&mut self.review);
         self.clear();
         self.released_at = Some(released_at);
@@ -76,11 +76,12 @@ impl MotionWindow {
         if let Some((at, source)) = review.overflow
             && at > released_at
         {
-            return Some(source);
+            return Some((source, at));
         }
         review.events.into_iter().find_map(|event| {
             let source = event.source;
-            self.exceeds(event, deadband_px).then_some(source)
+            let at = event.at;
+            self.exceeds(event, deadband_px).then_some((source, at))
         })
     }
 
@@ -155,6 +156,7 @@ impl Owner {
     // in flight has no trustworthy count until its driver settles.
     pub(super) fn begin_takeover(
         &mut self,
+        started: Instant,
         source: InputSource,
         input_class: &'static str,
         active_control: bool,
@@ -175,7 +177,7 @@ impl Owner {
             self.held.known_count()
         };
         self.takeover = Some(Takeover {
-            started: Instant::now(),
+            started,
             epoch: self.authority.epoch(),
             source,
             input_class,
@@ -196,7 +198,9 @@ impl Owner {
         if self.protected_input {
             return;
         }
-        let release_elapsed_us = t.started.elapsed().as_micros();
+        let release_elapsed_us = Instant::now()
+            .saturating_duration_since(t.started)
+            .as_micros();
         use crate::desktop::InterventionSource;
         let backend = match self.desktop.capabilities().intervention.map(|i| i.source) {
             Some(InterventionSource::Evdev) => "evdev",
@@ -513,6 +517,7 @@ impl Owner {
             InputKind::Scroll { .. } => "scroll",
             InputKind::Key { .. } => "keyboard",
         };
+        let event_at = event.at;
         let takeover = match event.kind {
             _ if event.is_interrupting_escape(self.config.interrupt_on_external_input) => {
                 if self
@@ -522,13 +527,13 @@ impl Owner {
                     .is_some_and(|gap| gap <= DOUBLE_ESCAPE_WINDOW)
                 {
                     self.last_escape = None;
-                    self.begin_takeover(source, input_class, running);
+                    self.begin_takeover(event_at, source, input_class, running);
                     let _ = self.interrupt(Terminated).await;
                     return;
                 }
                 self.last_escape = Some(event);
                 if !matches!(self.status.state, Paused | Terminated) {
-                    self.begin_takeover(source, input_class, running);
+                    self.begin_takeover(event_at, source, input_class, running);
                     let _ = self.pause_for(cause).await;
                 }
                 return;
@@ -595,7 +600,7 @@ impl Owner {
             && !self.shell.running()
             && self.config.execution_mode != ExecutionMode::Guide;
         if takeover && (running || key_takeover || self.status.state == Reviewing) {
-            self.begin_takeover(source, input_class, running);
+            self.begin_takeover(event_at, source, input_class, running);
             let _ = self.pause_for(cause).await;
         }
     }
