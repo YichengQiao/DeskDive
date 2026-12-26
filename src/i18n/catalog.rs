@@ -4610,7 +4610,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
         ],
         ShellLocalBrain => [
             "Local brain",
-            "本地大脑",
+            "本地模型",
             "ローカル頭脳",
             "로컬 브레인",
             "Cerebro local",
@@ -4620,7 +4620,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
         ],
         ShellAgentShell => [
             "Agent shell",
-            "代理壳",
+            "智能助手",
             "エージェントシェル",
             "에이전트 셸",
             "Shell de agente",

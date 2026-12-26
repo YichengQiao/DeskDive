@@ -2674,28 +2674,31 @@ fn posture_and_handoff_survive_transient_notices_and_preserve_stop() {
     hud.options.locale = Locale::En;
     let mut context = HudContext::default();
     let mut review = ReviewStatus {
-        review_policy: ReviewPolicy::Unattended,
-        app_scope: AppScope::Unrestricted,
-        require_verified_non_protected_entry: false,
+        review_policy: ReviewPolicy::Standard,
+        app_scope: AppScope::Denylist,
+        require_verified_non_protected_entry: true,
         local_resume_required: false,
         handoff_ready: None,
     };
+    // Normal safe Standard posture (even with denylist/allowlist and strict entry)
+    // stays clean and compact on the floating pill without technical jargon rows.
+    for scope in [
+        AppScope::Unrestricted,
+        AppScope::Denylist,
+        AppScope::Allowlist,
+        AppScope::AllowlistAndDenylist,
+    ] {
+        review.app_scope = scope;
+        context.review = Some(review);
+        hud.present_context(scene(PillState::Listening), Some(context.clone()))
+            .unwrap();
+        let layout = hud.layout.as_ref().unwrap();
+        assert!(layout.review.is_none());
+        assert_eq!(layout.bounds.height, 44);
+    }
+    // Relaxed / unattended safety postures still display clear warnings on the pill.
+    review.require_verified_non_protected_entry = false;
     for (tier, scope, key) in [
-        (
-            ReviewPolicy::Standard,
-            AppScope::Denylist,
-            MsgKey::ReviewPolicyStandard,
-        ),
-        (
-            ReviewPolicy::Standard,
-            AppScope::Allowlist,
-            MsgKey::ReviewPolicyStandard,
-        ),
-        (
-            ReviewPolicy::Standard,
-            AppScope::AllowlistAndDenylist,
-            MsgKey::ReviewPolicyStandard,
-        ),
         (
             ReviewPolicy::Reduced,
             AppScope::Unrestricted,
@@ -2739,28 +2742,9 @@ fn posture_and_handoff_survive_transient_notices_and_preserve_stop() {
         }
     }
     review.review_policy = ReviewPolicy::Standard;
+    review.app_scope = AppScope::Denylist;
+    review.require_verified_non_protected_entry = true;
     context.notice = None;
-    context.review = Some(review);
-    hud.present_context(scene(PillState::Running), Some(context.clone()))
-        .unwrap();
-    assert!(hud.layout.as_ref().unwrap().review.is_none());
-    for tier in [
-        ReviewPolicy::Standard,
-        ReviewPolicy::Reduced,
-        ReviewPolicy::Unattended,
-    ] {
-        context.review = Some(ReviewStatus {
-            review_policy: tier,
-            require_verified_non_protected_entry: true,
-            ..review
-        });
-        hud.present_context(scene(PillState::Running), Some(context.clone()))
-            .unwrap();
-        let (_, text) = hud.layout.as_ref().unwrap().review.as_ref().unwrap();
-        let ui = I18nCatalog::new(Locale::En);
-        assert!(text.contains(ui.text(MsgKey::ReviewStrictEntry)));
-        assert!(text.contains(ui.text(tier.label())));
-    }
     review.local_resume_required = true;
     for (ready, failed, key) in [
         (false, false, MsgKey::HandoffPendingNotice),
@@ -2779,8 +2763,56 @@ fn posture_and_handoff_survive_transient_notices_and_preserve_stop() {
             message.contains(ui.text(key))
                 && message.contains(ui.text(MsgKey::ReviewLocalResumeRequired))
         );
+        assert!(!message.contains(ui.text(MsgKey::ReviewStrictEntry)));
         assert!(layout.resume.is_some() && layout.stop.is_some());
     }
+}
+
+#[test]
+fn idle_agent_shell_does_not_replace_clean_listening_pill_label() {
+    use crate::{
+        control::{AppScope, ReviewPolicy, ReviewStatus},
+        daemon::ShellStatus,
+        overlay::Foreground,
+    };
+    let mut hud = live_on(960, 96);
+    hud.options.locale = Locale::ZhCn;
+    let standard = ReviewStatus {
+        review_policy: ReviewPolicy::Standard,
+        app_scope: AppScope::Denylist,
+        require_verified_non_protected_entry: true,
+        local_resume_required: false,
+        handoff_ready: None,
+    };
+    hud.present_context(
+        scene(PillState::Listening),
+        Some(HudContext {
+            review: Some(standard),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    let plain = hud.pill.as_ref().unwrap().data().to_vec();
+    let (select, _rx) = tokio::sync::mpsc::channel(1);
+    let idle_shell = ShellStatus {
+        selected: Some("agy".into()),
+        phase: "idle".into(),
+        attachment: "not_required".into(),
+        error: None,
+    };
+    hud.present_context(
+        scene(PillState::Listening),
+        Some(HudContext {
+            review: Some(standard),
+            foreground: Some(Foreground::new(&idle_shell, select, None)),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    let layout = hud.layout.as_ref().unwrap();
+    assert!(layout.review.is_none());
+    assert_eq!(layout.bounds.height, 44);
+    assert_eq!(hud.pill.as_ref().unwrap().data(), plain.as_slice());
 }
 
 #[test]

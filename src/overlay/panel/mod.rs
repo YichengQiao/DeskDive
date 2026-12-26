@@ -482,28 +482,32 @@ mod tests {
         };
         let standard = ReviewStatus {
             review_policy: ReviewPolicy::Standard,
-            app_scope: AppScope::Unrestricted,
-            require_verified_non_protected_entry: false,
+            app_scope: AppScope::Denylist,
+            require_verified_non_protected_entry: true,
             local_resume_required: false,
             handoff_ready: None,
         };
         let baseline = draw(standard, 0);
         assert!(baseline == draw(standard, u32::MAX));
+        // Normal Standard posture stays clean, while elevated posture or handoff
+        // banners stay pinned above the scrolling controls.
         for changed in [
             ReviewStatus {
                 review_policy: ReviewPolicy::Reduced,
                 ..standard
             },
             ReviewStatus {
-                app_scope: AppScope::Allowlist,
+                review_policy: ReviewPolicy::Unattended,
                 ..standard
             },
             ReviewStatus {
-                require_verified_non_protected_entry: true,
+                local_resume_required: true,
                 ..standard
             },
         ] {
-            assert!(baseline != draw(changed, 0));
+            let elevated = draw(changed, 0);
+            assert!(baseline != elevated);
+            assert!(elevated == draw(changed, u32::MAX));
         }
     }
 

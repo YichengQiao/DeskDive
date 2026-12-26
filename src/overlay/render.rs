@@ -1622,7 +1622,7 @@ impl Renderer {
                 }
             }
             let key = match state {
-                PillState::Listening if layout.muted => {
+                PillState::Listening | PillState::Ready if layout.muted => {
                     draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Muted);
                     let k = orb_r / (11.8 * s);
                     segment(
@@ -1779,36 +1779,13 @@ impl Renderer {
                 && !layout.muted
                 && layout.notice.is_none()
                 && let Some(view) = foreground
+                && (view.reply.is_some() || view.notice != StatusReady)
             {
-                let target = c.text(foreground::target_key(view.target));
                 let detail = view
                     .reply
                     .as_ref()
                     .map_or_else(|| c.text(view.notice), AssistantReply::preview);
-                let top = Rect {
-                    height: status.height / 2,
-                    ..status
-                };
-                let bottom = Rect {
-                    y: status.y + top.height as i32,
-                    ..top
-                };
-                self.text(
-                    &mut p,
-                    top,
-                    target,
-                    MUTED,
-                    (11. * s, Weight::MEDIUM, Align::Left),
-                    false,
-                );
-                self.text(
-                    &mut p,
-                    bottom,
-                    detail,
-                    INK,
-                    (13. * s, Weight::SEMIBOLD, Align::Left),
-                    false,
-                );
+                self.wrapped(&mut p, status, detail, s, Weight::SEMIBOLD, Align::Left);
             } else if *state != PillState::Editing {
                 self.wrapped(
                     &mut p,

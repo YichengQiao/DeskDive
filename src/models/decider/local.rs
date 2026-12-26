@@ -61,16 +61,36 @@ impl LocalDecider {
             };
             phrase = rest;
         }
-        for prefix in [
-            "could you ",
-            "can you ",
-            "please ",
-            "请",
-            "帮我",
-            "можешь ",
-            "пожалуйста ",
-        ] {
-            phrase = phrase.strip_prefix(prefix).unwrap_or(phrase).trim_start();
+        loop {
+            let mut stripped = false;
+            for prefix in [
+                "could you ",
+                "can you ",
+                "please ",
+                "请帮我",
+                "麻烦帮我",
+                "可以帮我",
+                "帮我",
+                "请",
+                "麻烦",
+                "给我",
+                "替我",
+                "先",
+                "马上",
+                "立刻",
+                "现在",
+                "можешь ",
+                "пожалуйста ",
+            ] {
+                if let Some(rest) = phrase.strip_prefix(prefix) {
+                    phrase = rest.trim_start();
+                    stripped = true;
+                    break;
+                }
+            }
+            if !stripped {
+                break;
+            }
         }
         if chatter(phrase) {
             return Ignore;
@@ -174,20 +194,99 @@ fn instruction(phrase: &str) -> bool {
             "double click ",
             "right click ",
             "点击",
+            "点一下",
+            "双击",
+            "右键",
             "打开",
+            "开一下",
+            "启动",
             "关闭",
+            "关掉",
+            "退出",
             "输入",
+            "打字",
             "按下",
+            "按一下",
             "滚动",
+            "上滑",
+            "下滑",
+            "向上",
+            "向下",
             "切换",
+            "切到",
             "保存",
             "删除",
+            "删掉",
+            "清空",
             "停止",
+            "暂停",
+            "继续",
+            "恢复",
+            "取消",
             "复制",
             "粘贴",
+            "剪切",
+            "全选",
+            "撤销",
+            "重做",
+            "搜索",
+            "搜一下",
+            "查一下",
+            "查询",
+            "查找",
+            "找一下",
+            "看一下",
+            "看看",
+            "截屏",
+            "截图",
+            "录屏",
+            "返回",
+            "后退",
+            "前进",
+            "刷新",
+            "新建",
+            "创建",
+            "运行",
+            "执行",
+            "放大",
+            "缩小",
+            "最大化",
+            "最小化",
+            "静音",
+            "发送",
+            "发给",
+            "回复",
+            "整理",
+            "总结",
+            "翻译",
+            "写",
+            "回到桌面",
+            "显示桌面",
         ]
         .iter()
         .any(|v| phrase.starts_with(v))
+        || (phrase.starts_with('把')
+            && [
+                "打开",
+                "关掉",
+                "关闭",
+                "删掉",
+                "删除",
+                "保存",
+                "复制",
+                "粘贴",
+                "最小化",
+                "最大化",
+                "切到",
+                "移到",
+                "发给",
+                "放大",
+                "缩小",
+                "刷新",
+                "清空",
+            ]
+            .iter()
+            .any(|v| phrase.contains(v)))
 }
 
 impl Decider for LocalDecider {
@@ -431,5 +530,28 @@ mod tests {
             compare(&before, &image([0, 0, 0, 0])),
             Verdict::Contradicted { .. }
         ));
+    }
+
+    #[test]
+    fn natural_chinese_voice_commands_are_recognized_without_triggering_on_chatter() {
+        use AddressabilityVerdict::*;
+        let decider = LocalDecider::default();
+        for phrase in [
+            "帮我打开浏览器",
+            "把浏览器打开",
+            "麻烦帮我把这个窗口关掉",
+            "查一下今天的日程",
+            "点一下确认",
+            "截屏",
+            "回到桌面",
+        ] {
+            assert_eq!(decider.classify(phrase, &[]), Command, "{phrase}");
+        }
+        for phrase in ["嗯", "好的", "谢谢", "我在说别的事"] {
+            assert_eq!(decider.classify(phrase, &[]), Ignore, "{phrase}");
+        }
+        for phrase in ["而且我现在语音输入没有反应", "我觉得紫色挺好看的"] {
+            assert_eq!(decider.classify(phrase, &[]), Uncertain, "{phrase}");
+        }
     }
 }

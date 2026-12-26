@@ -544,25 +544,28 @@ impl PillLayout {
         width < cap
     }
 
-    /// Keep posture on a separate baseline from controls, live speech and recording.
+    /// Keep elevated posture warnings and handoff alerts on a separate baseline
+    /// from controls, live speech, and recording. Normal safe `Standard` mode
+    /// stays quiet so the floating pill remains sleek and jargon-free.
     pub(super) fn reserve_review(&mut self, context: &HudContext, fonts: &mut FontSystem) {
         if context.review.is_none() && self.card.is_none() {
             self.review_unknown = true;
             return;
         }
         let catalog = I18nCatalog::new(self.locale);
-        let mut text = context
-            .review_messages()
-            .map(|key| catalog.text(key))
-            .collect::<Vec<_>>()
-            .join("\n");
-        if context
-            .review
-            .is_some_and(|r| r.require_verified_non_protected_entry)
-        {
-            text.push_str(" · ");
-            text.push_str(catalog.text(MsgKey::ReviewStrictEntry));
-        }
+        let text = match context.review {
+            Some(review) if review.review_policy == crate::control::ReviewPolicy::Standard => {
+                crate::control::ReviewStatus::notices(context.review, context.handoff_stop_failed)
+                    .map(|key| catalog.text(key))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            _ => context
+                .review_messages()
+                .map(|key| catalog.text(key))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
         if text.is_empty() {
             return;
         }

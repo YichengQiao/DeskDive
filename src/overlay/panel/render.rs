@@ -717,8 +717,13 @@ impl Popover {
             sheet.header(model);
             sheet.immediate(model, labels);
         }
-        // Keep the effective settings with the fixed controls while the list scrolls.
-        if let Some(review) = model.review {
+        // Keep elevated posture warnings pinned with the fixed controls while
+        // the list scrolls; normal safe Standard mode stays clean and quiet.
+        if let Some(review) = model.review.filter(|r| {
+            r.review_policy != crate::control::ReviewPolicy::Standard
+                || r.local_resume_required
+                || r.handoff_ready.is_some()
+        }) {
             let [policy, scope, entry, state] = review.posture_labels().map(|key| locale.text(key));
             let posture = format!("{policy} · {scope}\n{entry}    {state}");
             let label = sheet.label(&posture, Type::Hint, sheet.width - 48.);
@@ -791,7 +796,9 @@ impl Popover {
                         Some(locale.text(target_key(view.target))),
                         idle.then_some(PanelTarget::Destination),
                         false,
-                        (view.target == PromptTarget::AgentShell).then(|| locale.text(view.notice)),
+                        (view.target == PromptTarget::AgentShell
+                            && view.notice != MsgKey::StatusReady)
+                            .then(|| locale.text(view.notice)),
                     );
                     if let Some(reply) = &view.reply {
                         sheet.row(
