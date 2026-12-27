@@ -433,6 +433,8 @@ An explicit setting fixes the scale. DeskDive rejects a reply that declares a co
 | `grounding_max_tokens` | Unset | A positive integer sets `max_tokens` on grounding requests. Leave room for the entire reply or the server may truncate the coordinates. |
 | `grounding_refine` | `"off"` | For a single match, `"auto"` requests a second, cropped view if the first image was resized. `"always"` also refines full-resolution matches. DeskDive returns no target if the second position is too far from the first. |
 
+The Python grounder shipped with DeskDive v0.5.2 accepts only PNG and uses its own `--max-new-tokens` limit. If you enable JPEG, run `deskdive bench --output <DIR>` and check the `grounding` entries in `<DIR>/samples.jsonl`. The command can exit successfully with a `skipped` sample when the server rejects the image. Remove `vision_format` or set it to `"png"` and retry before comparing results.
+
 ### Local `llama-server` grounders
 
 When running a local `llama-server` (`llama.cpp`) vision model behind an `openai-grounding` route, start the server with `--image-min-tokens 1024`. Without a minimum vision-token floor, small UI targets can lose patch resolution on high-DPI desktops: in Windows 11 `2560x1440` (`125%` DPI, RTX 4060 Laptop 8 GB) `deskdive bench` testing with `Qwen3-VL-4B`, adding `--image-min-tokens 1024` lowered mean localization error from `621.74 px` (`2/3` pass) to `5.69 px` (`3/3` pass). On NVIDIA GPUs, prefer CUDA builds of `llama-server` over Vulkan to avoid small-crop stalls (observed as a `9.3 s` stall under default flags). See [#342](https://github.com/lymvista/DeskDive/issues/342) for full benchmark notes.
