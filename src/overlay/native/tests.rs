@@ -4263,8 +4263,15 @@ fn double_click_quits_deskdive_from_pill_and_companion_while_preserving_buttons(
     assert!(!hud.chrome.open);
     assert_eq!(actions.next().now_or_never(), Some(Some(PanelAction::Quit)));
 
-    // Double-clicking a Terminated Pill also quits cleanly.
+    // Double-clicking a Terminated Pill also quits cleanly, and the stopped pill
+    // keeps its interactive hit region so Resume, Quick Panel, and Quit remain clickable.
     show(&mut hud, PillState::Terminated);
+    assert!(Chrome::allows_panel(
+        &PillState::Terminated,
+        &HudPresentation::None
+    ));
+    hud.request(Command::TogglePanel).unwrap();
+    assert!(hud.chrome.open);
     hud.windows.inputs.push(UiInput::PillDoubleClick(
         44,
         22,
@@ -4272,6 +4279,7 @@ fn double_click_quits_deskdive_from_pill_and_companion_while_preserving_buttons(
         Instant::now(),
     ));
     hud.poll().unwrap();
+    assert!(!hud.chrome.open);
     assert_eq!(actions.next().now_or_never(), Some(Some(PanelAction::Quit)));
 
     // Double-clicking a Companion icon also emits PanelAction::Quit.

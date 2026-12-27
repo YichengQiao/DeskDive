@@ -281,10 +281,8 @@ impl Chrome {
     }
 
     pub fn allows_panel(state: &PillState, presentation: &HudPresentation) -> bool {
-        !matches!(
-            state,
-            PillState::Reviewing(_) | PillState::Editing | PillState::Terminated
-        ) && !matches!(presentation, HudPresentation::Trusted(_))
+        !matches!(state, PillState::Reviewing(_) | PillState::Editing)
+            && !matches!(presentation, HudPresentation::Trusted(_))
     }
 
     pub fn resolved_style(&self, style: HudStyle) -> HudStyle {

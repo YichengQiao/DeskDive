@@ -1983,14 +1983,10 @@ impl<S: Surfaces> Hud<S> {
             } else {
                 FaceKind::Pill
             };
-            let pill_input = self
-                .chrome
-                .input(layout)
-                .filter(|_| *state != PillState::Terminated)
-                .map(|rect| InputShape {
-                    rect,
-                    radius_px: if compact { 0 } else { layout.radius() },
-                });
+            let pill_input = self.chrome.input(layout).map(|rect| InputShape {
+                rect,
+                radius_px: if compact { 0 } else { layout.radius() },
+            });
             let panel_input = self.chrome.view.as_ref().map(|p| InputShape {
                 rect: Rect {
                     x: 0,
