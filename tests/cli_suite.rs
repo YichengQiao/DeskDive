@@ -5307,3 +5307,145 @@ fn claude_and_codex_config_homes_select_the_config_for_connect_repeat_and_discon
         );
     }
 }
+
+fn gemini_cli(
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    gemini_cli_home: Option<&str>,
+    args: &[&str],
+) -> std::process::Output {
+    let mut cmd = management(home, args);
+    cmd.current_dir(cwd).env_remove("GEMINI_CLI_HOME");
+    if let Some(value) = gemini_cli_home {
+        cmd.env("GEMINI_CLI_HOME", value);
+    }
+    cmd.output().unwrap()
+}
+
+#[test]
+fn gemini_cli_home_selects_the_config_for_connect_repeat_and_disconnect() {
+    let (home, cwd, gh) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let ghs = gh.path().to_str().unwrap();
+    let file = gh.path().join(".gemini").join("settings.json");
+    let run = |args: &[&str]| gemini_cli(home.path(), cwd.path(), Some(ghs), args);
+
+    let out = run(&["connect", "gemini-cli"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let entry = copilot_entry_of(&file);
+    assert_eq!(entry["args"], serde_json::json!(["mcp"]));
+    assert_eq!(entry.as_object().unwrap().len(), 2);
+    assert!(std::path::Path::new(entry["command"].as_str().unwrap()).is_absolute());
+    let written = std::fs::read_to_string(&file).unwrap();
+
+    let out = run(&["connect", "gemini"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+
+    let out = run(&["disconnect", "gemini"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(copilot_entry_of(&file).is_null());
+    let out = run(&["disconnect", "gemini-cli"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    assert!(!home.path().join(".gemini").exists() && is_empty_dir(cwd.path()));
+}
+
+#[test]
+fn host_config_beats_gemini_cli_home_even_when_it_is_relative() {
+    for gemini_home in [Some("relative/dir"), None, Some("")] {
+        let (home, cwd, other) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let file = other.path().join("explicit.json");
+        let fs = file.to_str().unwrap();
+        let run = |args: &[&str]| gemini_cli(home.path(), cwd.path(), gemini_home, args);
+        let out = run(&["connect", "gemini", "--host-config", fs]);
+        assert_eq!(out.status.code(), Some(0), "{gemini_home:?} {out:?}");
+        assert_eq!(copilot_entry_of(&file)["args"], serde_json::json!(["mcp"]));
+        let out = run(&["disconnect", "gemini", "--host-config", fs]);
+        assert_eq!(out.status.code(), Some(0), "{gemini_home:?} {out:?}");
+        assert!(copilot_entry_of(&file).is_null());
+        assert!(!home.path().join(".gemini").exists() && is_empty_dir(cwd.path()));
+    }
+    let (home, cwd, gh, other) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let file = other.path().join("explicit.json");
+    let out = gemini_cli(
+        home.path(),
+        cwd.path(),
+        gh.path().to_str(),
+        &["connect", "gemini", "--host-config", file.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(file.exists() && is_empty_dir(gh.path()) && !home.path().join(".gemini").exists());
+}
+
+#[test]
+fn empty_gemini_cli_home_falls_back_to_the_default_under_home() {
+    for value in [None, Some("")] {
+        let (home, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let file = home.path().join(".gemini").join("settings.json");
+        let run = |args: &[&str]| gemini_cli(home.path(), cwd.path(), value, args);
+        let out = run(&["connect", "gemini-cli"]);
+        assert_eq!(out.status.code(), Some(0), "{value:?} {out:?}");
+        assert_eq!(
+            copilot_entry_of(&file)["args"],
+            serde_json::json!(["mcp"]),
+            "{value:?}"
+        );
+        let out = run(&["disconnect", "gemini-cli"]);
+        assert_eq!(out.status.code(), Some(0), "{value:?} {out:?}");
+        assert!(copilot_entry_of(&file).is_null(), "{value:?}");
+        assert!(is_empty_dir(cwd.path()), "{value:?}");
+    }
+}
+
+#[test]
+fn relative_gemini_cli_home_is_rejected_and_nothing_is_written() {
+    let (home, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let default = home.path().join(".gemini").join("settings.json");
+    let out = gemini_cli(home.path(), cwd.path(), None, &["connect", "gemini"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let connected = std::fs::read_to_string(&default).unwrap();
+
+    for value in [
+        "relative/dir",
+        ".",
+        "./.gemini",
+        "  relative  ",
+        " ",
+        " \t  ",
+    ] {
+        for verb in ["connect", "disconnect"] {
+            let out = gemini_cli(home.path(), cwd.path(), Some(value), &[verb, "gemini"]);
+            assert!(!out.status.success(), "{verb} {value:?} {out:?}");
+            assert!(out.status.code().is_some(), "{verb} {value:?} {out:?}");
+            assert_eq!(std::fs::read_to_string(&default).unwrap(), connected);
+            assert!(is_empty_dir(cwd.path()), "{verb} {value:?}");
+        }
+    }
+    let (home, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for verb in ["connect", "disconnect"] {
+        let out = gemini_cli(
+            home.path(),
+            cwd.path(),
+            Some("relative/dir"),
+            &[verb, "gemini"],
+        );
+        assert!(!out.status.success(), "{verb} {out:?}");
+        assert!(
+            !home.path().join(".gemini").exists() && is_empty_dir(cwd.path()),
+            "{verb}"
+        );
+    }
+}

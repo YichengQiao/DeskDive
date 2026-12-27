@@ -38,6 +38,8 @@ pub enum HostKind {
     Antigravity,
     #[value(name = "github-copilot", alias = "copilot")]
     GithubCopilot,
+    #[value(name = "gemini-cli", alias = "gemini")]
+    GeminiCli,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -156,7 +158,7 @@ fn host_config_path(
     }
     let descriptor = descriptor::host_descriptor(host);
     let default = Path::new(descriptor.relative_path);
-    // Claude Code and Codex read a blank value as a path, so it is not unset.
+    // Claude Code, Codex and Gemini CLI read a blank value as a path, so it is not unset.
     let unset = |value: &std::ffi::OsStr| {
         value.is_empty()
             || host == HostKind::GithubCopilot
@@ -164,7 +166,13 @@ fn host_config_path(
     };
     if let Some(dir) = dir.filter(|value| !unset(value)).map(Path::new) {
         return if dir.is_absolute() {
-            Ok(dir.join(default.file_name().unwrap_or_default()))
+            // GEMINI_CLI_HOME replaces the home above .gemini, while the
+            // other variables name the directory containing the config file.
+            Ok(if host == HostKind::GeminiCli {
+                dir.join(default)
+            } else {
+                dir.join(default.file_name().unwrap_or_default())
+            })
         } else {
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

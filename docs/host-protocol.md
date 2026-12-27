@@ -112,7 +112,7 @@ With `shell_v1` in `StatusCurrent`, select a configured profile or pass an empty
 
 #### Host and preset compatibility notes
 
-- `deskdive connect <host>` configures the 6 supported MCP hosts (`claude-code`, `codex`, `opencode`, `cursor`, `antigravity`, `github-copilot`).
+- `deskdive connect <host>` configures the 7 supported MCP hosts (`claude-code`, `codex`, `opencode`, `cursor`, `antigravity`, `github-copilot`, `gemini-cli`).
 - `dsh` has no `deskdive connect dsh` command; use it via the `agent_shell` preset or manual stdio MCP configuration.
 - `cline` does not accept MCP desktop delivery in `agent_shell` and requires `desktop = "off"`.
 
