@@ -3970,7 +3970,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
         ],
         ExternalWorking => [
             "External client working",
-            "外部客户端处理中",
+            "处理中",
             "外部クライアントが処理中",
             "외부 클라이언트 작업 중",
             "Cliente externo trabajando",
@@ -3980,7 +3980,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
         ],
         ExternalHeld => [
             "Input held",
-            "按键或鼠标保持中",
+            "输入保持",
             "入力を保持中",
             "입력 유지 중",
             "Entrada mantenida",
@@ -3990,7 +3990,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
         ],
         ExternalReleasePending => [
             "Waiting for input release",
-            "正在等待按键或鼠标释放",
+            "等待释放",
             "入力の解放を待機中",
             "입력 해제 대기 중",
             "Esperando liberación de entrada",
