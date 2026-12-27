@@ -5334,22 +5334,22 @@ fn host_config_beats_gemini_cli_home_even_when_it_is_relative() {
 }
 
 #[test]
-fn blank_gemini_cli_home_falls_back_to_the_default_under_home() {
-    for blank in ["", " ", " \t  "] {
+fn empty_gemini_cli_home_falls_back_to_the_default_under_home() {
+    for value in [None, Some("")] {
         let (home, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let file = home.path().join(".gemini").join("settings.json");
-        let run = |args: &[&str]| gemini_cli(home.path(), cwd.path(), Some(blank), args);
+        let run = |args: &[&str]| gemini_cli(home.path(), cwd.path(), value, args);
         let out = run(&["connect", "gemini-cli"]);
-        assert_eq!(out.status.code(), Some(0), "{blank:?} {out:?}");
+        assert_eq!(out.status.code(), Some(0), "{value:?} {out:?}");
         assert_eq!(
             copilot_entry_of(&file)["args"],
             serde_json::json!(["mcp"]),
-            "{blank:?}"
+            "{value:?}"
         );
         let out = run(&["disconnect", "gemini-cli"]);
-        assert_eq!(out.status.code(), Some(0), "{blank:?} {out:?}");
-        assert!(copilot_entry_of(&file).is_null(), "{blank:?}");
-        assert!(is_empty_dir(cwd.path()), "{blank:?}");
+        assert_eq!(out.status.code(), Some(0), "{value:?} {out:?}");
+        assert!(copilot_entry_of(&file).is_null(), "{value:?}");
+        assert!(is_empty_dir(cwd.path()), "{value:?}");
     }
 }
 
@@ -5361,7 +5361,14 @@ fn relative_gemini_cli_home_is_rejected_and_nothing_is_written() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let connected = std::fs::read_to_string(&default).unwrap();
 
-    for value in ["relative/dir", ".", "./.gemini", "  relative  "] {
+    for value in [
+        "relative/dir",
+        ".",
+        "./.gemini",
+        "  relative  ",
+        " ",
+        " \t  ",
+    ] {
         for verb in ["connect", "disconnect"] {
             let out = gemini_cli(home.path(), cwd.path(), Some(value), &[verb, "gemini"]);
             assert!(!out.status.success(), "{verb} {value:?} {out:?}");

@@ -171,9 +171,8 @@ fn copilot_config_path(
         .join(".copilot/mcp-config.json"))
 }
 
-/// Precedence: explicit host config, then an absolute `GEMINI_CLI_HOME`
-/// (blank counts as unset, targeting `$GEMINI_CLI_HOME/.gemini/settings.json`),
-/// then `~/.gemini/settings.json`.
+/// Gemini CLI uses any nonempty GEMINI_CLI_HOME literally. Reject relative
+/// values, including whitespace, before touching the default settings file.
 fn gemini_config_path(
     host_config: Option<&Path>,
     gemini_cli_home: Option<&std::ffi::OsStr>,
@@ -182,7 +181,7 @@ fn gemini_config_path(
     if let Some(p) = host_config {
         return Ok(p.to_owned());
     }
-    if let Some(h) = gemini_cli_home.filter(|h| h.to_str().is_none_or(|s| !s.trim().is_empty())) {
+    if let Some(h) = gemini_cli_home.filter(|h| !h.is_empty()) {
         let h = Path::new(h);
         return if h.is_absolute() {
             Ok(h.join(".gemini/settings.json"))

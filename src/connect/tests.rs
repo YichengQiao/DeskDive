@@ -578,9 +578,13 @@ fn gemini_path_precedence_and_defaults() {
     );
     assert_eq!(p(Some(&cfg), Some(gh.as_os_str())).unwrap(), cfg);
     assert_eq!(p(Some(&cfg), Some(OsStr::new("rel"))).unwrap(), cfg);
-    for blank in ["", "  \t"] {
-        assert_eq!(p(None, Some(OsStr::new(blank))).unwrap(), default);
-    }
+    assert_eq!(p(None, Some(OsStr::new(""))).unwrap(), default);
+    let spaces = OsStr::new("  \t");
+    assert_eq!(p(Some(&cfg), Some(spaces)).unwrap(), cfg);
+    assert_eq!(
+        p(None, Some(spaces)).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
 }
 
 #[test]
