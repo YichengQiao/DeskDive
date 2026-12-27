@@ -99,8 +99,11 @@ def run():
     global callback
     init = receive("initialize")
     assert init["params"] == {"protocolVersion": 1, "clientCapabilities": {}}
-    send(id=init["id"], result={"protocolVersion": 1, "agentCapabilities": {
-        "sessionCapabilities": {"resume": {}}}})
+    caps = {"sessionCapabilities": {"resume": {}}}
+    capability = root / "prompt-capability"
+    if capability.exists():
+        caps["promptCapabilities"] = {"image": json.loads(capability.read_text())}
+    send(id=init["id"], result={"protocolVersion": 1, "agentCapabilities": caps})
     setup = json.loads(sys.stdin.readline())
     restored = setup["method"] == "session/resume"
     assert setup["method"] in ("session/new", "session/resume")
@@ -143,6 +146,17 @@ def run():
         (root / "client").write_text(caps["client_scope"])
     send(id=setup["id"], result={"sessionId": session})
     req = receive("session/prompt")
+    if capability.exists():
+        (root / "parts").write_text(json.dumps(req["params"]["prompt"]))
+        send(method="session/update", params={"sessionId": session, "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "received"}}})
+        send(id=req["id"], result={"stopReason": "end_turn"})
+        assert sys.stdin.readline() == ""
+        if servers:
+            callback.stdin.close()
+            assert callback.wait(timeout=4) == 0
+        return
     prompt = req["params"]["prompt"][0]["text"]
     with (root / "submitted").open("a") as log:
         print(prompt, file=log)

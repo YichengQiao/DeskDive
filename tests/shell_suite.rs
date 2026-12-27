@@ -1125,3 +1125,86 @@ async fn uncertain_speech_and_continuous_audio_never_open_either_destination() {
     );
     owner.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn agy_prompt_uses_a_fresh_bounded_jpeg_or_falls_back_to_text() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use deskdive::desktop::{CaptureRequest, DesktopBackend};
+    use std::sync::atomic::Ordering;
+
+    let Some(root) = isolated("agy_prompt_uses_a_fresh_bounded_jpeg_or_falls_back_to_text") else {
+        return;
+    };
+    for (desktop, images) in [("required", true), ("required", false), ("off", true)] {
+        let f = Fixture::launch("agy", desktop, 15).await;
+        // Launch the same ACP peer as the custom shell, this time as the built-in agy.
+        let peer = root.join("agy");
+        let args = json!([
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/shell/foreground.py"
+            ),
+            f.dir.path(),
+            env!("CARGO_BIN_EXE_deskdive"),
+        ]);
+        fs::write(
+            &peer,
+            format!("#!/usr/bin/python3\nimport runpy, sys\nsys.argv = {args}\nrunpy.run_path(sys.argv[0])\n"),
+        ).unwrap();
+        fs::set_permissions(&peer, fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = f.dir.path();
+        fs::write(dir.join("prompt-capability"), images.to_string()).unwrap();
+        let received = || {
+            let path = dir.join("parts");
+            let parts: Vec<Value> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            fs::remove_file(path).unwrap();
+            parts
+        };
+        let mut obs = f.io.observe(CaptureRequest::default()).await.unwrap();
+        for (i, color) in [[195, 25, 25, 255], [25, 25, 195, 255]]
+            .into_iter()
+            .enumerate()
+        {
+            obs.frame = Arc::new(image::RgbaImage::from_pixel(1600, 900, image::Rgba(color)));
+            f.io.observations.lock().unwrap().push_back(obs.clone());
+            let prompt = format!("describe frame {i}");
+            let id = f.start(&prompt).await;
+            let result = f.read(id).await;
+            assert_eq!(
+                result,
+                (CommandOutcome::Completed, Some("received".into()), None)
+            );
+            let parts = received();
+            assert_eq!(parts.last(), Some(&json!({"type":"text","text":prompt})));
+            if desktop == "required" && images {
+                assert_eq!(parts.len(), 2);
+                assert_eq!(parts[0]["type"], "image");
+                assert_eq!(parts[0]["mimeType"], "image/jpeg");
+                let bytes = STANDARD.decode(parts[0]["data"].as_str().unwrap()).unwrap();
+                assert!(bytes.len() <= 150 * 1024);
+                let jpeg = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
+                    .unwrap()
+                    .to_rgb8();
+                assert_eq!(jpeg.dimensions(), (1280, 720));
+                let pixel = jpeg.get_pixel(640, 360);
+                assert!(pixel[2 * i] > 180 && pixel[2 - 2 * i] < 40);
+            } else {
+                assert_eq!(parts.len(), 1);
+            }
+        }
+        if desktop == "required" && images {
+            for unavailable in [&f.io.fail_capture, &f.io.stall_capture] {
+                unavailable.store(true, Ordering::Relaxed);
+                let result = f.read(f.start("no frame").await).await;
+                unavailable.store(false, Ordering::Relaxed);
+                assert_eq!(
+                    result,
+                    (CommandOutcome::Completed, Some("received".into()), None)
+                );
+                assert_eq!(received(), [json!({"type":"text","text":"no frame"})]);
+            }
+        }
+        assert!(f.io.applied.lock().unwrap().is_empty());
+        f.close().await;
+    }
+}
