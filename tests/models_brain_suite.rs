@@ -979,6 +979,98 @@ data: {"type":"message_stop"}
 }
 
 #[tokio::test]
+async fn ollama_corrects_invalid_steps_before_emitting_one_ordered_block() {
+    use deskdive::{
+        config::{AppConfig, EnvFileStore},
+        control::ActionBlockStep,
+        models::routing::build_models_for_app,
+    };
+    for (motor, invalid) in [
+        ("direct", json!({})),
+        (
+            "grounder",
+            json!({"wait":{"ms":50},"press_key":{"chord":["Tab"]}}),
+        ),
+    ] {
+        let listener = bind().await;
+        let app = AppConfig::from_toml_str(&format!(
+            r#"
+            version=1
+            routing = {{ brain="chat", motor="{motor}" }}
+            providers.chat = {{ kind="ollama", model="fixture", endpoint="http://{}" }}
+            providers.grounder = {{ kind="openai-grounding", model="fixture", endpoint="http://127.0.0.1:1" }}
+            control.action_block_enabled=true
+            "#,
+            listener.local_addr().unwrap()
+        )).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let model = build_models_for_app(&app, &EnvFileStore::new(home.path().join("env")))
+            .unwrap()
+            .brain;
+        let server = tokio::spawn(async move {
+            let request = Request::read(&listener).await;
+            let body = request.json();
+            let tools = body["tools"].as_array().unwrap();
+            let block = tools
+                .iter()
+                .find(|t| t["function"]["name"] == "action_block")
+                .unwrap();
+            let item = &block["function"]["parameters"]["properties"]["steps"]["items"];
+            let reply = |steps: Value| {
+                let function = json!({"index":0,"name":"action_block","arguments":{"steps":steps}});
+                let record = json!({"message":{"role":"assistant","tool_calls":[{"function":function}]},"done":false});
+                format!("{record}\n{{\"message\":{{\"content\":\"\"}},\"done\":true}}\n")
+            };
+            let bad = json!([invalid]);
+            request
+                .respond("application/x-ndjson", &reply(bad.clone()))
+                .await;
+            let retry = Request::read(&listener).await;
+            let correction = retry.json();
+            let messages = correction["messages"].as_array().unwrap();
+            let last = messages.last().unwrap();
+            assert_eq!(last["role"], "tool");
+            assert_eq!(last["tool_name"], "action_block");
+            let feedback: Value = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+            assert_eq!(feedback["code"], "INVALID_TOOL_ARGUMENTS");
+            let call = &messages[messages.len() - 2]["tool_calls"][0]["function"];
+            assert_eq!(call["arguments"]["steps"], bad);
+            let steps = json!([{"wait":{"ms":50}},{"press_key":{"chord":["Tab"]}}]);
+            retry.respond("application/x-ndjson", &reply(steps)).await;
+            item.clone()
+        });
+        let events = run(
+            &*model,
+            vec![BrainInput::Text("check".into()), frame(1, 4, 4)],
+        )
+        .await;
+        let [
+            BrainEvent::Update {
+                envelope,
+                update: Update::Block(block),
+            },
+        ] = events.as_slice()
+        else {
+            panic!("expected only the corrected block: {events:?}")
+        };
+        assert!(!envelope.command_id.is_empty());
+        assert_eq!(
+            block.steps(),
+            &[
+                ActionBlockStep::Wait { ms: 50 },
+                ActionBlockStep::PressKey {
+                    chord: vec!["Tab".into()]
+                }
+            ]
+        );
+        let item = server.await.unwrap();
+        assert_eq!(item["minProperties"], json!(1));
+        assert_eq!(item["maxProperties"], json!(1));
+        assert_eq!(item["additionalProperties"], json!(false));
+    }
+}
+
+#[tokio::test]
 async fn ollama_streams_ndjson_and_round_trips_named_tool_results_without_cloud_auth() {
     let listener = bind().await;
     let mut p = profile(&listener, "ollama");
