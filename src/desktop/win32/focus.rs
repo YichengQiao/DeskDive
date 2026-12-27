@@ -868,4 +868,120 @@ mod tests {
             assert_eq!(check(&allowed, &allowed), AppCoverage::Excluded);
         }
     }
+
+    #[test]
+    #[ignore = "Reads shell handles, window bounds and process metadata only. Requires a visible primary taskbar."]
+    fn shell_surface_metadata_380() {
+        use win32_plan::observation_apps::{OptIn, Policy, Shell, Window};
+        use windows_sys::Win32::UI::{
+            Shell::{ABM_GETTASKBARPOS, APPBARDATA, SHAppBarMessage},
+            WindowsAndMessaging::{FindWindowW, GetShellWindow},
+        };
+        let _pixels = PhysicalPixels::enter().unwrap();
+        let identify = |hwnd: HWND| {
+            assert!(!hwnd.is_null());
+            let w = WindowProcess::query(hwnd).unwrap();
+            let name = process_name(w.handle.as_ref().unwrap()).unwrap();
+            assert!(name.eq_ignore_ascii_case("explorer.exe"));
+            assert_eq!(process_id(hwnd), Some(w.pid));
+            Window {
+                hwnd: hwnd as usize,
+                pid: w.pid,
+                start: w.start.unwrap(),
+            }
+        };
+        let probe = || {
+            // SAFETY: GetShellWindow is a read-only handle lookup. APPBARDATA
+            // is initialized and writable for the duration of the synchronous call.
+            let desk = identify(unsafe { GetShellWindow() });
+            let mut info = APPBARDATA {
+                cbSize: size_of::<APPBARDATA>() as u32,
+                ..Default::default()
+            };
+            assert_ne!(
+                unsafe { SHAppBarMessage(ABM_GETTASKBARPOS, &raw mut info) },
+                0
+            );
+            let area = rect(info.rc);
+            let at = |offset| {
+                let scale = |p: i32, len: u32, k: i64| {
+                    i32::try_from(i64::from(p) + i64::from(len) * k / 10).unwrap()
+                };
+                let (x, y) = if area.width >= area.height {
+                    (offset, 5)
+                } else {
+                    (5, offset)
+                };
+                let point = POINT {
+                    x: scale(area.x, area.width, x),
+                    y: scale(area.y, area.height, y),
+                };
+                // SAFETY: read-only hit test, no window content or titles.
+                unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) as usize }
+            };
+            let roots = [1, 3, 5, 7, 9].map(at);
+            assert!(roots.iter().all(|h| *h != 0 && *h == roots[0]));
+            let hwnd = roots[0] as HWND;
+            // Independent test oracle only. No class is supplied to Shell.
+            let tag: Vec<_> = "Shell_TrayWnd".encode_utf16().chain([0]).collect();
+            let expected = unsafe { FindWindowW(tag.as_ptr(), std::ptr::null()) };
+            assert_eq!(hwnd, expected);
+            let bar = identify(hwnd);
+            let shell =
+                Shell::new(desk)
+                    .unwrap()
+                    .with_bar(bar, area, outer_bounds(hwnd).unwrap(), roots);
+            assert_eq!(shell.taskbar, Some(bar));
+            shell
+        };
+        let shell = probe();
+        let policy = Policy {
+            observable: &["editor.exe".into()],
+            excluded: &[],
+        };
+        for (role, w) in [
+            ("desktop", shell.desktop),
+            ("taskbar", shell.taskbar.unwrap()),
+        ] {
+            let class = window_class(w.hwnd as HWND).unwrap();
+            let apply = |desktop, taskbar| {
+                policy.surface(
+                    Some("explorer.exe"),
+                    Some(&class),
+                    w,
+                    Some(shell),
+                    OptIn { desktop, taskbar },
+                )
+            };
+            use AppCoverage::{Covered, Excluded};
+            assert_eq!(apply(false, false), Excluded);
+            assert_eq!(apply(true, false) == Covered, role == "desktop");
+            assert_eq!(apply(false, true) == Covered, role == "taskbar");
+            assert_eq!(apply(true, true), Covered);
+            for deny in [&class[..], "explorer.exe"] {
+                let policy = Policy {
+                    observable: policy.observable,
+                    excluded: &[deny.to_owned()],
+                };
+                assert_eq!(
+                    policy.surface(
+                        Some("explorer.exe"),
+                        Some(&class),
+                        w,
+                        Some(shell),
+                        OptIn {
+                            desktop: true,
+                            taskbar: true
+                        }
+                    ),
+                    Excluded
+                );
+            }
+            println!("SURFACE380 {role} {class} opt-ins=4 exclusions=2");
+        }
+        let after = probe();
+        assert_eq!(after.desktop, shell.desktop);
+        assert_eq!(after.taskbar, shell.taskbar);
+        println!("SURFACE380 primary bounds=exact roots=5/5 shell_instance=same repeat=stable");
+    }
 }

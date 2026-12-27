@@ -137,6 +137,209 @@ pub(crate) mod observation_apps {
         }
     }
 
+    /// Per-check metadata. Never cache an HWND across observations.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Window {
+        pub(crate) hwnd: usize,
+        pub(crate) pid: u32,
+        pub(crate) start: u64,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct Shell {
+        pub(crate) desktop: Window,
+        pub(crate) taskbar: Option<Window>,
+    }
+
+    impl Shell {
+        pub(crate) fn new(desktop: Window) -> Option<Self> {
+            (desktop.hwnd != 0 && desktop.pid != 0 && desktop.start != 0).then_some(Self {
+                desktop,
+                taskbar: None,
+            })
+        }
+
+        // The appbar API supplies a rectangle, not a window handle. Require
+        // agreement among independent observations before considering a candidate.
+        pub(crate) fn with_bar(
+            mut self,
+            bar: Window,
+            area: Rect,
+            outer: Rect,
+            roots: [usize; 5],
+        ) -> Self {
+            let desktop = self.desktop;
+            self.taskbar = (bar.hwnd != 0
+                && bar.hwnd != desktop.hwnd
+                && (bar.pid, bar.start) == (desktop.pid, desktop.start)
+                && area.width > 0
+                && area.height > 0
+                && area == outer
+                && roots.iter().all(|h| *h == bar.hwnd))
+            .then_some(bar);
+            self
+        }
+    }
+
+    #[derive(Default, Clone, Copy)]
+    pub(crate) struct OptIn {
+        pub(crate) desktop: bool,
+        pub(crate) taskbar: bool,
+    }
+
+    impl Policy<'_> {
+        // Only an overlapping pixel source may take this exception. Semantic
+        // reads and foreground metadata still go through identity().
+        pub(crate) fn surface(
+            &self,
+            app: Option<&str>,
+            class: Option<&str>,
+            window: Window,
+            shell: Option<Shell>,
+            allow: OptIn,
+        ) -> AppCoverage {
+            let ordinary = self.identity(app, class);
+            if self.observable.is_empty()
+                || ordinary != AppCoverage::Excluded
+                || !app.is_some_and(|s| s.eq_ignore_ascii_case("explorer.exe"))
+                || class.is_none_or(|s| s.trim().is_empty())
+                || app_excluded(self.excluded, || app)
+                || app_excluded(self.excluded, || class)
+            {
+                return ordinary;
+            }
+            if shell.is_some_and(|s| {
+                (allow.desktop && s.desktop == window)
+                    || (allow.taskbar && s.taskbar == Some(window))
+            }) {
+                AppCoverage::Covered
+            } else {
+                ordinary
+            }
+        }
+    }
+
+    #[test]
+    fn observation_380_shell_grants_are_separate_and_never_class_or_process_wide() {
+        use AppCoverage::*;
+        let desk = Window {
+            hwnd: 1,
+            pid: 8,
+            start: 10,
+        };
+        let bar = Window { hwnd: 2, ..desk };
+        let folder = Window { hwnd: 3, ..desk };
+        let area = Rect {
+            x: 0,
+            y: 1040,
+            width: 1920,
+            height: 40,
+        };
+        let shell = Shell::new(desk).unwrap().with_bar(bar, area, area, [2; 5]);
+        let allowed = ["editor.exe".to_owned()];
+        for desktop in [false, true] {
+            for taskbar in [false, true] {
+                let opt = OptIn { desktop, taskbar };
+                for (window, class, permitted) in [
+                    (desk, "Progman", desktop),
+                    (bar, "Shell_TrayWnd", taskbar),
+                    (folder, "CabinetWClass", false),
+                    (folder, "Shell_TrayWnd", false),
+                    (Window { start: 11, ..bar }, "Shell_TrayWnd", false),
+                    (Window { pid: 9, ..desk }, "Progman", false),
+                ] {
+                    let policy = Policy {
+                        observable: &allowed,
+                        excluded: &[],
+                    };
+                    let check = |app, tag, proof| policy.surface(app, tag, window, proof, opt);
+                    let app = Some("EXPLORER.EXE");
+                    assert_eq!(check(app, Some(class), Some(shell)) == Covered, permitted);
+                    assert_eq!(check(app, Some(class), None), Excluded);
+                    assert_eq!(check(app, None, Some(shell)), Excluded);
+                    assert_eq!(check(None, Some(class), Some(shell)), Uncertain);
+                    assert_eq!(check(Some("other.exe"), Some(class), Some(shell)), Excluded);
+                    assert_eq!(policy.identity(app, Some(class)), Excluded);
+                    for deny in ["explorer.exe", class] {
+                        let deny = [deny.to_owned()];
+                        let policy = Policy {
+                            observable: &allowed,
+                            excluded: &deny,
+                        };
+                        assert_eq!(
+                            policy.surface(app, Some(class), window, Some(shell), opt),
+                            Excluded
+                        );
+                        assert_eq!(
+                            Policy {
+                                observable: &[],
+                                excluded: &deny
+                            }
+                            .surface(
+                                app,
+                                Some(class),
+                                window,
+                                Some(shell),
+                                opt
+                            ),
+                            Excluded
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            Policy::default().surface(None, None, folder, None, OptIn::default()),
+            Covered
+        );
+    }
+
+    #[test]
+    fn observation_380_taskbar_requires_agreement_with_system_bounds_and_shell_instance() {
+        let desk = Window {
+            hwnd: 1,
+            pid: 8,
+            start: 10,
+        };
+        let bar = Window { hwnd: 2, ..desk };
+        let area = Rect {
+            x: -1920,
+            y: 0,
+            width: 48,
+            height: 1080,
+        };
+        let shell = Shell::new(desk).unwrap();
+        assert!(Shell::new(Window { hwnd: 0, ..desk }).is_none());
+        assert!(Shell::new(Window { start: 0, ..desk }).is_none());
+        assert!(Shell::new(Window { pid: 0, ..desk }).is_none());
+        for candidate in [
+            desk,
+            Window { pid: 7, ..bar },
+            Window { start: 11, ..bar },
+            Window { hwnd: 0, ..bar },
+        ] {
+            assert!(
+                shell
+                    .with_bar(candidate, area, area, [candidate.hwnd; 5])
+                    .taskbar
+                    .is_none()
+            );
+        }
+        for i in 0..5 {
+            let mut roots = [bar.hwnd; 5];
+            roots[i] = 3;
+            assert!(shell.with_bar(bar, area, area, roots).taskbar.is_none());
+        }
+        let offset = Rect {
+            x: area.x + 1,
+            ..area
+        };
+        let empty = Rect { width: 0, ..area };
+        assert!(shell.with_bar(bar, area, offset, [2; 5]).taskbar.is_none());
+        assert!(shell.with_bar(bar, empty, empty, [2; 5]).taskbar.is_none());
+        assert_eq!(shell.with_bar(bar, area, area, [2; 5]).taskbar, Some(bar));
+    }
+
     #[test]
     fn observation_380_skips_disjoint_windows_but_not_a_one_pixel_overlap() {
         use AppCoverage::*;

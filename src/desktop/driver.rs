@@ -1346,6 +1346,48 @@ mod tests {
     }
 
     #[test]
+    fn observation_380_shell_rechecked_before_releasing_frame() {
+        use crate::desktop::win32_plan::observation_apps::{OptIn, Policy, Shell, Window};
+        let desk = Window {
+            hwnd: 1,
+            pid: 8,
+            start: 10,
+        };
+        let opt = OptIn {
+            desktop: true,
+            taskbar: false,
+        };
+        let policy = Policy {
+            observable: &["editor.exe".into()],
+            excluded: &[],
+        };
+        let shell = Shell::new(desk);
+        for (before, after, expected_capture, release) in [
+            (desk, desk, true, true),
+            (desk, Window { hwnd: 2, ..desk }, true, false),
+            (desk, Window { start: 11, ..desk }, true, false),
+            (Window { hwnd: 2, ..desk }, desk, false, false),
+        ] {
+            let driver = RecordedDriver::default();
+            let result = capture_frame_checked(
+                &driver,
+                CaptureRequest::default(),
+                |_, _| {
+                    let w = if driver.capture_start.get().is_some() {
+                        after
+                    } else {
+                        before
+                    };
+                    policy.surface(Some("explorer.exe"), Some("Progman"), w, shell, opt)
+                },
+                |_, app| policy.identity(app, None) == AppCoverage::Covered,
+            );
+            assert_eq!(driver.capture_start.get().is_some(), expected_capture);
+            assert_eq!(result.is_ok(), release);
+        }
+    }
+
+    #[test]
     fn observation_380_checks_the_entire_source_before_and_after_capture() {
         use crate::desktop::win32_plan::observation_apps::Policy;
         use std::cell::Cell;
