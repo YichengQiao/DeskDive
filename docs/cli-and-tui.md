@@ -76,6 +76,10 @@ On Linux, `Input injection` reports the raw backend capability. Check `Supervise
 
 The report separates reachability, HTTP or realtime authentication, catalog availability and model capability. A catalog listing shows that the provider advertises the model. Realtime session acceptance requires a protocol acknowledgement. JSON uses stable English names including `realtime_auth`.
 
+### Linked host config files
+
+If a host config file is a symbolic link, pass its target file with `--host-config` to `connect` or `disconnect`. Both commands return exit code 3 when an edit would replace a symbolic link or, on Windows, a reparse point. Operations that need no change still report their usual result.
+
 ### Host config BOM handling (`deskdive connect`)
 
 `deskdive connect` uses a compiled descriptor table covering standard JSON hosts, GitHub Copilot CLI JSON, OpenCode JSON, and Codex TOML. When Windows PowerShell or other editors write JSON configuration files with a leading UTF-8 BOM (`EF BB BF`), DeskDive parses the file cleanly, updates only its own entry via atomic replacement, and preserves the original BOM header on disk.

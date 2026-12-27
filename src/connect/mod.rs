@@ -82,6 +82,8 @@ fn update(host: HostKind, binary: Option<&str>, path: Option<&Path>) -> io::Resu
             ConnectOutcome::AlreadyDisconnected
         });
     };
+    // Atomic replacement would detach a linked host config from its target.
+    crate::private_fs::reject_link(&path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

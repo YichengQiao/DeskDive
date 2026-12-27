@@ -103,6 +103,38 @@ fn opencode_disconnect_owns_legacy_and_pooled_entries_but_preserves_local_option
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn host_edits_preserve_config_symlinks_and_allow_explicit_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("config.json");
+    let target = dir.path().join("dotfile.json");
+    let exe = env::current_exe().unwrap();
+    let host = HostKind::ClaudeCode;
+    std::os::unix::fs::symlink("dotfile.json", &link).unwrap();
+
+    let add = || connect(host, &exe, Some(&link));
+    assert_eq!(add().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert!(link.is_symlink() && !target.exists());
+
+    fs::write(&target, "{}").unwrap();
+    assert_eq!(add().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "{}");
+    assert_eq!(disconnect(host, Some(&link)).unwrap(), AlreadyDisconnected);
+
+    assert_eq!(connect(host, &exe, Some(&target)).unwrap(), Added);
+    let registered = fs::read(&target).unwrap();
+    assert_eq!(add().unwrap(), AlreadyConnected);
+    let err = disconnect(host, Some(&link)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(fs::read(&target).unwrap(), registered);
+    assert_eq!(disconnect(host, Some(&target)).unwrap(), Removed);
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        std::path::Path::new("dotfile.json")
+    );
+}
+
 #[test]
 fn malformed_json_after_bom_reports_the_syntax_error_without_writing() {
     let dir = tempfile::tempdir().unwrap();
