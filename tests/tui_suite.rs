@@ -1411,8 +1411,50 @@ fn whitespace_paste_preserves_browsed_timeout_and_spaces_in_open_drafts() {
 }
 
 #[test]
+fn an_unbound_provider_still_checks_the_endpoint_scheme() {
+    let (_root, path, mut app) =
+        fixture("[providers.studio]\nkind='openai-compat'\nendpoint='wss://example.invalid/v1'\n");
+    let original = fs::read(&path).unwrap();
+    keys(&mut app, &[Char('2'), Char('e'), End, Up, Up, Enter]);
+    type_text(&mut app, "37");
+    keys(&mut app, &[Enter, End, Enter]);
+    assert_eq!(app.notice, Some(MsgKey::ModelsInvalidEndpoint));
+    assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn binding_a_provider_without_a_model_focuses_the_override_before_saving() {
+    for endpoint in ["", "endpoint='https://example.invalid/v1'\n"] {
+        let (_root, path, mut app) = fixture(&format!(
+            "[providers.studio]\nkind='openai-compat'\n{endpoint}"
+        ));
+        let original = fs::read(&path).unwrap();
+        keys(
+            &mut app,
+            &[Char('2'), Char('b'), Enter, End, Enter, End, Enter],
+        );
+        assert_eq!(app.notice, Some(MsgKey::ModelsRequired), "{endpoint}");
+        assert_eq!(fs::read(&path).unwrap(), original);
+        keys(&mut app, &[Enter]);
+        type_text(&mut app, "route-model");
+        keys(&mut app, &[Enter, Enter]);
+        assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+        let saved = AppConfig::from_file(&path).unwrap();
+        assert_eq!(
+            saved.routing.brain,
+            RoleRoute::WithModel {
+                provider: "studio".into(),
+                model: "route-model".into()
+            }
+        );
+        assert!(saved.providers["studio"].model.is_none());
+    }
+}
+
+#[test]
 fn editing_a_provider_uses_route_models_without_saving_them_as_defaults() {
     for routes in [
+        "",
         "brain={provider='studio',model='model-a'}",
         "brain={provider='studio',model='model-a'}\nverify={provider='studio',model='model-b'}",
     ] {

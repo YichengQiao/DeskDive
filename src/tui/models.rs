@@ -166,7 +166,7 @@ fn kind_of(p: &ProviderConfig) -> &str {
 }
 
 // A draft can have a known address before its model or generation options
-// are valid. Keep the full route checks for saving and binding.
+// are valid. Keep full route checks for active bindings.
 fn endpoint_preview(p: &ProviderConfig) -> Option<String> {
     if let Some(ep) = &p.endpoint {
         return Some(ep.clone());
@@ -240,11 +240,22 @@ fn shared(cfg: &AppConfig, p: &ProviderConfig, exclude: &str) -> Vec<String> {
         .map(|(name, _)| name.clone())
         .collect()
 }
+fn missing_required_model(p: &ProviderConfig) -> bool {
+    effective_model_id(p).is_none()
+        && Catalog
+            .resolve_protocol(p)
+            .is_ok_and(|protocol| requires_model(p.kind.trim(), protocol))
+}
+
 fn validate_endpoint(p: &ProviderConfig) -> Result<(), K> {
+    validate_address(p, endpoint(p))
+}
+
+fn validate_address(p: &ProviderConfig, address: Option<String>) -> Result<(), K> {
     let protocol = Catalog
         .resolve_protocol(p)
         .map_err(|_| K::ModelsInvalidRoute)?;
-    let Some(ep) = endpoint(p) else {
+    let Some(ep) = address else {
         return Err(if endpoint_preview(p).is_some() {
             K::ModelsInvalidRoute
         } else if protocol == WireProtocol::DashScopeRealtime {
@@ -446,19 +457,19 @@ impl ProviderForm {
             self.select(K::ModelsName);
             return Err(K::ModelsNameTaken);
         }
-        let mut address = validate_endpoint(&self.provider);
-        let mut missing_model = self.needs_model() && self.provider.model.is_none();
-        if let Some(original) = &self.original
-            && effective_model_id(&self.provider).is_none()
-            && Catalog
-                .resolve_protocol(&self.provider)
-                .is_ok_and(|protocol| requires_model(self.provider.kind.trim(), protocol))
+        if self.needs_model() && self.provider.model.is_none() {
+            self.select(K::ModelsModelId);
+            return Err(K::ModelsRequired);
+        }
+        let address = if let Some(original) = &self.original
+            && missing_required_model(&self.provider)
         {
-            // Check the actual route models without copying an override into the form.
+            // An unbound provider needs an address but has no route to resolve yet.
+            let mut address = validate_address(&self.provider, endpoint_preview(&self.provider));
             for (_, route) in cfg.routing.iter().filter(|(_, r)| r.provider() == original) {
                 let RoleRoute::WithModel { model, .. } = route else {
-                    missing_model = true;
-                    break;
+                    self.select(K::ModelsModelId);
+                    return Err(K::ModelsRequired);
                 };
                 address = validate_endpoint(&ProviderConfig {
                     model: Some(model.clone()),
@@ -468,11 +479,10 @@ impl ProviderForm {
                     break;
                 }
             }
-        }
-        if missing_model {
-            self.select(K::ModelsModelId);
-            return Err(K::ModelsRequired);
-        }
+            address
+        } else {
+            validate_endpoint(&self.provider)
+        };
         if let Err(k) = address {
             self.select(match k {
                 K::ModelsInvalidWorkspace => K::ModelsWorkspace,
@@ -1126,6 +1136,10 @@ impl Models {
                                         let mut p = p.clone();
                                         if model.is_some() {
                                             p.model = model.clone()
+                                        }
+                                        if missing_required_model(&p) {
+                                            *field = 1;
+                                            return Err(K::ModelsRequired);
                                         }
                                         validate_endpoint(&p)?;
                                     }
