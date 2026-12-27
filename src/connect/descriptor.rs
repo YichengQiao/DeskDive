@@ -83,6 +83,19 @@ pub(crate) fn codex_registration(raw: &str) -> io::Result<bool> {
 impl HostKind {
     /// An explicit config file takes precedence over the host default.
     pub(super) fn config_path(self, host_config: Option<&Path>) -> io::Result<PathBuf> {
+        if self == HostKind::OpenCode
+            && host_config.is_none()
+            && let Some(root) = std::env::var_os("XDG_CONFIG_HOME").filter(|p| !p.is_empty())
+        {
+            let root = Path::new(&root);
+            if !root.is_absolute() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "XDG_CONFIG_HOME must be an absolute path",
+                ));
+            }
+            return Ok(root.join("opencode/opencode.json"));
+        }
         let home = std::env::home_dir();
         if self == HostKind::GithubCopilot {
             return super::copilot_config_path(
