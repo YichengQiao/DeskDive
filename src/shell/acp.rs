@@ -9,11 +9,14 @@ use crate::connect::descriptor::{AttachmentTiming, ShellKind};
 use serde_json::{Value, json};
 use std::path::Path;
 
+const MAX_INLINE_PROMPT_BYTES: usize = 240 * 1024;
+
 const AGY_DESKTOP_PROMPT: &str = "\
 You are driving the user's live desktop through the attached DeskDive MCP server (`desktop_observe` and `desktop_act`).\n\
-- Use `desktop_observe` (fast HUD-free screenshot) and `desktop_act` (visual normalized point click, key chords, text/clipboard_paste, launch_app, focus_window) FIRST for all desktop GUI tasks.\n\
-- Do NOT waste turns reading external GUI driver skills (such as `cua-driver`) or dumping large Accessibility trees when `desktop_observe` shows the screen directly.\n\
-- Handle UI steps and native shortcuts autonomously without asking the user to know shortcuts: after observing the screen, either press standard OS shortcuts (e.g. on macOS `[\"Meta\",\"n\"]` for new chat/window/doc, `[\"Meta\",\"t\"]` new tab, `[\"Meta\",\"k\"]`/`[\"Meta\",\"f\"]` search, `[\"Meta\",\"l\"]` address bar, `[\"Return\"]` send) or click the visible button/input directly from the screenshot using normalized `(x, y)` coordinates with `return_observation: true`.\n\
+- When a screenshot image is attached inline to the user's message, it is a fresh live screenshot of the current screen: for read-only questions about what is on screen, answer directly from that attached image without calling `desktop_observe`.\n\
+- For desktop GUI actions, call `desktop_observe` with `max_size: [1280, 800]` (fast compact capture) once to obtain a fresh observation ID, then act with `desktop_act` (visual normalized point click, key chords, text/clipboard_paste, launch_app, focus_window) using `return_observation: true`.\n\
+- Do NOT waste turns reading external GUI driver skills (such as `cua-driver`) or dumping large Accessibility trees when visual screenshots show the screen directly.\n\
+- Handle UI steps and native shortcuts autonomously without asking the user to know shortcuts: either press standard OS shortcuts (e.g. on macOS `[\"Meta\",\"n\"]` for new chat/window/doc, `[\"Meta\",\"t\"]` new tab, `[\"Meta\",\"k\"]`/`[\"Meta\",\"f\"]` search, `[\"Meta\",\"l\"]` address bar, `[\"Return\"]` send) or click the visible button/input directly from the screenshot using normalized `(x, y)` coordinates.\n\
 - Interpret minor voice-recognition homophones naturally from context (e.g. Chinese \"新绘画\" means \"新会话\" in a chat app).\n\
 - Keep replies concise (1-3 sentences) because they render in a compact floating HUD card.";
 
@@ -21,11 +24,13 @@ pub(super) struct Acp {
     kind: ShellKind,
     auto_approve: bool,
     has_mcp: bool,
+    supports_image: bool,
     model: Option<String>,
     configuring: bool,
     phase: ShellPhase,
     setup: Value,
     prompt: String,
+    image_jpeg_b64: Option<String>,
     session: Option<String>,
     resumable: bool,
     waiting: bool,
@@ -53,11 +58,13 @@ impl Acp {
             kind,
             auto_approve,
             has_mcp: !servers.is_empty(),
+            supports_image: false,
             model: model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()),
             configuring: false,
             phase: ShellPhase::Starting,
             setup: json!({"cwd":cwd,"mcpServers":servers}),
             prompt: run.prompt.clone(),
+            image_jpeg_b64: run.image_jpeg_b64.clone(),
             session: run.resume.as_ref().map(|h| h.0.clone()),
             resumable: false,
             waiting: run.mcp.is_some() && timing == AttachmentTiming::EarlyBeforePrompt,
@@ -91,6 +98,7 @@ impl Acp {
             return Err(ShellProtocolUnsupported.into());
         }
         let caps = &result["agentCapabilities"];
+        self.supports_image = caps["promptCapabilities"]["image"] == true;
         let resume = caps["sessionCapabilities"]["resume"]
             .as_object()
             .is_some_and(|options| options.is_empty());
@@ -147,13 +155,22 @@ impl Acp {
             }
             self.opened = false;
             let prompt = std::mem::take(&mut self.prompt);
-            self.request(
-                ShellPhase::Prompting,
-                3,
-                "session/prompt",
-                json!({"sessionId":self.session, "prompt":[{"type":"text","text":prompt}]}),
-                emit,
-            );
+            let image = self.image_jpeg_b64.take().filter(|_| self.supports_image);
+            let mut params =
+                json!({"sessionId":self.session, "prompt":[{"type":"text","text":prompt}]});
+            if let Some(data) = image {
+                let candidate = json!({
+                    "sessionId": self.session,
+                    "prompt": [
+                        {"type": "image", "data": data, "mimeType": "image/jpeg"},
+                        {"type": "text", "text": prompt}
+                    ]
+                });
+                if candidate.to_string().len() <= MAX_INLINE_PROMPT_BYTES {
+                    params = candidate;
+                }
+            }
+            self.request(ShellPhase::Prompting, 3, "session/prompt", params, emit);
         }
     }
 

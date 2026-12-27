@@ -553,6 +553,7 @@ fn custom_codex_off_checks_the_child_home() {
         run_id: Uuid::new_v4(),
         cwd,
         prompt: String::new(),
+        image_jpeg_b64: None,
         resume: None,
         mcp: None,
     };

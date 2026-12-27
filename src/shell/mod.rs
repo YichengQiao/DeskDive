@@ -28,6 +28,7 @@ pub(crate) struct ShellRun {
     pub run_id: Uuid,
     pub cwd: PathBuf,
     pub prompt: String,
+    pub image_jpeg_b64: Option<String>,
     pub resume: Option<ResumeHandle>,
     pub mcp: Option<McpBinding>,
 }

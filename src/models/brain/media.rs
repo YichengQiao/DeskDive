@@ -180,6 +180,14 @@ async fn encode(
     .map_err(|_| ModelError::Unavailable("Image encoder".into()))?
 }
 
+pub(crate) async fn encode_jpeg_base64(
+    frame: Arc<RgbaImage>,
+    limit: (u32, u32),
+    max_bytes: usize,
+) -> Option<String> {
+    encode(frame, limit, max_bytes, None).await.ok()
+}
+
 pub fn tool_result(result: ResultMsg) -> Value {
     result.wire_payload()
 }

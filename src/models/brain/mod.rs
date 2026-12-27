@@ -246,6 +246,7 @@ pub(crate) fn build_with_motor(
 }
 
 pub use media::Vision;
+pub(crate) use media::encode_jpeg_base64;
 pub use trace::{with_standalone_trace, with_standalone_trace_sink};
 
 pub(crate) fn gemini_http_operational() -> bool {

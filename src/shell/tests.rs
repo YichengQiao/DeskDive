@@ -24,6 +24,7 @@ fn invocation(cwd: &Path, desktop: bool) -> ShellRun {
         run_id,
         cwd: cwd.to_owned(),
         prompt: "one prompt".into(),
+        image_jpeg_b64: None,
         resume: None,
         mcp: desktop.then(|| McpBinding {
             executable: std::env::current_exe().unwrap(),
@@ -379,6 +380,91 @@ fn agy_desktop_session_appends_visual_first_prompt_only_when_supported() {
         .unwrap(),
     );
     assert!(open_plain[0]["params"].get("_meta").is_none());
+}
+
+#[test]
+fn acp_attaches_inline_image_only_when_advertised_and_within_record_budget() {
+    let cwd = std::env::current_dir().unwrap();
+    let mut run = invocation(&cwd, false);
+    run.image_jpeg_b64 = Some("AAAA".into());
+    let mut driver = Driver::Acp(
+        acp::Acp::new(
+            ShellKind::Agy,
+            AttachmentTiming::None,
+            false,
+            None,
+            &run,
+            &cwd,
+        )
+        .unwrap(),
+    );
+    tick(&mut driver, WireInput::Started).unwrap();
+    feed(
+        &mut driver,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"promptCapabilities": {"image": true}}
+            }
+        }),
+    )
+    .unwrap();
+    let sent = writes(
+        &feed(
+            &mut driver,
+            json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"session-X"}}),
+        )
+        .unwrap(),
+    );
+    assert_eq!(sent[0]["method"], "session/prompt");
+    assert_eq!(
+        sent[0]["params"]["prompt"],
+        json!([
+            {"type": "image", "data": "AAAA", "mimeType": "image/jpeg"},
+            {"type": "text", "text": "one prompt"}
+        ])
+    );
+
+    // Oversized images fall back cleanly to text-only instead of exceeding the pipe limit.
+    let mut big_run = invocation(&cwd, false);
+    big_run.image_jpeg_b64 = Some("A".repeat(250 * 1024));
+    let mut big_driver = Driver::Acp(
+        acp::Acp::new(
+            ShellKind::Agy,
+            AttachmentTiming::None,
+            false,
+            None,
+            &big_run,
+            &cwd,
+        )
+        .unwrap(),
+    );
+    tick(&mut big_driver, WireInput::Started).unwrap();
+    feed(
+        &mut big_driver,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"promptCapabilities": {"image": true}}
+            }
+        }),
+    )
+    .unwrap();
+    let fallback = writes(
+        &feed(
+            &mut big_driver,
+            json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"session-X"}}),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        fallback[0]["params"]["prompt"],
+        json!([{"type": "text", "text": "one prompt"}])
+    );
 }
 
 #[test]

@@ -415,13 +415,14 @@ impl Owner {
         self.shell.local = None;
         self.command_acted = false;
         let origin = self.proposal_origin();
-        let run = ShellRun {
+        let mut run = ShellRun {
             profile: ShellProfileId(name),
             origin: origin.clone(),
             surface: self.binding.reference,
             run_id,
             cwd: cwd.clone(),
             prompt,
+            image_jpeg_b64: None,
             resume: self.shell.resume.take().map(|(_, handle)| handle),
             mcp,
         };
@@ -434,15 +435,37 @@ impl Owner {
         let (tx, progress) = mpsc::channel(16);
         let (fail, revoked) = watch::channel(None);
         let cancel = CancellationToken::new();
-        let task = tokio::spawn(shell::run(
-            run,
-            profile,
-            deadline,
-            rx,
-            cancel.clone(),
-            tx,
-            fail,
-        ));
+        let caps = self.desktop.capabilities();
+        let inline_capture = (profile.desktop_required()
+            && profile.kind == crate::connect::descriptor::ShellKind::Agy
+            && caps.capture
+            && caps.capture_exclusion)
+            .then(|| {
+                (
+                    self.desktop.clone(),
+                    crate::desktop::CaptureRequest {
+                        monitor_id: self.config.capture.monitor_id.clone(),
+                        max_size: Some((1280, 800)),
+                    },
+                )
+            });
+        let run_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            if let Some((desktop, request)) = inline_capture
+                && let Ok(Ok(obs)) = tokio::time::timeout(
+                    Duration::from_millis(350),
+                    desktop.observe_passive(request),
+                )
+                .await
+            {
+                // Transient in-memory 1280x800 JPEG bounded under 150 KiB raw (~200 KiB b64),
+                // zero disk writes; Observation is dropped right after encoding.
+                run.image_jpeg_b64 =
+                    crate::models::brain::encode_jpeg_base64(obs.frame, (1280, 800), 150 * 1024)
+                        .await;
+            }
+            shell::run(run, profile, deadline, rx, run_cancel, tx, fail).await
+        });
         self.shell.generation += 1;
         self.shell.terminal = None;
         self.shell.active = Some(Invocation {
