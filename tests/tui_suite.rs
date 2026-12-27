@@ -1722,6 +1722,36 @@ fn pending_paste_replays_past_a_failed_enter_only_while_the_draft_stays_open() {
 }
 
 #[test]
+fn speech_binding_keeps_passthrough_when_only_the_brain_route_has_a_model() {
+    for speech in ["passthrough", "disabled"] {
+        let (_root, path, mut app) = fixture(&format!(
+            "brain={{provider='studio',model='voice-a'}}\nspeech='{speech}'\n[providers.studio]\nkind='openai-realtime'\n"
+        ));
+        let original = AppConfig::from_file(&path).unwrap();
+        keys(&mut app, &[Char('2'), End, Enter]);
+        assert!(draw(&app, 100, 28).contains("Pass audio to Brain"));
+        if speech == "disabled" {
+            keys(&mut app, &[Down]);
+        }
+        keys(&mut app, &[Enter, Enter]);
+        assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+        let saved = AppConfig::from_file(&path).unwrap();
+        assert_eq!(saved.routing.speech.provider(), "passthrough");
+        assert_eq!(saved.routing.brain, original.routing.brain);
+        assert_eq!(saved.providers, original.providers);
+    }
+}
+
+#[test]
+fn text_only_brain_override_does_not_offer_audio_passthrough() {
+    let (_root, _path, mut app) = fixture(
+        "brain={provider='studio',model='text-a'}\n[providers.studio]\nkind='openai-compat'\n",
+    );
+    keys(&mut app, &[Char('2'), End, Enter]);
+    assert!(!draw(&app, 100, 28).contains("Pass audio to Brain"));
+}
+
+#[test]
 fn binding_paste_edits_only_the_model_override() {
     let (_root, path, mut app) = fixture("[providers.studio]\nkind='ollama'\nmodel='abc'\n");
     keys(&mut app, &[Char('2'), Char('b'), Enter]);

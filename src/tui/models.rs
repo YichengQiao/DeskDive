@@ -84,10 +84,9 @@ fn destinations(cfg: &AppConfig, role: Role) -> Vec<String> {
         Role::Decide => vec!["local", "disabled"],
     };
     if role == Role::Speech
-        && let Some(p) = cfg.providers.get(cfg.routing.brain.provider())
-        && Catalog
-            .resolve_provider(cfg.routing.brain.provider(), p, Role::Brain)
-            .is_ok_and(|r| r.capabilities.duplex_audio)
+        && let Ok(plan) = crate::models::RoutePlan::resolve(cfg, &Catalog)
+        && let crate::models::BrainPlan::Remote(brain) = plan.brain
+        && brain.capabilities.duplex_audio
     {
         names.push("passthrough")
     }
