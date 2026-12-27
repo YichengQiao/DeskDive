@@ -960,9 +960,16 @@ mod tests {
                     "ALL_PROXY",
                     format!("http://user:private@{}", proxy.local_addr().unwrap()),
                 );
-            if case == "bypass" {
-                child.env("NO_PROXY", "127.0.0.1");
-            } else if case == "invalid" {
+            // Keep OS loopback exclusions out of the proxy cases, even on Windows.
+            child.env(
+                "NO_PROXY",
+                if case == "bypass" {
+                    "127.0.0.1"
+                } else {
+                    "unused.invalid"
+                },
+            );
+            if case == "invalid" {
                 child.env("HTTP_PROXY", "unsupported://user:private@127.0.0.1");
             }
             let serve = async {

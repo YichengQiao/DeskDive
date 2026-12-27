@@ -1506,6 +1506,8 @@ fn doctor_auth_uses_the_proxy_and_separates_route_evidence_without_fallback() {
             .env("USERPROFILE", home.path())
             .env("TEST_KEY", "key-secret")
             .env("HTTP_PROXY", &route)
+            // An empty bypass list lets the system matcher import OS loopback exclusions.
+            .env("NO_PROXY", "unused.invalid")
             .args(["doctor", "--json", "--auth", "--config"])
             .arg(&config);
         #[cfg(windows)]
