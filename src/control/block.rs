@@ -71,6 +71,11 @@ fn default_click_count() -> u8 {
     1
 }
 
+// Older IPC readers reject unknown step fields, even on plain update.block requests.
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    value == &T::default()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActionBlockStep {
@@ -83,9 +88,9 @@ pub enum ActionBlockStep {
         button: MouseButton,
         #[serde(default = "default_click_count")]
         count: u8,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_default")]
         modifiers: Vec<crate::models::ClickModifier>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_default")]
         transition: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         option: Option<String>,
@@ -98,9 +103,9 @@ pub enum ActionBlockStep {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<Target>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_default")]
         mode: crate::models::TextMode,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_default")]
         mechanism: crate::models::TextMechanism,
     },
     PressKey {

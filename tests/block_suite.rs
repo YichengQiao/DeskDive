@@ -15,6 +15,35 @@ use support::{Harness, config, envelope};
 use tokio::time::{Duration, timeout};
 use tokio_util::sync::CancellationToken;
 
+#[test]
+fn plain_steps_keep_the_legacy_wire_shape_in_blocks_and_workflows() {
+    use serde_json::{from_value, json, to_value};
+
+    let steps = json!([
+        {"click":{"target":{"point":{"x":0.5,"y":0.5}},"button":"left","count":1}},
+        {"type_text":{"text":"hello"}}
+    ]);
+    let block: ActionBlock = from_value(steps.clone()).unwrap();
+    assert_eq!(to_value(block).unwrap(), steps);
+    let workflow = json!({"steps": steps});
+    let parsed: Workflow = from_value(workflow.clone()).unwrap();
+    assert_eq!(to_value(parsed).unwrap(), workflow);
+}
+
+#[test]
+fn non_default_workflow_fields_survive_serialization() {
+    use serde_json::{from_value, json, to_value};
+
+    let target = json!({"point":{"x":0.5,"y":0.5}});
+    let workflow = json!({"steps":[
+        {"click":{"target":target,"button":"left","count":1,"modifiers":["shift"]}},
+        {"click":{"target":target,"button":"left","count":1,"transition":true}},
+        {"type_text":{"target":target,"text":"hello","mode":"replace","mechanism":"set_value"}}
+    ]});
+    let parsed: Workflow = from_value(workflow.clone()).unwrap();
+    assert_eq!(to_value(parsed).unwrap(), workflow);
+}
+
 fn text(value: &str) -> ActionBlockStep {
     ActionBlockStep::TypeText {
         text: value.into(),
