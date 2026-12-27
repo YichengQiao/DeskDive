@@ -48,19 +48,17 @@ fn normalized(text: &str) -> String {
 impl LocalDecider {
     fn classify(&self, transcript: &str, lines: &[String]) -> AddressabilityVerdict {
         use AddressabilityVerdict::*;
-        let text = normalized(transcript);
+        let command = if self.wake_words.is_empty() {
+            transcript
+        } else if let Some(command) =
+            crate::models::speech::strip_wake_word(&self.wake_words, transcript)
+        {
+            command
+        } else {
+            return Ignore;
+        };
+        let text = normalized(command);
         let mut phrase = text.as_str();
-        if !self.wake_words.is_empty() {
-            let Some(rest) = self.wake_words.iter().find_map(|word| {
-                let word = normalized(word);
-                let rest = text.strip_prefix(&word)?;
-                (!word.is_empty() && (rest.is_empty() || rest.starts_with(' ') || !word.is_ascii()))
-                    .then_some(rest.trim_start())
-            }) else {
-                return Ignore;
-            };
-            phrase = rest;
-        }
         for prefix in [
             "could you ",
             "can you ",

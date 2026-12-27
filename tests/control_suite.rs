@@ -8013,28 +8013,43 @@ async fn wake_words_with_local_decider_do_not_drop_stripped_command() {
     use deskdive::models::{LocalDecider, SpeechEvent::*};
     let recorder = Recorder::listening(true);
     let io = &recorder.io;
-    let control = start_control(
+    let words = vec!["Dive".to_string(), "Dive Assistant".to_string()];
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let control = ControlHandle::start_with_runtime(
         ControlConfig {
             wake_enabled: true,
-            wake_words: vec!["Dive".into()],
+            wake_words: words.clone(),
             ..config()
         },
         io.clone(),
         recorder.clone(),
         Some(io.clone()),
         ModelBundle {
-            decider: Arc::new(LocalDecider {
-                wake_words: vec!["Dive".into()],
-            }),
+            decider: Arc::new(LocalDecider { wake_words: words }),
             speech: recorder.clone(),
             brain: io.clone(),
             motor: io.clone(),
             verify: io.clone(),
             capabilities: io.capabilities,
         },
+        ControlRuntime {
+            transcript: Some(Arc::new(move |entry| {
+                if let TranscriptEntry::Ignored { reason, text } = entry {
+                    tx.send((reason, text.to_owned())).unwrap();
+                }
+            })),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
+    let chatter = "Dive Assistant, thanks";
+    recorder.recognition.push(Ok(Final(chatter.into())));
+    assert_eq!(
+        timeout(Duration::from_secs(2), rx.recv()).await.unwrap(),
+        Some(("not_addressed", chatter.to_owned()))
+    );
+    assert!(io.brain_inputs.lock().unwrap().is_empty());
     recorder
         .recognition
         .push(Ok(Partial("Dive, click Save".into())));

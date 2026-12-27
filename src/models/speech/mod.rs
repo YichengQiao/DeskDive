@@ -15,6 +15,25 @@ use super::{
     VoiceGateState, exchange::usage::Billing,
 };
 
+/// Match before normalizing punctuation so the local decision and the
+/// command sent by the controller use the same longest wake phrase.
+pub(crate) fn strip_wake_word<'a>(words: &[String], text: &'a str) -> Option<&'a str> {
+    let text = text.trim_start();
+    let separator = |c: char| c.is_whitespace() || ",:，：!！".contains(c);
+    words
+        .iter()
+        .map(|w| w.trim())
+        .filter(|w| !w.is_empty())
+        .filter_map(|word| {
+            let prefix = text.get(..word.len())?;
+            let rest = &text[word.len()..];
+            (prefix.eq_ignore_ascii_case(word)
+                && (!word.is_ascii() || rest.starts_with(separator) || rest.is_empty()))
+            .then(|| rest.trim_start_matches(separator))
+        })
+        .min_by_key(|s| s.len())
+}
+
 /// Already-transcribed input bypasses STT. Speech::open accepts only PCM, so
 /// passthrough also forwards raw audio unchanged for an audio-capable brain.
 pub fn passthrough(text: impl Into<String>) -> SpeechEvent {

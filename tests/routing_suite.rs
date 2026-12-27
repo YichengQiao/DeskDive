@@ -2996,6 +2996,43 @@ async fn local_decider_distinguishes_instructions_and_requires_the_configured_wa
 }
 
 #[tokio::test]
+async fn local_decider_classifies_the_command_after_the_longest_wake_word() {
+    use deskdive::models::{AddressabilityVerdict::*, Decider, LocalDecider};
+    for (short, long, instruction, chatter) in [
+        (
+            "Hey",
+            "Hey Dive",
+            "  HEY Dive, click Save",
+            "Hey Dive, thanks",
+        ),
+        ("小", "小助手", "小助手打开文件", "小助手谢谢"),
+    ] {
+        for words in [[short, long], [long, short]] {
+            let local = LocalDecider {
+                wake_words: words.map(String::from).to_vec(),
+            };
+            for (text, expected) in [(instruction, Command), (chatter, Ignore)] {
+                assert_eq!(
+                    local.addressability(ctx(), text.into()).await.unwrap(),
+                    expected,
+                    "{words:?}: {text}"
+                );
+            }
+        }
+    }
+    // Punctuation within a configured phrase is significant to the Owner.
+    let local = LocalDecider {
+        wake_words: vec!["Hey Dive".into()],
+    };
+    for text in ["Hey, Dive click Save", "Hey Diver click Save"] {
+        assert_eq!(
+            local.addressability(ctx(), text.into()).await.unwrap(),
+            Ignore
+        );
+    }
+}
+
+#[tokio::test]
 async fn local_decider_requires_clear_visual_and_label_evidence_and_reviews_risk() {
     use deskdive::{
         control::Update,
