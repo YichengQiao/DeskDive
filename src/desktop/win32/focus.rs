@@ -825,4 +825,47 @@ mod tests {
             "PILL_PROPERTY window {pill_id} must be excluded from enumeration"
         );
     }
+
+    #[test]
+    #[ignore = "Requires a Windows shell. Reads only shell window metadata, no pixels or titles."]
+    fn shell_app_coverage_380() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetShellWindow};
+        let _pixels = PhysicalPixels::enter().unwrap();
+        let class: Vec<u16> = "Shell_TrayWnd".encode_utf16().chain([0]).collect();
+        // SAFETY: null means no title filter. The class buffer is NUL-terminated.
+        let taskbar = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+        // SAFETY: this retrieves the shell handle without changing it.
+        let desktop = unsafe { GetShellWindow() };
+        for (role, hwnd) in [("desktop", desktop), ("taskbar", taskbar)] {
+            assert!(!hwnd.is_null(), "{role} not found");
+            let class = window_class(hwnd).unwrap();
+            let window = WindowProcess::query(hwnd).unwrap();
+            let app = process_name(window.handle.as_ref().unwrap()).unwrap();
+            let source = outer_bounds(hwnd).unwrap();
+            assert!(source.width > 0 && source.height > 0);
+            let probe = |entry: &str| window_coverage(hwnd, source, &[entry.to_owned()]);
+            let by_app = probe(&app);
+            let by_class = probe(&class);
+            let other = probe("unrelated-380.exe");
+            assert_eq!(process_id(hwnd), Some(window.pid));
+            println!("SHELL380 {role} {class} {app} {by_app:?} {by_class:?} {other:?}");
+            assert_eq!(by_app, AppCoverage::Excluded);
+            assert_eq!(by_class, AppCoverage::Excluded);
+            assert_eq!(other, AppCoverage::Covered);
+            use win32_plan::observation_apps::Policy;
+            let allowed = [app.clone()];
+            let denied = [class.clone()];
+            let check = |observable: &[String], excluded: &[String]| {
+                Policy {
+                    observable,
+                    excluded,
+                }
+                .window(source, Some(source), || (Some(&app), Some(&class)))
+            };
+            assert_eq!(check(&allowed, &[]), AppCoverage::Covered);
+            assert_eq!(check(&denied, &[]), AppCoverage::Excluded);
+            assert_eq!(check(&allowed, &denied), AppCoverage::Excluded);
+            assert_eq!(check(&allowed, &allowed), AppCoverage::Excluded);
+        }
+    }
 }

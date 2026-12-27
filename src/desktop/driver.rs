@@ -468,6 +468,20 @@ async fn capture(driver: &impl Driver, request: CaptureRequest) -> Result<Captur
 }
 
 fn capture_frame(driver: &impl Driver, request: CaptureRequest) -> Result<Capture, DesktopError> {
+    capture_frame_checked(
+        driver,
+        request,
+        |bounds, apps| driver.app_coverage(bounds, apps),
+        |apps, name| !semantic::app_excluded(apps, || name),
+    )
+}
+
+fn capture_frame_checked(
+    driver: &impl Driver,
+    request: CaptureRequest,
+    app_coverage: impl Fn(Rect, &[String]) -> AppCoverage,
+    foreground_allowed: impl Fn(&[String], Option<&str>) -> bool,
+) -> Result<Capture, DesktopError> {
     let monitors = driver.monitors()?;
     let bounds = CoordinateMapper::new(monitors.clone())?.bounds(request.monitor_id.as_deref())?;
     let (w, h) = request.max_size.unwrap_or((bounds.width, bounds.height));
@@ -477,7 +491,7 @@ fn capture_frame(driver: &impl Driver, request: CaptureRequest) -> Result<Captur
 
     let apps = driver.core().excluded_apps();
     let coverage = || {
-        if driver.app_coverage(bounds, apps) != AppCoverage::Covered {
+        if app_coverage(bounds, apps) != AppCoverage::Covered {
             return Err(DesktopError::Unavailable(
                 "App exclusion coverage failed".into(),
             ));
@@ -489,7 +503,7 @@ fn capture_frame(driver: &impl Driver, request: CaptureRequest) -> Result<Captur
         let (window, identity) = driver
             .active_window(apps)?
             .filter(|(w, id)| {
-                !id.id.trim().is_empty() && !semantic::app_excluded(apps, || w.app.as_deref())
+                !id.id.trim().is_empty() && foreground_allowed(apps, w.app.as_deref())
             })
             .unzip();
         let geometry = window.as_ref().and_then(|w| {
@@ -1329,6 +1343,93 @@ mod tests {
         assert!(proof.capabilities(true).input_injection);
         assert!(!proof.supports_hold(true));
         assert!(!proof.supports_confirmation(true));
+    }
+
+    #[test]
+    fn observation_380_checks_the_entire_source_before_and_after_capture() {
+        use crate::desktop::win32_plan::observation_apps::Policy;
+        use std::cell::Cell;
+        let policy = Policy {
+            observable: &["editor.exe".into()],
+            excluded: &[],
+        };
+        for (before, after, expected_checks, released) in [
+            (Some("other.exe"), Some("editor.exe"), 1, false),
+            (Some("editor.exe"), Some("other.exe"), 2, false),
+            (Some("editor.exe"), None, 2, false),
+            (Some("editor.exe"), Some("editor.exe"), 2, true),
+        ] {
+            let driver = RecordedDriver::default();
+            let full = driver.monitors().unwrap()[0].bounds;
+            let edge = Rect {
+                x: full.x + full.width as i32 - 1,
+                y: full.y,
+                width: 1,
+                height: 1,
+            };
+            let checks = Cell::new(0);
+            let request = CaptureRequest {
+                max_size: Some((64, 64)),
+                ..Default::default()
+            };
+            let result = capture_frame_checked(
+                &driver,
+                request,
+                |bounds, _| {
+                    assert_eq!(bounds, full);
+                    checks.set(checks.get() + 1);
+                    let app = if driver.capture_start.get().is_some() {
+                        after
+                    } else {
+                        before
+                    };
+                    policy.window(bounds, Some(edge), || (app, None))
+                },
+                |_, name| policy.identity(name, None) == AppCoverage::Covered,
+            );
+            assert_eq!(checks.get(), expected_checks);
+            assert_eq!(driver.capture_start.get().is_some(), expected_checks == 2);
+            assert_eq!(result.is_ok(), released);
+            if !released {
+                assert!(matches!(result, Err(DesktopError::Unavailable(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn observation_380_keeps_disjoint_foreground_metadata_out_of_an_allowed_frame() {
+        use crate::desktop::win32_plan::observation_apps::Policy;
+        let policy = Policy {
+            observable: &["editor.exe".into()],
+            excluded: &[],
+        };
+        for (app, visible) in [
+            (Some("editor.exe"), true),
+            (Some("other.exe"), false),
+            (None, false),
+        ] {
+            let driver = RecordedDriver::default();
+            let full = driver.monitors().unwrap()[0].bounds;
+            let outside = Rect {
+                x: full.x + full.width as i32,
+                ..full
+            };
+            let (mut window, _) = driver.desktop.active_window(&[]).unwrap().unwrap();
+            window.bounds = Some(outside);
+            window.title = "other screen".into();
+            window.app = app.map(str::to_owned);
+            driver.desktop.set_active_window(Some(window));
+            let captured = capture_frame_checked(
+                &driver,
+                CaptureRequest::default(),
+                |source, _| policy.window(source, Some(outside), || panic!("disjoint")),
+                |_, name| policy.identity(name, None) == AppCoverage::Covered,
+            )
+            .unwrap();
+            assert_eq!(captured.observation.active_window.is_some(), visible);
+            assert_eq!(captured.identity.is_some(), visible);
+            assert_eq!(captured.geometry.is_some(), visible);
+        }
     }
 
     #[test]

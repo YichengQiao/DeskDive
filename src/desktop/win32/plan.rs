@@ -49,6 +49,24 @@ pub(super) fn window_coverage(
     if apps.is_empty() {
         return AppCoverage::Covered;
     }
+    overlapping_window(source, bounds, || {
+        let Some(app) = identify().filter(|id| !id.trim().is_empty()) else {
+            return AppCoverage::Uncertain;
+        };
+        if super::semantic::app_excluded(apps, || Some(app)) {
+            AppCoverage::Excluded
+        } else {
+            AppCoverage::Covered
+        }
+    })
+}
+
+#[cfg(any(windows, test))]
+fn overlapping_window(
+    source: Rect,
+    bounds: Option<Rect>,
+    check: impl FnOnce() -> AppCoverage,
+) -> AppCoverage {
     let Some(bounds) = bounds else {
         return AppCoverage::Uncertain;
     };
@@ -62,13 +80,97 @@ pub(super) fn window_coverage(
     {
         return AppCoverage::Covered;
     }
-    let Some(app) = identify().filter(|id| !id.trim().is_empty()) else {
-        return AppCoverage::Uncertain;
-    };
-    if super::semantic::app_excluded(apps, || Some(app)) {
-        AppCoverage::Excluded
-    } else {
-        AppCoverage::Covered
+    check()
+}
+
+// Issue #380 design exercise only. No new setting is accepted by a release build.
+#[cfg(test)]
+pub(crate) mod observation_apps {
+    use super::{AppCoverage, Rect, overlapping_window};
+    use crate::desktop::semantic::app_excluded;
+
+    #[derive(Default)]
+    pub(crate) struct Policy<'a> {
+        pub(crate) observable: &'a [String],
+        pub(crate) excluded: &'a [String],
+    }
+
+    impl Policy<'_> {
+        pub(crate) fn identity(&self, app: Option<&str>, class: Option<&str>) -> AppCoverage {
+            use AppCoverage::*;
+            if self.observable.is_empty() && self.excluded.is_empty() {
+                return Covered;
+            }
+            if class.is_some_and(|name| app_excluded(self.excluded, || Some(name))) {
+                return Excluded;
+            }
+            let Some(name) = app.filter(|s| !s.trim().is_empty()) else {
+                return Uncertain;
+            };
+            // A class can deny an executable, but cannot grant access to one.
+            if app_excluded(self.excluded, || Some(name))
+                || (!self.observable.is_empty()
+                    && !self
+                        .observable
+                        .iter()
+                        .any(|entry| entry.trim().to_lowercase() == name.trim().to_lowercase()))
+            {
+                Excluded
+            } else {
+                Covered
+            }
+        }
+
+        pub(crate) fn window<'a>(
+            &self,
+            source: Rect,
+            bounds: Option<Rect>,
+            identify: impl FnOnce() -> (Option<&'a str>, Option<&'a str>),
+        ) -> AppCoverage {
+            if self.observable.is_empty() && self.excluded.is_empty() {
+                return AppCoverage::Covered;
+            }
+            overlapping_window(source, bounds, || {
+                let (app, class) = identify();
+                self.identity(app, class)
+            })
+        }
+    }
+
+    #[test]
+    fn observation_380_skips_disjoint_windows_but_not_a_one_pixel_overlap() {
+        use AppCoverage::*;
+        let policy = Policy {
+            observable: &["Explorer.exe".into()],
+            excluded: &[],
+        };
+        let source = Rect {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let other = Rect { x: 0, ..source };
+        let skip = || panic!("unnecessary identity lookup");
+        assert_eq!(Policy::default().window(source, None, skip), Covered);
+        assert_eq!(policy.window(source, None, skip), Uncertain);
+        assert_eq!(policy.window(source, Some(other), skip), Covered);
+        let bounds = Some(Rect { x: -1, ..other });
+        assert_eq!(
+            policy.window(source, bounds, || (None, Some("Progman"))),
+            Uncertain
+        );
+        assert_eq!(
+            policy.window(source, bounds, || (Some("other.exe"), None)),
+            Excluded
+        );
+        assert_eq!(
+            policy.window(source, bounds, || (
+                Some("EXPLORER.EXE"),
+                Some("Shell_TrayWnd")
+            )),
+            Covered
+        );
     }
 }
 

@@ -1011,6 +1011,52 @@ mod tests {
     }
 
     #[test]
+    fn observation_380_semantic_snapshot_uses_the_same_identity_gate() {
+        use crate::desktop::{AppCoverage::*, win32_plan::observation_apps::Policy};
+        let allowed = [" Editor.exe ".into(), "Both.exe".into()];
+        let excluded = ["both.exe".into(), "PrivateClass".into()];
+        let policy = Policy {
+            observable: &allowed,
+            excluded: &excluded,
+        };
+        for (app, class, expected) in [
+            (Some("EDITOR.EXE"), Some("EditorWindow"), Covered),
+            (Some("editor.exe.helper"), Some("editor.exe"), Excluded),
+            (Some("both.exe"), None, Excluded),
+            (Some("editor.exe"), Some("PrivateClass"), Excluded),
+            (Some("other.exe"), Some("EditorWindow"), Excluded),
+            (None, Some("editor.exe"), Uncertain),
+            (Some(" "), None, Uncertain),
+        ] {
+            let identity = window(app);
+            let verdict = policy.identity(identity.app.as_deref(), class);
+            assert_eq!(verdict, expected);
+            // Model the check before UIA traversal. Never build a denied root.
+            let snapshot = (verdict == Covered)
+                .then(|| {
+                    SnapshotBuilder::new(
+                        BINDING,
+                        8,
+                        identity,
+                        policy.excluded,
+                        LIMITS,
+                        Instant::now(),
+                    )
+                })
+                .transpose()
+                .unwrap();
+            assert_eq!(snapshot.is_some(), expected == Covered);
+        }
+        let deny_only = Policy {
+            observable: &[],
+            excluded: &excluded,
+        };
+        assert_eq!(deny_only.identity(Some("other.exe"), None), Covered);
+        assert_eq!(deny_only.identity(Some("Both.exe"), None), Excluded);
+        assert_eq!(deny_only.identity(None, None), Uncertain);
+    }
+
+    #[test]
     fn app_filter_is_lazy_exact_and_fails_closed() {
         assert!(!app_excluded::<String>(&[], || panic!("unnecessary probe")));
         let excluded = [" Com.Example.Editor ".into()];
