@@ -1009,6 +1009,7 @@ pub struct ControlConfig {
     pub action_block_enabled: bool,
     pub guide_high_contrast: bool,
     pub motion_trail: bool,
+    pub guide_clear_on_hover: bool,
     pub wake_enabled: bool,
     pub wake_words: Vec<String>,
     pub early_asr_ms: u64,
@@ -1051,6 +1052,7 @@ impl From<&crate::config::AppConfig> for ControlConfig {
             memory: app.memory.clone(),
             guide_high_contrast: app.ui.guide_high_contrast,
             motion_trail: app.ui.motion_trail,
+            guide_clear_on_hover: app.ui.guide_clear_on_hover,
             ..Self::from(&app.control)
         }
     }
@@ -1084,6 +1086,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             action_block_enabled: settings.action_block_enabled,
             guide_high_contrast: false,
             motion_trail: false,
+            guide_clear_on_hover: false,
             wake_enabled: settings.wake_enabled,
             wake_words: settings.wake_words.clone(),
             early_asr_ms: settings.early_asr_ms,
