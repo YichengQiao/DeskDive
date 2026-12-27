@@ -2337,6 +2337,56 @@ fn point_scroll(post_action: &str, return_observation: bool) -> Value {
 }
 
 #[tokio::test]
+async fn client_managed_scroll_needs_fresh_feedback_after_observing() {
+    for remote in [false, true] {
+        for inline in [false, true] {
+            let io = Arc::new(Harness::default());
+            let control = io.start().await;
+            let next = |id| {
+                call(
+                    id,
+                    "desktop_act",
+                    json!({
+                        "action":{"scroll":{"target":{"point":{"x":0.75,"y":0.5}},"delta":1}},
+                        "post_action":"client_managed"
+                    }),
+                )
+            };
+            let mut requests = vec![
+                call(1, "desktop_observe", json!({})),
+                point_scroll("client_managed", inline),
+                next(3),
+            ];
+            if !inline {
+                requests.push(call(4, "desktop_observe", json!({})));
+                requests.push(next(5));
+            }
+            let replies = exchange_on(&control, remote, &requests).await;
+            let receipt: Value =
+                serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(receipt["status"], "executed");
+            assert_eq!(receipt["observation_id"], 1);
+            if inline {
+                assert_eq!(receipt["observation"]["observation_id"], 2);
+            } else {
+                let stale = &replies[2]["result"]["structuredContent"];
+                assert_eq!(stale["status"], "nack", "{stale}");
+                assert_eq!(stale["reason"], "Stale observation");
+            }
+            let last = &replies.last().unwrap()["result"]["structuredContent"];
+            assert_eq!(last["status"], "executed", "{last}");
+            assert_eq!(last["observation_id"], 2);
+            assert_eq!(io.captures.load(Ordering::Relaxed), 2);
+            assert!(io.checks.lock().unwrap().is_empty());
+            let applied = io.applied.lock().unwrap();
+            assert_eq!(applied.len(), 2);
+            assert_eq!((applied[0].0, applied[1].0), (1, 2));
+        }
+    }
+}
+
+#[tokio::test]
 async fn point_feedback_is_independent_of_verification_on_both_transports() {
     for remote in [false, true] {
         for (policy, status) in [("automatic", "verified"), ("client_managed", "executed")] {

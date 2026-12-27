@@ -106,6 +106,8 @@ Standard execution applies the active review policy. Guide refuses workflows. Dr
 
 `post_action = "client_managed"` is limited to point moves, clicks and scrolls. It skips optional verification while retaining intervention, review and progress checks. A client can still ask for an image on these actions. The legacy `update.block` stays behind `control.action_block_enabled`.
 
+For consecutive point actions after a full `desktop_observe`, keep the client's view current. For example, a `client_managed` scroll can report `status: "executed"` with `observation_id: 1` and return a JPEG with `observation.observation_id: 2`. The first ID identifies the frame used for the scroll. The next implicit action uses the delivered frame (2). If you did not request an image or it was unavailable, call `desktop_observe` before the next point action. Reusing the old view can produce `nack` with `Stale observation`. Do not repeat an executed scroll to get its image.
+
 ### Foreground agent requests
 
 With `shell_v1` in `StatusCurrent`, select a configured profile or pass an empty profile to select the local Brain. A caller generates a UUID for `Start` and uses the same ID for `Read` or `Cancel`. If the acknowledgement is lost, read the result without replaying Start. Only one terminal reply is retained until the next accepted start or reset. Status contains no reply text. A required callback must use the invocation's `mcp --attach-only` binding. An absent or stale Owner ends the callback.
