@@ -257,7 +257,9 @@ impl Sheet<'_> {
         self.icon(Symbol::Status, 16., center);
         self.text(status, 38., 14., INK);
         self.y = 18. + height;
+        let show_route = panel.shell_models.is_empty();
         let mut room = right - 38.;
+        let mut row_height = 0_f32;
         if let Some(key) = panel.watch.ui_state() {
             // Share the existing route baseline, keeping both runs single-line.
             let state = self.locale.text(key);
@@ -268,6 +270,7 @@ impl Sheet<'_> {
                 watch = self.label(state, Type::Route, max);
             }
             room -= watch.width + 12.;
+            row_height = row_height.max(watch.height);
             self.text(watch, 38. + room + 12., self.y, SECONDARY);
         }
         if panel.review.is_none() {
@@ -277,12 +280,19 @@ impl Sheet<'_> {
                 room * 0.55,
             );
             room -= label.width + 8.;
+            row_height = row_height.max(label.height);
             self.text(label, 38. + room + 8., self.y, SECONDARY);
         }
-        let route = self.label(panel.route(), Type::Route, room);
-        let bottom = self.y + route.height;
-        self.text(route, 38., self.y, SECONDARY);
-        self.y = bottom + 8.;
+        if show_route {
+            let route = self.label(panel.route(), Type::Route, room);
+            row_height = row_height.max(route.height);
+            self.text(route, 38., self.y, SECONDARY);
+        }
+        self.y = if row_height > 0. {
+            self.y + row_height + 8.
+        } else {
+            14. + height + 12.
+        };
     }
 
     fn immediate(&mut self, panel: &QuickPanel, labels: [Label; 3]) {
