@@ -29,6 +29,7 @@ pub(in crate::models) struct Reply {
     text: String,
     text_index: Option<u64>,
     items: Vec<(u64, Value)>,
+    done_text: BTreeMap<(u64, u64), String>,
     saw_refusal_delta: bool,
     calls: BTreeMap<u64, PendingCall>,
     indices: HashMap<String, u64>,
@@ -50,6 +51,46 @@ fn output_index(record: &Value) -> Result<Option<u64>, ModelError> {
 }
 
 impl Reply {
+    // Only synthesize visible text for a completed, non-tool reply with no streamed text.
+    // Replay keeps the original response items, including opaque reasoning, unchanged.
+    fn recover_text(&mut self) {
+        if !self.text.is_empty() || !self.calls.is_empty() {
+            return;
+        }
+        self.items.sort_by_key(|(index, _)| *index);
+        let mut has_message = false;
+        for (_, item) in &self.items {
+            if item["type"] != "message" || item["role"] != "assistant" {
+                continue;
+            }
+            has_message = true;
+            if item["status"].as_str().is_some_and(|s| s != "completed")
+                || item["phase"].as_str().is_some_and(|s| s != "final_answer")
+            {
+                continue;
+            }
+            let Some(parts) = item["content"].as_array() else {
+                continue;
+            };
+            for part in parts {
+                let value = match part["type"].as_str() {
+                    Some("output_text") => &part["text"],
+                    Some("refusal") => &part["refusal"],
+                    _ => continue,
+                };
+                if let Some(text) = value.as_str() {
+                    self.text.push_str(text);
+                }
+            }
+        }
+        if !has_message {
+            for (&(index, _), text) in &self.done_text {
+                self.text_index.get_or_insert(index);
+                self.text.push_str(text);
+            }
+        }
+    }
+
     fn stage(mut self) -> Assistant {
         if !self.text.is_empty()
             && !self
@@ -356,6 +397,13 @@ impl Codec for ResponsesCodec {
                 }
                 reply.saw_refusal_delta = false;
             }
+            Some("response.output_text.done") if reply.text.is_empty() => {
+                if let Some(text) = record["text"].as_str() {
+                    let index = output_index(&record)?.unwrap_or(u64::MAX);
+                    let part = record["content_index"].as_u64().unwrap_or(0);
+                    reply.done_text.insert((index, part), text.to_owned());
+                }
+            }
             Some("response.output_item.added" | "response.output_item.done") => {
                 let item = record["item"].take();
                 reply.item(
@@ -376,6 +424,8 @@ impl Codec for ResponsesCodec {
                     .and_then(Value::as_array_mut)
                 {
                     reply.items.clear();
+                    // A terminal array supersedes earlier snapshots, even if empty.
+                    reply.done_text.clear();
                     let mut calls = 0;
                     for (index, item) in output.drain(..).enumerate() {
                         calls += usize::from(item["type"] == "function_call");
@@ -385,6 +435,7 @@ impl Codec for ResponsesCodec {
                         return Err(invalid_response().into());
                     }
                 }
+                reply.recover_text();
                 return Ok(true);
             }
             Some("response.failed") => {

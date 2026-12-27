@@ -796,6 +796,74 @@ async fn tool_calls_are_ordered_reconciled_once_and_followed_by_the_latest_scree
 }
 
 #[tokio::test]
+async fn completed_responses_emit_missing_assistant_text_once_and_keep_replay_items() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener), None).unwrap();
+    let reasoning =
+        json!({"type":"reasoning","summary":[{"type":"summary_text","text":"private"}]});
+    let message = json!({"type":"message","role":"assistant","id":"msg_1","status":"completed",
+        "content":[{"type":"output_text","text":"Up "},{"type":"output_text","text":"↑"}]});
+    let done =
+        json!({"type":"response.output_text.done","output_index":1,"content_index":0,"text":"Up "});
+    let item = json!({"type":"response.output_item.done","output_index":1,"item":message});
+    let complete = json!({"type":"response.completed","response":{"output":[reasoning,message]}});
+    let end = json!({"type":"response.completed"});
+    let server = async {
+        let (socket, _) = responses_request(&listener).await;
+        sse(socket, std::slice::from_ref(&complete)).await;
+        let (socket, next) = responses_request(&listener).await;
+        assert_eq!(next["input"][1], reasoning);
+        assert_eq!(next["input"][2], message);
+        assert_eq!(next["input"].as_array().unwrap().len(), 4);
+        sse(socket, &[done.clone(), item.clone(), end.clone()]).await;
+        let (socket, _) = responses_request(&listener).await;
+        sse(socket, &[done.clone(), end.clone()]).await;
+        let (socket, next) = responses_request(&listener).await;
+        let replay = next["input"][6]["content"].clone();
+        sse(
+            socket,
+            &[
+                json!({"type":"response.output_text.delta","output_index":1,"delta":"Up ↑"}),
+                done,
+                item,
+                complete,
+            ],
+        )
+        .await;
+        let (socket, _) = responses_request(&listener).await;
+        sse(
+            socket,
+            &[
+                json!({"type":"response.output_text.done","text":"superseded"}),
+                json!({"type":"response.completed","response":{"output":[reasoning]}}),
+            ],
+        )
+        .await;
+        replay
+    };
+    let input = (1..=5)
+        .map(|i| BrainInput::Text(format!("request {i}")))
+        .collect();
+    let (replay, events) = tokio::join!(server, run(&*model, input));
+    use BrainEvent::{Finished, TextDelta};
+    assert_eq!(
+        events,
+        [
+            TextDelta("Up ↑".into()),
+            Finished,
+            TextDelta("Up ↑".into()),
+            Finished,
+            TextDelta("Up ".into()),
+            Finished,
+            TextDelta("Up ↑".into()),
+            Finished,
+            Finished,
+        ]
+    );
+    assert_eq!(replay, "Up ");
+}
+
+#[tokio::test]
 async fn refusals_are_emitted_and_replayed_once_with_or_without_deltas() {
     let listener = bind().await;
     let model = brain::build(&profile(&listener), None).unwrap();
