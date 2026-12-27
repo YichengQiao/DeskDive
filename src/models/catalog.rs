@@ -814,23 +814,7 @@ impl Catalog {
         let engine = EnginePresetId::from_kind(provider.kind.trim());
         let model = self.effective_model(provider).map(ToOwned::to_owned);
         let kind = provider.kind.trim();
-        let requires_model = (!engine.is_known_local_engine() || engine == EnginePresetId::Ollama)
-            && (matches!(
-                protocol,
-                WireProtocol::OpenAiResponses
-                    | WireProtocol::AnthropicMessages
-                    | WireProtocol::GeminiHttp
-                    | WireProtocol::OllamaChat
-                    | WireProtocol::OpenAiTranscribe
-                    | WireProtocol::OpenAiRealtime
-                    | WireProtocol::OpenAiDecisions
-                    | WireProtocol::GeminiDecisions
-            ) || (protocol == WireProtocol::OpenAiChat
-                && matches!(
-                    kind,
-                    "openai" | "openai-compat" | "openai-compatible" | "cerebras"
-                )));
-        if requires_model && model.is_none() {
+        if model.is_none() && requires_model(kind, protocol) {
             return Err(ModelError::Config(format!(
                 "Provider '{name}' ({kind}) is missing a required 'model' field"
             )));
@@ -859,6 +843,26 @@ impl Catalog {
             vision_max_edge,
         })
     }
+}
+
+pub(crate) fn requires_model(kind: &str, protocol: WireProtocol) -> bool {
+    let engine = EnginePresetId::from_kind(kind);
+    (!engine.is_known_local_engine() || engine == EnginePresetId::Ollama)
+        && (matches!(
+            protocol,
+            WireProtocol::OpenAiResponses
+                | WireProtocol::AnthropicMessages
+                | WireProtocol::GeminiHttp
+                | WireProtocol::OllamaChat
+                | WireProtocol::OpenAiTranscribe
+                | WireProtocol::OpenAiRealtime
+                | WireProtocol::OpenAiDecisions
+                | WireProtocol::GeminiDecisions
+        ) || (protocol == WireProtocol::OpenAiChat
+            && matches!(
+                kind,
+                "openai" | "openai-compat" | "openai-compatible" | "cerebras"
+            )))
 }
 
 pub(crate) fn resolve_endpoint(

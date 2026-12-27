@@ -7,7 +7,7 @@ use crate::{
     },
     models::{
         CapabilityRole as Role, Catalog, EnginePresetId, ModelError, WireProtocol,
-        catalog::resolve_endpoint,
+        catalog::{requires_model, resolve_endpoint},
     },
 };
 use std::collections::BTreeMap;
@@ -446,11 +446,34 @@ impl ProviderForm {
             self.select(K::ModelsName);
             return Err(K::ModelsNameTaken);
         }
-        if self.needs_model() && self.provider.model.is_none() {
+        let mut address = validate_endpoint(&self.provider);
+        let mut missing_model = self.needs_model() && self.provider.model.is_none();
+        if let Some(original) = &self.original
+            && effective_model_id(&self.provider).is_none()
+            && Catalog
+                .resolve_protocol(&self.provider)
+                .is_ok_and(|protocol| requires_model(self.provider.kind.trim(), protocol))
+        {
+            // Check the actual route models without copying an override into the form.
+            for (_, route) in cfg.routing.iter().filter(|(_, r)| r.provider() == original) {
+                let RoleRoute::WithModel { model, .. } = route else {
+                    missing_model = true;
+                    break;
+                };
+                address = validate_endpoint(&ProviderConfig {
+                    model: Some(model.clone()),
+                    ..self.provider.clone()
+                });
+                if address.is_err() {
+                    break;
+                }
+            }
+        }
+        if missing_model {
             self.select(K::ModelsModelId);
             return Err(K::ModelsRequired);
         }
-        if let Err(k) = validate_endpoint(&self.provider) {
+        if let Err(k) = address {
             self.select(match k {
                 K::ModelsInvalidWorkspace => K::ModelsWorkspace,
                 K::ModelsInvalidRoute => K::ModelsProtocol,

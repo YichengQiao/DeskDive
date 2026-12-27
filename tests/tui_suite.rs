@@ -1411,6 +1411,58 @@ fn whitespace_paste_preserves_browsed_timeout_and_spaces_in_open_drafts() {
 }
 
 #[test]
+fn editing_a_provider_uses_route_models_without_saving_them_as_defaults() {
+    for routes in [
+        "brain={provider='studio',model='model-a'}",
+        "brain={provider='studio',model='model-a'}\nverify={provider='studio',model='model-b'}",
+    ] {
+        let (_root, path, mut app) = fixture(&format!(
+            "{routes}\n[providers.studio]\nkind='openai-compat'\n"
+        ));
+        let original = AppConfig::from_file(&path).unwrap();
+        keys(&mut app, &[Char('2'), Char('e'), End, Up, Up, Enter]);
+        type_text(&mut app, "37");
+        keys(&mut app, &[Enter, End, Enter]);
+        assert_eq!(app.notice, Some(MsgKey::TuiSaved), "{routes}");
+        let saved = AppConfig::from_file(&path).unwrap();
+        assert_eq!(saved.routing, original.routing);
+        let provider = &saved.providers["studio"];
+        assert_eq!(provider.timeout_secs, Some(37));
+        assert!(provider.model.is_none());
+        assert!(provider.endpoint.is_none());
+    }
+}
+
+#[test]
+fn editing_a_provider_focuses_model_if_any_route_needs_the_default() {
+    for endpoint in ["", "endpoint='https://example.invalid/v1'\n"] {
+        let (_root, path, mut app) = fixture(&format!(
+            "brain={{provider='studio',model='model-a'}}\nverify='studio'\n[providers.studio]\nkind='openai-compat'\nmodel='abc'\n{endpoint}"
+        ));
+        let original = fs::read(&path).unwrap();
+        keys(&mut app, &[Char('2'), Char('e'), Down, Down, Down, Enter]);
+        erase(&mut app);
+        keys(&mut app, &[Enter, End, Enter]);
+        assert_eq!(app.notice, Some(MsgKey::ModelsRequired), "{endpoint}");
+        assert_eq!(fs::read(&path).unwrap(), original);
+        keys(&mut app, &[Enter]);
+        type_text(&mut app, "fresh-model");
+        keys(&mut app, &[Enter, End, Enter]);
+        assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+        let saved = AppConfig::from_file(&path).unwrap();
+        assert_eq!(
+            saved.providers["studio"].model.as_deref(),
+            Some("fresh-model")
+        );
+        let brain = saved
+            .active_provider("brain", &saved.routing.brain)
+            .unwrap()
+            .unwrap();
+        assert_eq!(brain.model.as_deref(), Some("model-a"));
+    }
+}
+
+#[test]
 fn endpoint_preview_survives_a_missing_model_and_save_focuses_the_model() {
     let (_root, path, mut app) = fixture("");
     let original = fs::read(&path).unwrap();
