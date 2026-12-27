@@ -42,7 +42,7 @@ description: Native Rust-Desktop-Steuerung für jedes KI-Modell oder Coding-Agen
 Füge diesen Prompt in Claude Code, Codex, OpenCode, Cursor, Antigravity oder GitHub Copilot CLI ein (oder `npx skills add lymvista/DeskDive`):
 
 ```text
-Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive self-check` and `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot>` without changing existing providers or environment variables.
+Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive self-check` and `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot|gemini-cli>` without changing existing providers or environment variables.
 ```
 
 #### Beispielaufgaben für deinen Agent
@@ -97,7 +97,7 @@ deskdive doctor --json
 
 ![Zwei Wege zur Verbindung von Coding-Agents mit DeskDive: eingehendes stdio-MCP und ausgehende Foreground-CLIs](../../assets/deskdive-agent-flow.png)
 
-1. **Desktop-Tools per MCP für deinen Coding-Agent**: `deskdive connect claude-code` (auch `codex`, `opencode`, `cursor`, `antigravity`, `github-copilot`; 6 stdio-Tools, `workflow_v1` mit bis zu 12 Schritten).
+1. **Desktop-Tools per MCP für deinen Coding-Agent**: `deskdive connect claude-code` (auch `codex`, `opencode`, `cursor`, `antigravity`, `github-copilot`, `gemini-cli`; 6 stdio-Tools, `workflow_v1` mit bis zu 12 Schritten).
 2. **Installierten Foreground-Agent starten**: `agent_shell` bietet 14 benannte CLIs plus `custom` (eigene Auth bleibt erhalten; Details je CLI unter [docs/host-protocol.md](../../docs/host-protocol.md#host-and-preset-compatibility-notes)).
 3. **Lokal mit Ollama arbeiten**: `brain` auf `http://127.0.0.1:11434` legen, mit `max_session_micro_usd = 0` kostenpflichtige Cloud-Aufrufe sperren und lokale Defaults nutzen ([Local-First](https://deskdive.dev/local-first/) · [Kostenlimits](https://deskdive.dev/skydive-cost-math/)).
 4. **Live-Sprache, Annotationen oder Guide-Modus**: Ziele nur markieren, ohne einen Klick auszulösen (Guide injiziert keine Eingaben).

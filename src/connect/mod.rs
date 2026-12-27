@@ -38,6 +38,8 @@ pub enum HostKind {
     Antigravity,
     #[value(name = "github-copilot", alias = "copilot")]
     GithubCopilot,
+    #[value(name = "gemini-cli", alias = "gemini")]
+    GeminiCli,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -167,6 +169,33 @@ fn copilot_config_path(
     Ok(home
         .ok_or_else(|| io::Error::other("home directory unavailable"))?
         .join(".copilot/mcp-config.json"))
+}
+
+/// Precedence: explicit host config, then an absolute `GEMINI_CLI_HOME`
+/// (blank counts as unset, targeting `$GEMINI_CLI_HOME/.gemini/settings.json`),
+/// then `~/.gemini/settings.json`.
+fn gemini_config_path(
+    host_config: Option<&Path>,
+    gemini_cli_home: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> io::Result<std::path::PathBuf> {
+    if let Some(p) = host_config {
+        return Ok(p.to_owned());
+    }
+    if let Some(h) = gemini_cli_home.filter(|h| h.to_str().is_none_or(|s| !s.trim().is_empty())) {
+        let h = Path::new(h);
+        return if h.is_absolute() {
+            Ok(h.join(".gemini/settings.json"))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "GEMINI_CLI_HOME must be an absolute path",
+            ))
+        };
+    }
+    Ok(home
+        .ok_or_else(|| io::Error::other("home directory unavailable"))?
+        .join(".gemini/settings.json"))
 }
 
 fn opencode_pool_cwd(command: &str) -> Option<&str> {

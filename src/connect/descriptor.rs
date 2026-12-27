@@ -55,6 +55,11 @@ pub(crate) static HOST_DESCRIPTORS: &[HostDescriptor] = &[
         format: HostFormat::CopilotJson,
         relative_path: ".copilot/mcp-config.json",
     },
+    HostDescriptor {
+        host: HostKind::GeminiCli,
+        format: HostFormat::StandardJson,
+        relative_path: ".gemini/settings.json",
+    },
 ];
 
 pub(crate) fn host_descriptor(host: HostKind) -> &'static HostDescriptor {
@@ -88,6 +93,13 @@ impl HostKind {
             return super::copilot_config_path(
                 host_config,
                 std::env::var_os("COPILOT_HOME").as_deref(),
+                home.as_deref(),
+            );
+        }
+        if self == HostKind::GeminiCli {
+            return super::gemini_config_path(
+                host_config,
+                std::env::var_os("GEMINI_CLI_HOME").as_deref(),
                 home.as_deref(),
             );
         }
@@ -138,6 +150,7 @@ fn every_cli_host_has_one_descriptor_with_its_original_format_and_path() {
             HostKind::Cursor => (StandardJson, ".cursor/mcp.json"),
             HostKind::Antigravity => (StandardJson, ".gemini/config/mcp_config.json"),
             HostKind::GithubCopilot => (CopilotJson, ".copilot/mcp-config.json"),
+            HostKind::GeminiCli => (StandardJson, ".gemini/settings.json"),
         };
         let descriptor = host_descriptor(host);
         assert_eq!((descriptor.format, descriptor.relative_path), expected);
