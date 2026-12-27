@@ -131,6 +131,7 @@ struct Touch {
     down: bool,
     /// Bit n is set while the kernel reports n + 1 fingers.
     tools: u8,
+    tool_edge: bool,
     fingers: u32,
     contact: Option<Contact>,
     buttons: u8,
@@ -172,6 +173,7 @@ impl Touch {
             // Without one, no axis event arrives before the next touch edge.
             down: true,
             tools: 0,
+            tool_edge: false,
             fingers: 1,
             contact: Some(Contact {
                 since: Duration::ZERO,
@@ -189,6 +191,12 @@ impl Touch {
         let set = |mask: &mut u8, bit: u16| {
             *mask = *mask & !(1 << bit) | u8::from(value != 0) << bit;
         };
+        let mut tool = |bit| {
+            if matches!(value, 0 | 1) {
+                self.tool_edge = true;
+                set(&mut self.tools, bit);
+            }
+        };
         match (ty, code) {
             (EV_ABS, ABS_X | ABS_Y) => self.position[usize::from(code)] = value,
             (EV_KEY, BTN_TOUCH) => {
@@ -197,11 +205,11 @@ impl Touch {
                     self.contact = None;
                 }
             }
-            (EV_KEY, BTN_TOOL_FINGER) => set(&mut self.tools, 0),
+            (EV_KEY, BTN_TOOL_FINGER) => tool(0),
             (EV_KEY, BTN_TOOL_DOUBLETAP..=BTN_TOOL_QUADTAP) => {
-                set(&mut self.tools, code - BTN_TOOL_DOUBLETAP + 1);
+                tool(code - BTN_TOOL_DOUBLETAP + 1);
             }
-            (EV_KEY, BTN_TOOL_QUINTTAP) => set(&mut self.tools, 4),
+            (EV_KEY, BTN_TOOL_QUINTTAP) => tool(4),
             (EV_KEY, BTN_LEFT..=BTN_MIDDLE) => {
                 set(&mut self.buttons, code - BTN_LEFT);
                 self.clicked |= value != 0;
@@ -213,9 +221,13 @@ impl Touch {
     /// One complete frame. The kernel moves the single-touch axes to another
     /// finger when one lifts, so a changed finger count only sets a new origin.
     fn report(&mut self, time: Duration) -> Option<Gesture> {
-        let fingers = match self.down {
-            true => (u8::BITS - self.tools.leading_zeros()).max(1),
-            false => 0,
+        // Linux can clear the old BTN_TOOL_* one report before setting the
+        // new one. While BTN_TOUCH stays down, that gap is not a finger lift.
+        let tool_edge = std::mem::take(&mut self.tool_edge);
+        let fingers = match (self.down, self.tools) {
+            (false, _) => 0,
+            (true, 0) => self.fingers.max(1),
+            (true, tools) => u8::BITS - tools.leading_zeros(),
         };
         let before = std::mem::replace(&mut self.fingers, fingers);
         let from = std::mem::replace(&mut self.reported, self.position);
@@ -259,7 +271,9 @@ impl Touch {
             }
             return tap.filter(|_| !dead).map(Gesture::Tap);
         }
-        if fingers == 0 || from == self.position {
+        // The axes can switch contacts on either edge, even if the previous
+        // finger count was unknown when the monitor opened.
+        if tool_edge || fingers == 0 || from == self.position {
             return None;
         }
         let delta = |i: usize| (f64::from(self.position[i]) - f64::from(from[i])) * self.scale[i];
@@ -1081,6 +1095,53 @@ mod tests {
         assert_eq!(pad.frame(20, &[(EV_ABS, ABS_X, 100)]), []);
         assert_eq!(pad.down(100, 412), []);
         assert_eq!(pad.up(181, BTN_TOOL_FINGER), []);
+    }
+
+    #[test]
+    fn split_tool_change_rebases_both_reports_without_losing_the_next_motion() {
+        for (from, to, jump_at) in [
+            (BTN_TOOL_DOUBLETAP, BTN_TOOL_FINGER, 0),
+            (BTN_TOOL_DOUBLETAP, BTN_TOOL_FINGER, 1),
+            (BTN_TOOL_FINGER, BTN_TOOL_DOUBLETAP, 0),
+            (BTN_TOOL_FINGER, BTN_TOOL_DOUBLETAP, 1),
+        ] {
+            let mut pad = Pad::new();
+            assert_eq!(pad.down(300, 400), []);
+            if from == BTN_TOOL_DOUBLETAP {
+                assert_eq!(pad.frame(10, &more(from)), []);
+            }
+            // The old tool can clear one SYN_REPORT before the new one arrives.
+            let mut edges = [vec![(EV_KEY, from, 0)], vec![(EV_KEY, to, 1)]];
+            edges[jump_at].push((EV_ABS, ABS_X, 900));
+            for edge in edges {
+                assert_eq!(pad.frame(10, &edge), []);
+            }
+            let moved = pad.frame(10, &[(EV_ABS, ABS_X, 912)]);
+            assert!((travel(&moved) - UNITS_PER_MM).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn split_tool_change_from_three_to_four_fingers_is_not_a_middle_tap() {
+        let mut pad = Pad::new();
+        let three = BTN_TOOL_DOUBLETAP + 1;
+        assert_eq!(pad.down(300, 400), []);
+        assert_eq!(pad.frame(10, &more(three)), []);
+        assert_eq!(pad.frame(10, &[(EV_KEY, three, 0)]), []);
+        assert_eq!(pad.frame(10, &[(EV_KEY, BTN_TOOL_QUADTAP, 1)]), []);
+        assert_eq!(pad.up(10, BTN_TOOL_QUADTAP), []);
+    }
+
+    #[test]
+    fn tool_change_when_opened_mid_contact_does_not_jump() {
+        let mut pad = Pad {
+            touch: Touch::new([axis(300), axis(400)]).unwrap(),
+            ms: 10,
+        };
+        assert_eq!(pad.frame(10, &fewer(BTN_TOOL_DOUBLETAP)), []);
+        let moved = pad.frame(10, &[(EV_ABS, ABS_X, 912)]);
+        assert!((travel(&moved) - UNITS_PER_MM).abs() < 1e-9);
+        assert_eq!(pad.up(10, BTN_TOOL_FINGER), []);
     }
 
     #[test]
