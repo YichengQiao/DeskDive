@@ -1735,6 +1735,29 @@ async fn derived_view_preserves_prescaled_geometry_and_rejects_foreign_or_stale_
                 "{rejected:?}"
             );
         }
+        let workflow = ExternalRequest::Act {
+            client,
+            request_id: RequestId(2),
+            action: ActRequest {
+                observation: derived.source,
+                coordinates: Default::default(),
+                action: ExternalAction::Workflow(Box::new(deskdive::control::Workflow {
+                    steps: vec![
+                        ActionBlockStep::Wait { ms: 0 },
+                        ActionBlockStep::PressKey {
+                            chord: vec!["a".into()],
+                        },
+                    ],
+                    checkpoints: vec![],
+                })),
+                options: SubmitOptions::default(),
+            },
+        };
+        let rejected = external.request(workflow).await;
+        assert!(
+            matches!(&rejected,Err(HostError::Invalid(reason)) if remote || reason.contains("desktop_observe without roi")),
+            "{rejected:?}"
+        );
         assert!(f.io.applied.lock().unwrap().is_empty());
         assert_eq!(f.io.captures.load(Ordering::Relaxed), 1);
         let reply = external

@@ -22,6 +22,14 @@ use crate::{
 
 pub const IPC_PROTOCOL_VERSION: u32 = 2;
 
+pub(crate) fn crop_recovery(workflow: bool) -> &'static str {
+    if workflow {
+        "Workflows require an uncropped observation. Call desktop_observe without roi before retrying."
+    } else {
+        "After a crop, omit return_observation and use desktop_observe with roi."
+    }
+}
+
 /// Owner-authorized local read context. Never serialize the monotonic origin
 /// or the privacy policy to a client. Recheck the scope after async traversal.
 #[derive(Clone, Debug, PartialEq, Eq)]

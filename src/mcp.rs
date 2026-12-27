@@ -2102,10 +2102,7 @@ impl Dispatcher<'_> {
                 .as_ref()
                 .is_some_and(|v| v.cropped)
         {
-            return Err(error(
-                -32602,
-                "After a crop, omit return_observation and use desktop_observe with roi.",
-            ));
+            return Err(error(-32602, crate::host::crop_recovery(workflow)));
         }
         let expanded = match &action {
             ExternalAction::Workflow(_) => options.return_observation,

@@ -5739,6 +5739,53 @@ async fn workflow_deadline_includes_review_and_cancellation_preserves_the_wait_p
 }
 
 #[tokio::test]
+async fn workflow_after_crop_requires_observe_without_roi_regardless_of_image_request() {
+    for remote in [false, true] {
+        for image in [None, Some(false), Some(true)] {
+            let io = Arc::new(Harness::default());
+            let control = io.start().await;
+            let workflow = |id, request_id| {
+                let mut args = json!({"request_id":request_id,"workflow":{"steps":[
+                    {"wait":{"ms":0}},{"press_key":{"chord":["a"]}}
+                ]}});
+                if let Some(value) = image {
+                    args["return_observation"] = json!(value);
+                }
+                call(id, "desktop_act", args)
+            };
+            let replies = exchange_on(
+                &control,
+                remote,
+                &[
+                    call(
+                        1,
+                        "desktop_observe",
+                        json!({"roi":{"x":0,"y":10,"width":30,"height":30}}),
+                    ),
+                    workflow(2, "1"),
+                    call(3, "desktop_observe", json!({})),
+                    workflow(4, "2"),
+                ],
+            )
+            .await;
+            assert_eq!(
+                replies[1]["error"],
+                json!({
+                    "code":-32602,
+                    "message":"Workflows require an uncropped observation. Call desktop_observe without roi before retrying."
+                })
+            );
+            let content = replies[3]["result"]["content"].as_array().unwrap();
+            let meta: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(meta["outcome"]["completed_steps"], 2, "{meta}");
+            assert_eq!(content.len(), if image == Some(true) { 2 } else { 1 });
+            assert_eq!(io.applied.lock().unwrap().len(), 1);
+            control.stop().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn workflow_rejects_a_crop_even_without_requested_images_and_never_promotes_an_old_checkpoint()
  {
     let io = Arc::new(Harness::default());

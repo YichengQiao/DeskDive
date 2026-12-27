@@ -133,12 +133,7 @@ impl ExternalHost for LocalHost {
     fn request(&self, request: ExternalRequest) -> BoxFuture<'_, Result<ExternalReply, HostError>> {
         Box::pin(async move {
             request.validate_selectors()?;
-            let after_crop = || {
-                HostError::Invalid(
-                    "After a crop, omit return_observation and use desktop_observe with roi."
-                        .into(),
-                )
-            };
+            let after_crop = |workflow| HostError::Invalid(super::crop_recovery(workflow).into());
             match request {
                 ExternalRequest::Observe {
                     client,
@@ -191,14 +186,17 @@ impl ExternalHost for LocalHost {
                     || matches!(action.action, super::ExternalAction::Workflow(_)))
                     && self.observations.cropped_source(client) == Some(action.observation) =>
                 {
-                    Err(after_crop())
+                    Err(after_crop(matches!(
+                        action.action,
+                        super::ExternalAction::Workflow(_)
+                    )))
                 }
                 ExternalRequest::LegacySubmit {
                     client, options, ..
                 } if options.return_observation
                     && self.observations.cropped_source(client).is_some() =>
                 {
-                    Err(after_crop())
+                    Err(after_crop(false))
                 }
                 // Owner serializes reservations and settlement. Its control channel
                 // remains live during a Hold, including Release and GetResult.
