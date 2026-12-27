@@ -297,17 +297,45 @@ impl RecordingFile {
     }
 
     pub fn finalize(self) -> Result<PathBuf, RecordingError> {
+        self.publish_after(0)
+    }
+
+    // Retention sorts equal timestamps by suffix. Filling a gap left by an
+    // earlier cleanup would make this movie look older than its predecessors.
+    fn last_collision(&self) -> Result<u32, RecordingError> {
+        let mut last = 0;
+        for entry in fs::read_dir(&self.dir).map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
+            if let Some(name) = entry.file_name().to_str()
+                && name.starts_with(&self.stem)
+                && let Some((_, suffix)) = parse_managed_recording_name(name)
+                && entry.file_type().map_err(io_error)?.is_file()
+            {
+                last = last.max(suffix);
+            }
+        }
+        Ok(last)
+    }
+
+    fn publish_after(self, mut suffix: u32) -> Result<PathBuf, RecordingError> {
         File::options()
             .write(true)
             .open(&self.temp)
             .and_then(|file| file.sync_all())
             .map_err(io_error)?;
-        let mut path = self.dir.join(format!("{}.mp4", self.stem));
-        let mut suffix = 2;
-        while path.try_exists().map_err(io_error)? {
-            path = self.dir.join(format!("{}-{suffix}.mp4", self.stem));
-            suffix += 1;
-        }
+        let path = loop {
+            suffix = suffix.checked_add(1).ok_or_else(|| {
+                RecordingError::new(RecordingErrorCode::IoError, "Recording suffix exhausted")
+            })?;
+            let path = if suffix == 1 {
+                self.dir.join(format!("{}.mp4", self.stem))
+            } else {
+                self.dir.join(format!("{}-{suffix}.mp4", self.stem))
+            };
+            if !path.try_exists().map_err(io_error)? {
+                break path;
+            }
+        };
         fs::rename(&self.temp, &path).map_err(io_error)?;
         #[cfg(unix)]
         let _ = File::open(&self.dir).and_then(|dir| dir.sync_all());
@@ -321,11 +349,16 @@ impl RecordingFile {
         settings: &RecordingSettings,
         now: SystemTime,
     ) -> Result<Option<PathBuf>, RecordingError> {
-        let dir = self.dir.clone();
-        let path = self.finalize()?;
         if !settings.auto_cleanup {
-            return Ok(Some(path));
+            return self.finalize().map(Some);
         }
+        let dir = self.dir.clone();
+        let last = if settings.max_files == Some(0) {
+            0
+        } else {
+            self.last_collision()?
+        };
+        let path = self.publish_after(last)?;
         if settings.max_files == Some(0) {
             prune_recordings(&dir, settings, now, None)?;
             return Ok(None);

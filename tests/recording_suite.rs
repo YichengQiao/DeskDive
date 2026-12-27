@@ -311,6 +311,33 @@ fn cleanup_cfg(
 }
 
 #[test]
+fn auto_cleanup_keeps_the_latest_contents_when_timestamp_suffixes_have_gaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = UNIX_EPOCH + Duration::from_secs(951_827_696);
+    let mut cfg = cleanup_cfg(dir.path(), true, Some(2), None, None);
+    let remaining = || {
+        let mut ids: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| fs::read(entry.unwrap().path()).unwrap()[0])
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    for id in 1..=12u8 {
+        let part = RecordingFile::prepare(&cfg, now).unwrap();
+        fs::write(part.temp_path(), [id]).unwrap();
+        let path = part.finalize_with_cleanup(&cfg, now).unwrap().unwrap();
+        assert_eq!(fs::read(path).unwrap(), [id]);
+        if id >= 2 {
+            assert_eq!(remaining(), [id - 1, id], "after recording {id}");
+        }
+    }
+    cfg.max_files = Some(1);
+    cleanup_recordings(dir.path(), &cfg, now).unwrap();
+    assert_eq!(remaining(), [12]);
+}
+
+#[test]
 fn auto_cleanup_parser_policies_and_safety_boundaries() {
     assert_eq!(
         parse_managed_recording_name("deskdive-20000229-123456.mp4"),
