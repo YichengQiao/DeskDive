@@ -5517,6 +5517,84 @@ fn workflow_request(steps: Value, checkpoints: Value, terminal: bool) -> Value {
     )
 }
 
+#[tokio::test(start_paused = true)]
+async fn external_motion_interrupts_a_workflow_wait_but_not_a_standalone_wait() {
+    use deskdive::control::PauseCause;
+    use deskdive::desktop::{InputEvent, InputSource};
+
+    let motion = InputKind::Motion { dx: 7., dy: 0. };
+    let key = InputKind::Key {
+        key: "z".into(),
+        pressed: true,
+    };
+    for (workflow, kind, pauses) in [
+        (false, motion.clone(), false),
+        (false, key, true),
+        (true, motion, true),
+    ] {
+        let io = Arc::new(Harness::default());
+        let mut cfg = config();
+        cfg.interrupt_on_external_input = true;
+        let control = io.start_with_config(cfg).await;
+        let host = LocalHost::new(control.clone());
+        let dispatcher = Dispatcher::new(&host);
+        let observed = dispatcher
+            .dispatch(call(1, "desktop_observe", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(observed["result"]["isError"], false);
+        let request = if workflow {
+            workflow_request(
+                json!([{"wait":{"ms":1000}}, {"press_key":{"chord":["a"]}}]),
+                json!([]),
+                false,
+            )
+        } else {
+            call(
+                2,
+                "desktop_act",
+                json!({"action":{"wait":{"secs":1,"nanos":0}}}),
+            )
+        };
+        let inject = async {
+            // Virtual time advances only once the dispatcher is waiting.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let status = control.status().await.unwrap();
+            assert_eq!(status.state, SessionState::Running);
+            assert_eq!(status.grant_owner, workflow.then_some(GrantOwner::Mcp));
+            io.input.push(InputEvent {
+                at: tokio::time::Instant::now(),
+                server_time_ms: None,
+                source: InputSource::ExternalInjected,
+                kind,
+            });
+        };
+        let (reply, ()) = tokio::join!(dispatcher.dispatch(request), inject);
+        let reply = reply.unwrap();
+        let status = control.status().await.unwrap();
+        assert_eq!(
+            status.pause_cause,
+            pauses.then_some(PauseCause::ExternalInput)
+        );
+        if workflow {
+            let outcome = &reply["result"]["structuredContent"]["outcome"];
+            assert_eq!(outcome["status"], "aborted", "{reply}");
+            assert_eq!(outcome["completed_steps"], 0);
+        } else if pauses {
+            assert_eq!(reply["error"]["data"]["state"], "paused", "{reply}");
+        } else {
+            assert_eq!(
+                reply["result"]["structuredContent"]["status"], "executed",
+                "{reply}"
+            );
+            assert_eq!(status.state, SessionState::Ready);
+        }
+        assert!(io.applied.lock().unwrap().is_empty());
+        dispatcher.retire().await;
+        control.stop().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn workflow_review_discards_checkpoint_and_tail_and_settles_once() {
     for (mode, completed) in [
