@@ -1209,6 +1209,19 @@ impl Surfaces for Windows {
         Ok(self.exclusion_status() == ExclusionStatus::Current)
     }
 
+    fn capture_strategy(&self) -> ResultOf<CaptureStrategy> {
+        // A restore under stale proof takes the clean-capture mutex. If the
+        // topology returns before a redraw, hide once more to release it
+        // before the capture worker tries to acquire it on another thread.
+        Ok(
+            if self.capture_guard.is_none() && self.capture_excluded()? {
+                CaptureStrategy::Native
+            } else {
+                CaptureStrategy::Hide
+            },
+        )
+    }
+
     fn workspace(&self) -> Result<Rect, OverlayError> {
         self.pixels.workspace().map_err(backend)
     }
@@ -1644,6 +1657,23 @@ mod tests {
         windows.set_visible(true).unwrap();
         assert_ne!(unsafe { IsWindowVisible(windows.pill.hwnd) }, 0);
         assert_ne!(unsafe { IsWindowVisible(windows.panel.hwnd) }, 0);
+
+        // Simulate a transient missing proof during a hide/restore cycle.
+        // Its return alone must not send the worker into a held mutex.
+        windows.set_visible(false).unwrap();
+        let proof = unsafe { RemovePropW(windows.pill.hwnd, PIXEL_PROOF) };
+        assert!(!proof.is_null());
+        windows.set_visible(true).unwrap();
+        assert!(windows.capture_guard.is_some());
+        unsafe {
+            assert_ne!(SetPropW(windows.pill.hwnd, PIXEL_PROOF, proof), 0);
+        }
+        assert_eq!(windows.exclusion_status(), ExclusionStatus::Current);
+        assert_eq!(windows.capture_strategy().unwrap(), CaptureStrategy::Hide);
+        windows.set_visible(false).unwrap();
+        assert!(windows.capture_guard.is_none());
+        windows.set_visible(true).unwrap();
+        assert_eq!(windows.capture_strategy().unwrap(), CaptureStrategy::Native);
 
         // Simulate a display/DPI/work-area topology change leaving PIXEL_PROOF stale.
         windows.proof_revision = Some(stale);
