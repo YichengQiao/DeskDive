@@ -4038,6 +4038,32 @@ fn management(home: &std::path::Path, args: &[&str]) -> Command {
 
 #[cfg(unix)]
 #[test]
+fn linked_host_config_errors_explain_how_to_edit_the_target_without_printing_paths() {
+    let home = tempfile::tempdir().unwrap();
+    let target = home.path().join("private-target.json");
+    let link = home.path().join("private-link.json");
+    std::fs::write(&target, "{}").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    for verb in ["connect", "disconnect"] {
+        if verb == "disconnect" {
+            let mut add = management(home.path(), &["connect", "claude-code"]);
+            add.arg("--host-config").arg(&target);
+            assert_eq!(json_result(add, 0), "added");
+        }
+        let mut cmd = management(home.path(), &[verb, "claude-code"]);
+        cmd.arg("--host-config").arg(&link);
+        let body = json_result(cmd, 3);
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error"], "config");
+        let detail = body["detail"].as_str().unwrap();
+        assert!(detail.contains("--host-config") && detail.contains("target"));
+        assert!(!detail.contains("private-"));
+        assert!(link.is_symlink());
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn memory_file_and_editor_permission_denied_are_local_failures() {
     use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().unwrap();

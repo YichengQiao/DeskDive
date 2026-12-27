@@ -217,6 +217,18 @@ pub async fn dispatch_daemon(
     }
 }
 
+fn host_config_error(error: io::Error) -> ManagementError {
+    if error.kind() != io::ErrorKind::PermissionDenied {
+        return ExitStatusCode::Config.into();
+    }
+    let detail = "Cannot edit the host config. Check file and directory permissions. For a symbolic link, pass the target file with --host-config.";
+    ManagementError {
+        code: ExitStatusCode::Config,
+        json: Some(json!({"ok": false, "error": "config", "detail": detail})),
+        detail: Some(detail.into()),
+    }
+}
+
 /// Handle management before any model initialization. Leave UI, legacy commands
 /// and platform-specific startup to the executable.
 pub async fn dispatch_management(
@@ -273,11 +285,10 @@ pub async fn dispatch_management(
                 Some(&std::env::current_exe().map_err(|_| ExitStatusCode::Runtime)?),
                 host_config.as_deref(),
             )
-            .map_err(|_| ExitStatusCode::Config)?,
+            .map_err(host_config_error)?,
         )?,
         Command::Disconnect { host, host_config } => to_value(
-            dispatch_connect(host, None, host_config.as_deref())
-                .map_err(|_| ExitStatusCode::Config)?,
+            dispatch_connect(host, None, host_config.as_deref()).map_err(host_config_error)?,
         )?,
         other => {
             cli.command = Some(other);
