@@ -2705,6 +2705,39 @@ async fn physical_f8_batches_queued_motion_without_crossing_release() {
 }
 
 #[tokio::test]
+async fn f8_release_delivers_the_last_partial_batch_before_the_clean_frame() {
+    let (io, owner, mut ws, _, clean) = pointing_session(ExecutionMode::Standard).await;
+    let move_by = |dx| io.physical(InputKind::Motion { dx, dy: 0. });
+    io.physical(f8(true));
+    let initial = receive(&mut ws).await;
+    move_by(319.5);
+    let target = receive(&mut ws).await;
+    assert_ne!(target, initial);
+    assert_ne!(target, clean);
+    io.physical(f8(false));
+    assert_eq!(receive(&mut ws).await, clean);
+
+    // Same endpoint, but release immediately after the 65th motion.
+    io.physical(f8(true));
+    for _ in 0..64 {
+        move_by(1.);
+    }
+    move_by(255.5);
+    io.physical(f8(false));
+    let mut last = None;
+    loop {
+        let frame = receive(&mut ws).await;
+        if frame == clean {
+            break;
+        }
+        last = Some(frame);
+    }
+    assert_eq!(last.as_ref(), Some(&target));
+    assert!(io.pointing_cue.lock().unwrap().is_none());
+    owner.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn stalled_f8_repaint_preserves_takeover_from_queued_motion() {
     use std::sync::atomic::Ordering;
     let (io, owner, mut ws, _, clean) = pointing_session(ExecutionMode::Standard).await;
