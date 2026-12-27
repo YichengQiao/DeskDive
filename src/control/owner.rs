@@ -1976,6 +1976,8 @@ impl Owner {
             policy: self.policy.clone(),
             review_policy: self.config.review_policy,
             pacing: self.config.pacing,
+            guard_pointer: self.config.mcp_ignore_pointer_motion
+                && self.authority.current_owner() == Some(GrantOwner::Mcp),
             post_action: PostAction::Automatic,
             entry: None,
             verify: self.models.verify.clone(),

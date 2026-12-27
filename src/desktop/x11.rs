@@ -1239,6 +1239,7 @@ mod tests {
             Instant::now() + std::time::Duration::from_secs(3),
             Arc::default(),
             Arc::default(),
+            None,
             d.apply(
                 pin.observation.observation_id.get(),
                 drag,

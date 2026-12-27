@@ -874,6 +874,7 @@ async fn review_first_required_at_dispatch_refuses_unreviewed_input() {
         policy: Arc::new(Policy::new(&config, desktop.as_ref())),
         review_policy: config.review_policy,
         pacing: config.pacing,
+        guard_pointer: false,
         post_action: PostAction::Automatic,
         entry: None,
         desktop: desktop.clone(),

@@ -53,6 +53,7 @@ pub(super) struct Work {
     #[allow(dead_code)]
     pub(super) review_policy: crate::control::ReviewPolicy,
     pub pacing: ActionPacing,
+    pub guard_pointer: bool,
     pub post_action: PostAction,
     pub entry: Option<TextEntryEvidence>,
     pub desktop: Arc<dyn DesktopBackend>,
@@ -530,6 +531,10 @@ impl Work {
             return Err(DesktopError::Cancelled.into());
         }
         let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // When motion does not revoke the grant, check the live pointer at the
+        // input edge. Movement itself never requires a stationary pointer.
+        let guarded_point =
+            anchor.filter(|_| self.guard_pointer && !matches!(primitive, Primitive::Move { .. }));
         let action = self.desktop.apply_paced(
             id,
             primitive,
@@ -544,6 +549,7 @@ impl Work {
                 deadline,
                 sent.clone(),
                 a.elevated.clone(),
+                guarded_point,
                 action,
             );
             self.wait(

@@ -19,6 +19,7 @@ struct Edge {
     deadline: Instant,
     dispatched: Arc<AtomicBool>,
     elevated: Arc<AtomicBool>,
+    guarded_point: Option<(i32, i32)>,
 }
 
 // Scope the observer to this action future, including its intermediate glide samples.
@@ -127,6 +128,7 @@ impl dyn DesktopBackend {
             deadline,
             dispatched,
             Arc::new(AtomicBool::new(false)),
+            None,
             action,
         )
         .await
@@ -138,6 +140,7 @@ impl dyn DesktopBackend {
         deadline: Instant,
         dispatched: Arc<AtomicBool>,
         elevated: Arc<AtomicBool>,
+        guarded_point: Option<(i32, i32)>,
         action: impl Future<Output = T>,
     ) -> T {
         let edge = Edge {
@@ -146,6 +149,7 @@ impl dyn DesktopBackend {
             deadline,
             dispatched,
             elevated,
+            guarded_point,
         };
         EDGE.scope(edge, action).await
     }
@@ -641,11 +645,29 @@ impl<D: Driver> Action<'_, D> {
         ))
     }
 
+    fn guarded_point(&self) -> Option<(i32, i32)> {
+        EDGE.try_with(|edge| edge.guarded_point).ok().flatten()
+    }
+
     pub(crate) async fn preflight(&self) -> Result<(), DesktopError> {
         let Some(pin) = self.target() else {
             return self.check();
         };
-        self.preflight_for(&pin).await
+        self.preflight_for(&pin).await?;
+        if let Some(point) = self.guarded_point()
+            && !self.pointer_near(point)?
+        {
+            return Err(DesktopError::Preflight(
+                crate::control::RefusalCode::StaleTarget,
+            ));
+        }
+        Ok(())
+    }
+
+    fn pointer_near(&self, target: (i32, i32)) -> Result<bool, DesktopError> {
+        Ok(self.driver.pointer()?.is_some_and(|(x, y, ..)| {
+            f64::from(x.abs_diff(target.0)).hypot(f64::from(y.abs_diff(target.1))) < 3.0
+        }))
     }
 
     async fn preflight_for(&self, pin: &TargetBinding) -> Result<(), DesktopError> {
@@ -920,11 +942,10 @@ impl<D: Driver> Action<'_, D> {
                 for i in 1..=*count {
                     self.wait_until(next_press).await?;
                     self.resolve_current(id)?;
+                    // Guarded MCP actions recheck after preflight at every pace.
                     if self.pacing == ActionPacing::Calm
-                        && !self.driver.pointer()?.is_some_and(|(x, y, ..)| {
-                            f64::from(x.abs_diff(target.0)).hypot(f64::from(y.abs_diff(target.1)))
-                                < 3.0
-                        })
+                        && self.guarded_point().is_none()
+                        && !self.pointer_near(target)?
                     {
                         return Err(DesktopError::Cancelled);
                     }
@@ -1864,6 +1885,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guarded_input_requires_a_live_pointer_even_after_a_matching_preflight() {
+        // RecordedDriver reports a matching target but no pointer position.
+        let driver = RecordedDriver::default();
+        let frame = driver.observe(Default::default()).await.unwrap();
+        let (source, _, drag) = drag_pins(&driver, &frame);
+        let Primitive::Drag { from, button, .. } = drag.clone() else {
+            unreachable!()
+        };
+        for action in [
+            Primitive::Click {
+                point: from,
+                button,
+                count: 1,
+            },
+            Primitive::Press { button },
+            Primitive::Scroll {
+                target: from,
+                delta: 1,
+            },
+            drag,
+        ] {
+            let result = <dyn DesktopBackend>::with_target_detail(
+                source.clone(),
+                None,
+                Instant::now() + Duration::from_secs(1),
+                Arc::default(),
+                Arc::default(),
+                source.anchor,
+                driver.apply(frame.observation_id, action, Default::default()),
+            )
+            .await;
+            assert!(matches!(
+                result,
+                Err(DesktopError::Preflight(
+                    crate::control::RefusalCode::StaleTarget
+                ))
+            ));
+            assert!(driver.events.lock().unwrap().is_empty());
+            assert!(driver.held_inputs().unwrap().clear());
+        }
+    }
+
+    #[tokio::test]
     async fn button_hold_rechecks_after_moving_before_down() {
         let driver = RecordedDriver {
             drift_on_move: true,
@@ -1902,6 +1966,7 @@ mod tests {
             Instant::now() + Duration::from_secs(1),
             Arc::default(),
             Arc::default(),
+            None,
             driver.apply(frame.observation_id, drag, Default::default()),
         )
         .await
@@ -1995,6 +2060,7 @@ mod tests {
                 Instant::now() + Duration::from_secs(1),
                 sent.clone(),
                 Arc::default(),
+                None,
                 <dyn DesktopBackend>::with_motion_feedback(
                     move |point| {
                         if !on_arrival {

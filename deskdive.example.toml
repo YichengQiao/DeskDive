@@ -56,7 +56,8 @@ model_timeout_secs = 60
 action_block_enabled = false
 unknown_text_focus = "block"
 interrupt_on_external_input = false
-# Optional for MCP. Pointer motion alone will no longer pause an active grant.
+# Optional for MCP. Motion alone no longer pauses an active grant.
+# Clicks and scrolling require a live cursor less than 3 pixels from the target.
 # mcp_ignore_pointer_motion = false
 wayland_monitor = false
 wayland_restore_token = false

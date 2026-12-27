@@ -5660,6 +5660,98 @@ async fn mcp_motion_opt_in_keeps_button_keyboard_and_wheel_takeover() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn mcp_motion_opt_in_rechecks_the_pointer_before_click_and_each_scroll_tick() {
+    use deskdive::{
+        control::start_control,
+        desktop::DesktopBackend,
+        models::routing::{RoutingConfig, build_models},
+    };
+    use futures::{FutureExt, StreamExt};
+
+    let target = json!({"point":{"x":0.5,"y":0.5}});
+    for action in [
+        json!({"click":{"target":target,"button":"left","count":1}}),
+        json!({"scroll":{"target":target,"delta":2}}),
+    ] {
+        let desktop = Arc::new(FakeDesktop::new());
+        let mut cfg = config();
+        cfg.mcp_ignore_pointer_motion = true;
+        let control = start_control(
+            cfg,
+            desktop.clone(),
+            Arc::new(FakeOverlay::new()),
+            None,
+            build_models(&RoutingConfig::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let host = LocalHost::new(control.clone());
+        let dispatcher = Dispatcher::new(&host);
+        let observe = |id| call(id, "desktop_observe", json!({}));
+        let act = |id| {
+            call(
+                id,
+                "desktop_act",
+                json!({"action":action,"post_action":"client_managed"}),
+            )
+        };
+        dispatcher.dispatch(observe(1)).await.unwrap();
+        let mut events = desktop.events();
+        let move_away = async {
+            // Drift during click dwell or between two wheel ticks.
+            let mut position = (0., 0.);
+            while position != (640., 360.) {
+                let InputKind::Motion { dx, dy } = events.next().await.unwrap().unwrap().kind
+                else {
+                    panic!("expected a glide sample");
+                };
+                position.0 += dx;
+                position.1 += dy;
+            }
+            if action.get("scroll").is_some() {
+                assert!(matches!(
+                    events.next().await.unwrap().unwrap().kind,
+                    InputKind::Scroll { delta: 1 }
+                ));
+            }
+            desktop.inject_physical(InputKind::Motion { dx: 30., dy: 0. });
+        };
+        let (reply, drift) = tokio::join!(
+            dispatcher.dispatch(act(2)),
+            tokio::time::timeout(Duration::from_secs(3), move_away)
+        );
+        drift.unwrap();
+        let result = &reply.unwrap()["result"];
+
+        assert_eq!(
+            result["structuredContent"]["reason"], "stale_target",
+            "{result}"
+        );
+        assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+        assert!(desktop.recorded().is_empty());
+        assert!(desktop.held_buttons().is_empty());
+        assert!(matches!(
+            events.next().await.unwrap().unwrap().kind,
+            InputKind::Motion { .. }
+        ));
+        assert!(events.next().now_or_never().is_none());
+
+        if action.get("scroll").is_some() {
+            assert_eq!(result["structuredContent"]["status"], "applied_unverified");
+            assert_eq!(result["structuredContent"]["retryable"], false);
+        } else {
+            assert_eq!(result["structuredContent"]["status"], "failed");
+            dispatcher.dispatch(observe(3)).await.unwrap();
+            let retried = dispatcher.dispatch(act(4)).await.unwrap();
+            assert_eq!(retried["result"]["isError"], false);
+            assert_eq!(desktop.recorded().len(), 1);
+        }
+        dispatcher.retire().await;
+        control.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn mcp_motion_opt_in_does_not_change_local_control() {
     let io = Arc::new(Harness::default());
     let control = io
