@@ -615,6 +615,10 @@ impl ProviderForm {
                         )),
                         K::ModelsBind => Input::Choose(index(&roles, &self.role)),
                         K::ModelsApiKey => Input::Edit(Editor::default()),
+                        // A default shown in the preview is not an explicit override.
+                        K::ModelsEndpoint if self.provider.endpoint.is_none() => {
+                            Input::Edit(Editor::default())
+                        }
                         TIMEOUT if self.provider.timeout_secs.is_none() => {
                             Input::Edit(Editor::default())
                         }

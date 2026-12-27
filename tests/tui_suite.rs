@@ -1430,6 +1430,26 @@ fn endpoint_preview_survives_a_missing_model_and_save_focuses_the_model() {
 }
 
 #[test]
+fn accepting_an_untouched_endpoint_does_not_pin_the_previous_protocol_default() {
+    let (_root, path, mut app) = fixture("");
+    keys(
+        &mut app,
+        &[Char('2'), Enter, Enter, Down, Down, Enter, Enter],
+    );
+    // Change OpenAI-compatible to Anthropic after visiting Endpoint.
+    keys(&mut app, &[Up, Enter, Down, Down, Enter]);
+    let form = draw(&app, 120, 32);
+    assert!(form.contains("https://api.anthropic.com/v1"), "{form}");
+    keys(&mut app, &[Down, Down, Enter]);
+    type_text(&mut app, "sample-model");
+    keys(&mut app, &[Enter, End, Enter]);
+    let cfg = AppConfig::from_file(&path).unwrap();
+    let saved = &cfg.providers["openai-compat"];
+    assert_eq!(saved.kind, "anthropic");
+    assert!(saved.endpoint.is_none());
+}
+
+#[test]
 fn endpoint_preview_does_not_hide_a_gemini_generation_error() {
     let (_root, path, mut app) = fixture(
         "brain='studio'\n[providers.studio]\nkind='anthropic'\nmodel='abc'\nreasoning_effort='max'\n",
