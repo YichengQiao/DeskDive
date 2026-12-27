@@ -117,8 +117,6 @@ fn set_route(routing: &mut dyn TableLike, role: &str, route: &RoleRoute) -> io::
     let mut next = match route {
         RoleRoute::Named(name) => Value::from(name.as_str()),
         RoleRoute::WithModel { provider, model } => {
-            // This is a reference, not a new key. save_document validates the
-            // provider and any override for this role before replacing the file.
             if model.trim().is_empty() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
@@ -283,7 +281,7 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
             if original != name {
                 let mut renamed = Vec::new();
                 for (role, route) in current.routing.iter() {
-                    if route.provider() == original {
+                    if route.references_provider(role, &original) {
                         let next = match route {
                             RoleRoute::Named(_) => RoleRoute::Named(name.clone()),
                             RoleRoute::WithModel { model, .. } => RoleRoute::WithModel {
@@ -316,7 +314,7 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
             if current
                 .routing
                 .iter()
-                .any(|(_, route)| route.provider() == name)
+                .any(|(role, route)| route.references_provider(role, &name))
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -333,6 +331,17 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
                 "speech" | "brain" | "decide" | "motor" | "verify"
             ) {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "Unknown role"));
+            }
+            // A migrated provider can alias a built-in (e.g. local_os -> os).
+            // The runtime plan ignores model overrides on those aliases.
+            if matches!(route, RoleRoute::WithModel { .. }) {
+                current.active_provider(&role, &route).map_err(|e| {
+                    let detail = match e {
+                        crate::models::ModelError::Config(detail) => detail,
+                        other => other.to_string(),
+                    };
+                    io::Error::new(io::ErrorKind::InvalidInput, detail)
+                })?;
             }
             let routing = doc
                 .entry("routing")

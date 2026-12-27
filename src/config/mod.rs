@@ -1060,6 +1060,23 @@ impl RoleRoutes {
 }
 
 impl RoleRoute {
+    /// Match the role-specific built-ins in RoutePlan::resolve. For example,
+    /// "local" can name a Brain provider without binding the Decide role.
+    pub(crate) fn is_builtin(role: &str, name: &str) -> bool {
+        matches!(
+            (role, name),
+            ("speech" | "brain" | "decide" | "verify", "disabled")
+                | ("speech", "passthrough")
+                | ("decide", "local")
+                | ("motor", "direct")
+                | ("verify", "os")
+        )
+    }
+
+    pub(crate) fn references_provider(&self, role: &str, name: &str) -> bool {
+        self.provider() == name && !Self::is_builtin(role, name)
+    }
+
     pub fn provider(&self) -> &str {
         match self {
             Self::Named(name) | Self::WithModel { provider: name, .. } => name,
@@ -1322,14 +1339,7 @@ impl AppConfig {
         route: &RoleRoute,
     ) -> Result<Option<ProviderConfig>, ModelError> {
         let name = route.provider();
-        if matches!(
-            (role, name),
-            (_, "disabled")
-                | ("speech", "passthrough")
-                | ("decide", "local")
-                | ("motor", "direct")
-                | ("verify", "os")
-        ) {
+        if RoleRoute::is_builtin(role, name) {
             return match route {
                 RoleRoute::Named(_) => Ok(None),
                 _ => Err(invalid("Built-in routes do not accept model overrides")),
@@ -1344,16 +1354,7 @@ impl AppConfig {
             provider.model = Some(model.clone());
         }
         provider.validate()?;
-        if provider.protocol.is_none()
-            && matches!(
-                (role, provider.kind.as_str()),
-                (_, "disabled")
-                    | ("speech", "passthrough")
-                    | ("decide", "local")
-                    | ("motor", "direct")
-                    | ("verify", "os")
-            )
-        {
+        if provider.protocol.is_none() && RoleRoute::is_builtin(role, &provider.kind) {
             return match route {
                 RoleRoute::Named(_) => Ok(Some(provider)),
                 _ => Err(invalid("Built-in routes do not accept model overrides")),
