@@ -760,6 +760,38 @@ async fn semantic_conditions_use_visual_predicates_or_report_uncertainty() {
 }
 
 #[tokio::test]
+async fn gemini_http_decisions_default_temperature_and_keep_generation_options() {
+    use deskdive::models::ConditionVerdict;
+    let text = r#"{"verdict":"no_match","reason":"Still downloading"}"#;
+    for (settings, mut expected) in [
+        ("", json!({"temperature":0})),
+        (
+            "temperature=1.0\ntop_p=0.75\nreasoning_effort='low'",
+            json!({"temperature":1.0,"topP":0.75,"thinkingConfig":{"thinkingLevel":"LOW"}}),
+        ),
+        (
+            "thinking=false",
+            json!({"temperature":0,"thinkingConfig":{"thinkingBudget":0}}),
+        ),
+    ] {
+        let reply = json!({"candidates":[{"content":{"parts":[{"text":text}]}}]});
+        let (url, requests) = fixture::http(vec![reply]).await;
+        let provider = format!("kind='gemini-http'\nmodel='local'\n{settings}");
+        let decider = routes(&url, &provider, "", None).unwrap().decider;
+        assert!(matches!(
+            decider.assess_condition(ctx(), condition()).await,
+            Ok(ConditionVerdict::NoMatch { .. })
+        ));
+        expected["responseMimeType"] = json!("application/json");
+        assert_eq!(
+            requests.await.unwrap()[0].body["generationConfig"],
+            expected,
+            "{settings}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn generative_conditions_send_one_frame_in_each_native_format() {
     use deskdive::models::ConditionVerdict;
     let text = r#"{"verdict":"no_match","reason":"Still downloading"}"#;
