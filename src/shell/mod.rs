@@ -97,6 +97,7 @@ impl ShellDriver for Driver {
             ShellTransport::AcpStdio => Self::Acp(acp::Acp::new(
                 profile.kind,
                 descriptor.attachment_timing,
+                profile.auto_approve,
                 run,
                 &spec.cwd,
             )?),

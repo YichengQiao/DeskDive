@@ -63,6 +63,8 @@ pub struct ShellProfile {
     pub(crate) executable: Option<PathBuf>,
     pub(crate) argv: Option<Vec<String>>,
     pub(crate) input: Option<TextInput>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) auto_approve: bool,
 }
 
 impl std::fmt::Debug for ShellProfile {
@@ -211,6 +213,15 @@ mod tests {
             validate(&settings, &profiles, PromptTarget::AgentShell).is_ok()
         };
         assert!(check("kind='codex'\ndesktop='required'"));
+        assert!(check("kind='agy'\ndesktop='required'\nauto_approve=true"));
+        let default_profile: ShellProfile =
+            toml::from_str("kind='agy'\ndesktop='required'").unwrap();
+        assert!(!default_profile.auto_approve);
+        assert!(
+            !toml::to_string(&default_profile)
+                .unwrap()
+                .contains("auto_approve")
+        );
         assert!(check("kind='cline'\ndesktop='off'"));
         assert!(!check("kind='cline'\ndesktop='required'"));
         assert!(!check("kind='codex'\ndesktop='required'\nargv=['--trust']"));

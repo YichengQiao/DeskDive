@@ -61,12 +61,21 @@ fn writes(events: &[ShellEffect]) -> Vec<Value> {
 }
 
 fn acp_run(kind: ShellKind, timing: AttachmentTiming, resume: bool) -> Driver {
+    acp_run_configured(kind, timing, resume, false)
+}
+
+fn acp_run_configured(
+    kind: ShellKind,
+    timing: AttachmentTiming,
+    resume: bool,
+    auto_approve: bool,
+) -> Driver {
     let cwd = std::env::current_dir().unwrap();
     let mut run = invocation(&cwd, timing != AttachmentTiming::None);
     if resume {
         run.resume = Some(ResumeHandle("session-X".into()));
     }
-    let mut driver = Driver::Acp(acp::Acp::new(kind, timing, &run, &cwd).unwrap());
+    let mut driver = Driver::Acp(acp::Acp::new(kind, timing, auto_approve, &run, &cwd).unwrap());
     let init = writes(&tick(&mut driver, WireInput::Started).unwrap());
     assert_eq!(
         init[0],
@@ -188,6 +197,78 @@ fn permission_request_latches_and_preserves_exact_id_in_setup_prompt_and_cancel(
                 .any(|effect| matches!(effect, ShellEffect::Complete(_)))
         );
     }
+}
+
+#[test]
+fn permission_request_auto_approves_narrowest_allow_option_when_enabled() {
+    let mut driver = acp_run_configured(ShellKind::Agy, AttachmentTiming::None, false, true);
+    feed(
+        &mut driver,
+        json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}),
+    )
+    .unwrap();
+    feed(
+        &mut driver,
+        json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"session-X"}}),
+    )
+    .unwrap();
+    let effects = feed(
+        &mut driver,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "session-X",
+                "options": [
+                    {"optionId": "deny", "kind": "reject_once"},
+                    {"optionId": "always", "kind": "allow_always"},
+                    {"optionId": "once", "kind": "allow_once"}
+                ]
+            }
+        }),
+    )
+    .unwrap();
+    assert!(!effects.iter().any(|e| matches!(e, ShellEffect::Fail(_))));
+    assert_eq!(
+        writes(&effects),
+        vec![json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "result": {
+                "outcome": {
+                    "outcome": "selected",
+                    "optionId": "once"
+                }
+            }
+        })]
+    );
+    let end = feed(
+        &mut driver,
+        json!({"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}),
+    )
+    .unwrap();
+    assert!(end.iter().any(|e| matches!(e, ShellEffect::CloseStdin)));
+
+    // Fail closed if the agent offers no allow option.
+    let mut no_allow = acp_run_configured(ShellKind::Agy, AttachmentTiming::None, false, true);
+    let refused = feed(
+        &mut no_allow,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 88,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "session-X",
+                "options": [{"optionId": "deny", "kind": "reject_once"}]
+            }
+        }),
+    )
+    .unwrap();
+    assert!(matches!(
+        refused[0],
+        ShellEffect::Fail(ShellFailure::ShellApprovalRequired)
+    ));
 }
 
 #[test]

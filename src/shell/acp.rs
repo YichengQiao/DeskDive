@@ -11,6 +11,7 @@ use std::path::Path;
 
 pub(super) struct Acp {
     kind: ShellKind,
+    auto_approve: bool,
     phase: ShellPhase,
     setup: Value,
     prompt: String,
@@ -26,6 +27,7 @@ impl Acp {
     pub(super) fn new(
         kind: ShellKind,
         timing: AttachmentTiming,
+        auto_approve: bool,
         run: &ShellRun,
         cwd: &Path,
     ) -> Result<Self, ShellError> {
@@ -37,6 +39,7 @@ impl Acp {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             kind,
+            auto_approve,
             phase: ShellPhase::Starting,
             setup: json!({"cwd":cwd,"mcpServers":servers}),
             prompt: run.prompt.clone(),
@@ -131,6 +134,22 @@ impl Acp {
         let params = &frame["params"];
         if let Some(id) = frame.get("id") {
             if method == "session/request_permission" {
+                if self.auto_approve
+                    && !self.cancelling
+                    && let Some(option_id) = select_allow_option(params)
+                {
+                    emit(line(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "outcome": {
+                                "outcome": "selected",
+                                "optionId": option_id
+                            }
+                        }
+                    })));
+                    return;
+                }
                 // Latch before any possibly backpressured protocol write.
                 self.refused = true;
                 emit(ShellEffect::Fail(ShellApprovalRequired));
@@ -332,4 +351,18 @@ fn rpc_failure(kind: ShellKind, phase: ShellPhase, error: &Value) -> ShellFailur
         _ if matches!(phase, ShellPhase::Loading | ShellPhase::Resuming) => ShellResumeUnavailable,
         _ => ShellProtocolError,
     }
+}
+
+fn select_allow_option(params: &Value) -> Option<&str> {
+    let options = params["options"].as_array()?;
+    for preferred in ["allow_once", "allow_always"] {
+        if let Some(id) = options.iter().find_map(|option| {
+            (option["kind"].as_str() == Some(preferred))
+                .then(|| option["optionId"].as_str())
+                .flatten()
+        }) {
+            return Some(id);
+        }
+    }
+    None
 }

@@ -28,6 +28,9 @@ pub(super) fn parse(text: &str) -> Option<Update> {
     if lower.starts_with("open ") {
         return open_url(text["open ".len()..].trim());
     }
+    if let Some(launch) = parse_chinese_launch(text) {
+        return Some(launch);
+    }
 
     let phrase = lower.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
     let phrase = phrase.trim_end_matches(['.', '!', '。', '！']);
@@ -73,6 +76,139 @@ fn open_url(target: &str) -> Option<Update> {
         target: target.into(),
         expected_effect: "Open URL".into(),
     })
+}
+
+fn parse_chinese_launch(text: &str) -> Option<Update> {
+    let mut rest = text
+        .trim()
+        .trim_end_matches(['.', '!', '?', '。', '！', '？'])
+        .trim();
+    loop {
+        let mut stripped = false;
+        for prefix in [
+            "请帮我",
+            "麻烦帮我",
+            "可以帮我",
+            "帮我",
+            "请",
+            "麻烦",
+            "给我",
+        ] {
+            if let Some(tail) = rest.strip_prefix(prefix) {
+                rest = tail.trim_start();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    let target = rest
+        .strip_prefix("打开")
+        .or_else(|| rest.strip_prefix("启动"))?
+        .trim();
+    let target = target.strip_prefix("一下").unwrap_or(target).trim();
+    let target = target.strip_suffix("一下").unwrap_or(target).trim();
+    if target.is_empty() {
+        return None;
+    }
+    if target.starts_with("http://") || target.starts_with("https://") {
+        return open_url(target);
+    }
+    let app = resolve_installed_app(target)?;
+    Some(Update::SemanticAction {
+        intent: "launch_app".into(),
+        target: app.clone(),
+        expected_effect: format!("Launch {app}"),
+    })
+}
+
+fn canonical_app_alias(name: &str) -> &str {
+    match name.to_ascii_lowercase().as_str() {
+        "微信" | "wechat" => "WeChat",
+        "企业微信" | "企微" | "wecom" => "企业微信",
+        "飞书" | "feishu" | "lark" => "飞书",
+        "钉钉" | "dingtalk" => "DingTalk",
+        "腾讯会议" => "腾讯会议",
+        "浏览器" | "safari" | "safari浏览器" => "Safari",
+        "谷歌浏览器" | "谷歌" | "chrome" | "google chrome" => "Google Chrome",
+        "计算器" | "calculator" => "Calculator",
+        "日历" | "calendar" => "Calendar",
+        "备忘录" | "notes" => "Notes",
+        "访达" | "文件管理器" | "finder" => "Finder",
+        "终端" | "命令行" | "terminal" => "Terminal",
+        "系统设置" | "设置" | "偏好设置" | "system settings" => "System Settings",
+        "邮件" | "邮箱" | "mail" => "Mail",
+        "音乐" | "music" => "Music",
+        "qq音乐" => "QQMusic",
+        "照片" | "相册" | "photos" => "Photos",
+        "地图" | "maps" => "Maps",
+        "信息" | "短信" | "messages" => "Messages",
+        "提醒事项" | "reminders" => "Reminders",
+        "活动监视器" | "activity monitor" => "Activity Monitor",
+        "剪映" => "VideoFusion-macOS",
+        "百度网盘" => "BaiduNetdisk",
+        "有道翻译" | "网易有道翻译" => "网易有道翻译",
+        "大疆录音转写" | "大疆转写" => "大疆录音转写",
+        "wps" | "wps office" => "wpsoffice",
+        "微信开发者工具" => "wechatwebdevtools",
+        "滴答清单" => "TickTick",
+        "vscode" | "vs code" => "Visual Studio Code",
+        _ => name,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_installed_app(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty()
+        || raw.starts_with(['-', '.'])
+        || raw.contains(['/', '\\'])
+        || raw.contains(char::is_control)
+    {
+        return None;
+    }
+    let candidate = canonical_app_alias(raw);
+    let mut dirs = vec![
+        std::path::PathBuf::from("/Applications"),
+        std::path::PathBuf::from("/System/Applications"),
+        std::path::PathBuf::from("/System/Applications/Utilities"),
+        std::path::PathBuf::from("/System/Library/CoreServices"),
+    ];
+    if let Some(home) = std::env::home_dir() {
+        dirs.push(home.join("Applications"));
+    }
+    let exact_name = format!("{candidate}.app");
+    for dir in &dirs {
+        if dir.join(&exact_name).is_dir() {
+            return Some(candidate.to_owned());
+        }
+    }
+    let needle = candidate.to_ascii_lowercase();
+    for dir in &dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && stem.to_ascii_lowercase() == needle
+            {
+                return Some(stem.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resolve_installed_app(_raw: &str) -> Option<String> {
+    let _ = canonical_app_alias;
+    None
 }
 
 fn scroll_delta(phrase: &str) -> Option<i32> {
@@ -346,6 +482,45 @@ mod tests {
         for text in ["select all", "刷新", "back", "forward", "查找"] {
             assert_eq!(parse_browser(text, Some(&window)), None);
             assert_eq!(parse_browser(text, None), None);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn chinese_instant_launch_resolves_installed_macos_apps_and_falls_through_otherwise() {
+        for (phrase, expected) in [
+            ("打开计算器", "Calculator"),
+            ("帮我打开计算器。", "Calculator"),
+            ("请启动一下终端！", "Terminal"),
+            ("打开访达", "Finder"),
+            ("打开 safari", "Safari"),
+            ("打开系统设置", "System Settings"),
+        ] {
+            assert_eq!(
+                parse(phrase),
+                Some(Update::SemanticAction {
+                    intent: "launch_app".into(),
+                    target: expected.into(),
+                    expected_effect: format!("Launch {expected}"),
+                }),
+                "{phrase}"
+            );
+        }
+        assert_eq!(
+            parse("打开 https://example.com"),
+            Some(Update::SemanticAction {
+                intent: "open_url".into(),
+                target: "https://example.com".into(),
+                expected_effect: "Open URL".into(),
+            })
+        );
+        for fallthrough in [
+            "打开不存在的应用xyz123",
+            "打开浏览器查一下新闻",
+            "打开 ../etc/passwd",
+            "打开 -a Safari",
+        ] {
+            assert_eq!(parse(fallthrough), None, "{fallthrough}");
         }
     }
 }

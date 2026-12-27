@@ -424,6 +424,9 @@ pub(super) fn prepare(
                 isolate(d.kind, &home, &cwd, true)?;
             }
             args.extend(d.args.iter().map(OsString::from));
+            if d.kind == ShellKind::Agy && profile.auto_approve {
+                args.push("--dangerously-skip-permissions".into());
+            }
             if d.kind == ShellKind::Claude {
                 if let Some(binding) = &run.mcp {
                     let file = binding.claude_config()?;
