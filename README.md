@@ -42,7 +42,7 @@ description: Native Rust desktop control for any AI model or coding agent on Lin
 Paste this into Claude Code, Codex, OpenCode, Cursor, Antigravity, or GitHub Copilot CLI (or run `npx skills add lymvista/DeskDive`):
 
 ```text
-Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive self-check` and `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot>` without changing existing providers or environment variables.
+Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive self-check` and `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot|gemini-cli>` without changing existing providers or environment variables.
 ```
 
 #### Try asking your agent
@@ -97,7 +97,7 @@ deskdive doctor --json
 
 ![Two ways to connect coding agents to DeskDive: inbound stdio MCP vs outbound foreground agent_shell CLIs](assets/deskdive-agent-flow.png)
 
-1. **Give your coding agent desktop tools over MCP**: `deskdive connect claude-code` (also `codex`, `opencode`, `cursor`, `antigravity`, `github-copilot`; 6 stdio tools and `workflow_v1` up to 12 steps with per-step admission).
+1. **Give your coding agent desktop tools over MCP**: `deskdive connect claude-code` (also `codex`, `opencode`, `cursor`, `antigravity`, `github-copilot`, `gemini-cli`; 6 stdio tools and `workflow_v1` up to 12 steps with per-step admission).
 2. **Launch an installed foreground agent from DeskDive**: configure `agent_shell` across 14 named CLIs + `custom` (each CLI keeps its own auth and permissions; see [docs/host-protocol.md](docs/host-protocol.md#host-and-preset-compatibility-notes) for per-CLI notes).
 3. **Run locally with Ollama**: route `brain` to `http://127.0.0.1:11434`, set `max_session_micro_usd = 0` to block metered cloud calls, and keep default local `motor`/`verify` ([local-first](https://deskdive.dev/local-first/) · [cost caps](https://deskdive.dev/skydive-cost-math/)).
 4. **Live voice, annotations, or Guide mode**: highlight targets on screen without clicking a thing (`Guide` never clicks unless you switch modes).

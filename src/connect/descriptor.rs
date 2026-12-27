@@ -63,6 +63,12 @@ pub(crate) static HOST_DESCRIPTORS: &[HostDescriptor] = &[
         relative_path: ".copilot/mcp-config.json",
         dir_env: Some("COPILOT_HOME"),
     },
+    HostDescriptor {
+        host: HostKind::GeminiCli,
+        format: HostFormat::StandardJson,
+        relative_path: ".gemini/settings.json",
+        dir_env: Some("GEMINI_CLI_HOME"),
+    },
 ];
 
 pub(crate) fn host_descriptor(host: HostKind) -> &'static HostDescriptor {
@@ -140,6 +146,11 @@ fn every_cli_host_has_one_descriptor_with_its_original_format_and_path() {
             HostKind::OpenCode => (OpenCodeJson, ".config/opencode/opencode.json", None),
             HostKind::Cursor => (StandardJson, ".cursor/mcp.json", None),
             HostKind::Antigravity => (StandardJson, ".gemini/config/mcp_config.json", None),
+            HostKind::GeminiCli => (
+                StandardJson,
+                ".gemini/settings.json",
+                Some("GEMINI_CLI_HOME"),
+            ),
             HostKind::GithubCopilot => (
                 CopilotJson,
                 ".copilot/mcp-config.json",

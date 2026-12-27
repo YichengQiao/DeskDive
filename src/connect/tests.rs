@@ -333,9 +333,9 @@ fn copilot_path_precedence_and_defaults() {
     );
     assert_eq!(p(Some(&cfg), Some(ch.as_os_str())).unwrap(), cfg);
     assert_eq!(p(Some(&cfg), Some(OsStr::new("rel"))).unwrap(), cfg);
-    for blank in ["", "  \t"] {
-        assert_eq!(p(None, Some(OsStr::new(blank))).unwrap(), default);
-    }
+    assert_eq!(p(Some(&cfg), Some(OsStr::new(" "))).unwrap(), cfg);
+    assert_eq!(p(None, Some(OsStr::new(""))).unwrap(), default);
+    assert_eq!(p(None, Some(OsStr::new("  \t"))).unwrap(), default);
 }
 
 #[test]
@@ -594,4 +594,128 @@ fn codex_persistent_entries_never_own_invocation_options() {
             io::ErrorKind::AlreadyExists
         );
     }
+}
+
+fn gemini_config_path(
+    host_config: Option<&std::path::Path>,
+    dir: Option<&std::ffi::OsStr>,
+    home: Option<&std::path::Path>,
+) -> io::Result<std::path::PathBuf> {
+    host_config_path(HostKind::GeminiCli, host_config, dir, home)
+}
+
+#[test]
+fn gemini_path_precedence_and_defaults() {
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
+
+    let home = std::env::temp_dir().join("h");
+    let cfg = std::env::temp_dir().join("x").join("settings.json");
+    let gh = std::env::temp_dir().join("gh");
+    let default: PathBuf = home.join(".gemini/settings.json");
+    let p = |c: Option<&Path>, e: Option<&OsStr>| gemini_config_path(c, e, Some(&home));
+    assert_eq!(p(None, None).unwrap(), default);
+    assert_eq!(
+        p(None, Some(gh.as_os_str())).unwrap(),
+        gh.join(".gemini/settings.json")
+    );
+    assert_eq!(p(Some(&cfg), Some(gh.as_os_str())).unwrap(), cfg);
+    assert_eq!(p(Some(&cfg), Some(OsStr::new("rel"))).unwrap(), cfg);
+    assert_eq!(p(Some(&cfg), Some(OsStr::new(" "))).unwrap(), cfg);
+    assert_eq!(p(None, Some(OsStr::new(""))).unwrap(), default);
+}
+
+#[test]
+fn gemini_host_clap_names() {
+    use clap::ValueEnum;
+    let v = HostKind::GeminiCli.to_possible_value().unwrap();
+    assert_eq!(v.get_name(), "gemini-cli");
+    assert!(v.matches("gemini", false));
+}
+
+#[cfg(unix)]
+#[test]
+fn gemini_non_utf8_home_is_not_unset() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    let home = std::env::temp_dir().join("h");
+    let abs_bad = OsStr::from_bytes(b"/tmp/\xff");
+    assert_eq!(
+        gemini_config_path(None, Some(abs_bad), Some(&home)).unwrap(),
+        Path::new(abs_bad).join(".gemini/settings.json")
+    );
+    let rel_bad = OsStr::from_bytes(b"rel\xff");
+    assert!(gemini_config_path(None, Some(rel_bad), Some(&home)).is_err());
+}
+
+#[test]
+fn gemini_path_rejects_relative_home_and_missing_home() {
+    use std::ffi::OsStr;
+
+    let home = std::env::temp_dir().join("h");
+    for invalid in ["rel/dir", " ", "  \t"] {
+        let err = gemini_config_path(None, Some(OsStr::new(invalid)), Some(&home)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{invalid:?}");
+    }
+    assert!(gemini_config_path(None, None, None).is_err());
+}
+
+#[test]
+fn gemini_connect_preserves_settings_and_disconnect_leaves_customized_entries_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let exe = env::current_exe().unwrap();
+    let initial = "\u{feff}{\n  \"theme\": \"Default\",\n  \"selectedAuthType\": \"oauth-personal\",\n  \"mcpServers\": {\n    \"other\": { \"command\": \"other-mcp\" }\n  }\n}\n";
+    fs::write(&path, initial).unwrap();
+
+    assert_eq!(
+        connect(HostKind::GeminiCli, &exe, Some(&path)).unwrap(),
+        Added
+    );
+    let after = fs::read_to_string(&path).unwrap();
+    assert!(after.starts_with('\u{feff}'));
+    let parsed: Value = serde_json::from_str(after.trim_start_matches('\u{feff}')).unwrap();
+    assert_eq!(parsed["theme"], "Default");
+    assert_eq!(parsed["selectedAuthType"], "oauth-personal");
+    assert_eq!(parsed["mcpServers"]["other"]["command"], "other-mcp");
+    assert_eq!(
+        parsed["mcpServers"]["deskdive"],
+        json!({"command": exe.to_str().unwrap(), "args": ["mcp"]})
+    );
+    assert_eq!(
+        connect(HostKind::GeminiCli, &exe, Some(&path)).unwrap(),
+        AlreadyConnected
+    );
+    assert_eq!(
+        disconnect(HostKind::GeminiCli, Some(&path)).unwrap(),
+        Removed
+    );
+    let removed = fs::read_to_string(&path).unwrap();
+    assert!(removed.starts_with('\u{feff}'));
+    let parsed: Value = serde_json::from_str(removed.trim_start_matches('\u{feff}')).unwrap();
+    assert!(parsed["mcpServers"].get("deskdive").is_none());
+    assert_eq!(parsed["mcpServers"]["other"]["command"], "other-mcp");
+
+    let custom = json!({
+        "mcpServers": {
+            "deskdive": {
+                "command": exe.to_str().unwrap(),
+                "args": ["mcp"],
+                "trust": true
+            }
+        }
+    });
+    let custom_raw = format!("{}\n", serde_json::to_string_pretty(&custom).unwrap());
+    fs::write(&path, &custom_raw).unwrap();
+    assert_eq!(
+        connect(HostKind::GeminiCli, &exe, Some(&path)).unwrap(),
+        AlreadyConnected
+    );
+    assert_eq!(
+        disconnect(HostKind::GeminiCli, Some(&path)).unwrap(),
+        AlreadyDisconnected
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), custom_raw);
 }

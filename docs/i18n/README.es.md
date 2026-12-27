@@ -42,7 +42,7 @@ description: Control nativo del escritorio en Rust para cualquier modelo de IA o
 Pega este prompt en Claude Code, Codex, OpenCode, Cursor, Antigravity o GitHub Copilot CLI (o ejecuta `npx skills add lymvista/DeskDive`):
 
 ```text
-Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive self-check` and `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot>` without changing existing providers or environment variables.
+Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive self-check` and `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot|gemini-cli>` without changing existing providers or environment variables.
 ```
 
 #### Prueba a pedirle a tu agente
@@ -97,7 +97,7 @@ deskdive doctor --json
 
 ![Dos formas de conectar agentes de código con DeskDive: MCP stdio entrante y CLIs en primer plano salientes](../../assets/deskdive-agent-flow.png)
 
-1. **Dar herramientas de escritorio a tu agente vía MCP**: `deskdive connect claude-code` (y `codex`, `opencode`, `cursor`, `antigravity`, `github-copilot`; 6 herramientas, `workflow_v1` hasta 12 pasos).
+1. **Dar herramientas de escritorio a tu agente vía MCP**: `deskdive connect claude-code` (y `codex`, `opencode`, `cursor`, `antigravity`, `github-copilot`, `gemini-cli`; 6 herramientas, `workflow_v1` hasta 12 pasos).
 2. **Lanzar un agente en primer plano**: `agent_shell` ofrece 14 presets más `custom` (cada CLI conserva su sesión; consulta [docs/host-protocol.md](../../docs/host-protocol.md#host-and-preset-compatibility-notes) para notas por CLI).
 3. **Ejecutar en local con Ollama**: apunta `brain` a `http://127.0.0.1:11434`, fija `max_session_micro_usd = 0` para bloquear llamadas en la nube de pago y conserva `motor`/`verify` locales ([modo local](https://deskdive.dev/local-first/) · [topes de coste](https://deskdive.dev/skydive-cost-math/)).
 4. **Voz en vivo, anotaciones o modo Guide**: resalta elementos en pantalla sin hacer clic hasta cambiar de modo.

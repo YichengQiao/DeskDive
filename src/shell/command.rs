@@ -324,7 +324,7 @@ fn isolate(kind: ShellKind, home: &Path, cwd: &Path, use_env_home: bool) -> Resu
                 config_home("GEMINI_CLI_HOME", home.to_owned(), use_env_home)?
                     .join(".gemini/settings.json"),
             );
-            None
+            Some(HostKind::GeminiCli)
         }
         ShellKind::Cursor => Some(HostKind::Cursor),
         ShellKind::Agy => Some(HostKind::Antigravity),
