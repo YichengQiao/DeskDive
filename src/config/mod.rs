@@ -1060,6 +1060,20 @@ impl RoleRoutes {
 }
 
 impl RoleRoute {
+    /// Match the role-specific built-ins in RoutePlan::resolve. For example,
+    /// "local" can name a Brain provider without binding the Decide role.
+    pub(crate) fn references_provider(&self, role: &str, name: &str) -> bool {
+        self.provider() == name
+            && !matches!(
+                (role, name),
+                ("speech" | "brain" | "decide" | "verify", "disabled")
+                    | ("speech", "passthrough")
+                    | ("decide", "local")
+                    | ("motor", "direct")
+                    | ("verify", "os")
+            )
+    }
+
     pub fn provider(&self) -> &str {
         match self {
             Self::Named(name) | Self::WithModel { provider: name, .. } => name,

@@ -1501,6 +1501,42 @@ fn provider_timeout_is_positive_or_inherited_and_saves_through_the_model_editor(
 }
 
 #[test]
+fn builtin_routes_do_not_follow_a_provider_rename() {
+    let (_root, path, mut a) = fixture(
+        "brain={provider='local', model='override'}\n[providers.local]\nkind='ollama'\nmodel='abc'\n",
+    );
+    keys(
+        &mut a,
+        &[Char('2'), Char('e'), Enter, Char('2'), Enter, End, Enter],
+    );
+    assert_eq!(a.notice, Some(MsgKey::TuiSaved));
+    let cfg = AppConfig::from_file(&path).unwrap();
+    assert_eq!(
+        cfg.routing.brain,
+        RoleRoute::WithModel {
+            provider: "local2".into(),
+            model: "override".into()
+        }
+    );
+    assert_eq!(cfg.routing.decide.provider(), "local");
+    assert!(!fs::read_to_string(path).unwrap().contains("decide"));
+}
+
+#[test]
+fn builtin_routes_do_not_block_deleting_an_unused_provider() {
+    for name in ["local", "os", "direct", "disabled"] {
+        let (_root, path, mut a) =
+            fixture(&format!("[providers.{name}]\nkind='ollama'\nmodel='abc'\n"));
+        let before = AppConfig::from_file(&path).unwrap();
+        keys(&mut a, &[Char('2'), Char('d'), Down, Enter]);
+        assert_eq!(a.notice, Some(MsgKey::TuiSaved), "{name}");
+        let after = AppConfig::from_file(path).unwrap();
+        assert!(after.providers.is_empty());
+        assert_eq!(after.routing, before.routing);
+    }
+}
+
+#[test]
 fn role_overrides_survive_rename_and_block_referenced_delete() {
     let (_root, path, mut a) = fixture("[providers.studio]\nkind='sglang-omni'\nmodel='a'\n");
     a.handle(Char('2'));

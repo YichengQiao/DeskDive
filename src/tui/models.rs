@@ -105,7 +105,7 @@ fn destinations(cfg: &AppConfig, role: Role) -> Vec<String> {
 fn users(cfg: &AppConfig, name: &str) -> Vec<Role> {
     ROLES
         .into_iter()
-        .filter(|&role| route(cfg, role).provider() == name)
+        .filter(|&role| route(cfg, role).references_provider(role.as_str(), name))
         .collect()
 }
 const REALTIME: &str = "openai-realtime";

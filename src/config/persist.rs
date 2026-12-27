@@ -279,7 +279,7 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
             if original != name {
                 let mut renamed = Vec::new();
                 for (role, route) in current.routing.iter() {
-                    if route.provider() == original {
+                    if route.references_provider(role, &original) {
                         let next = match route {
                             RoleRoute::Named(_) => RoleRoute::Named(name.clone()),
                             RoleRoute::WithModel { model, .. } => RoleRoute::WithModel {
@@ -312,7 +312,7 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
             if current
                 .routing
                 .iter()
-                .any(|(_, route)| route.provider() == name)
+                .any(|(role, route)| route.references_provider(role, &name))
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
