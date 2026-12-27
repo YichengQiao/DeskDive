@@ -1411,6 +1411,57 @@ fn whitespace_paste_preserves_browsed_timeout_and_spaces_in_open_drafts() {
 }
 
 #[test]
+fn endpoint_preview_survives_a_missing_model_and_save_focuses_the_model() {
+    let (_root, path, mut app) = fixture("");
+    let original = fs::read(&path).unwrap();
+    keys(&mut app, &[Char('2'), Enter, Enter]);
+    let form = draw(&app, 120, 32);
+    assert!(form.contains("https://api.openai.com/v1"), "{form}");
+    keys(&mut app, &[End, Enter]);
+    assert_eq!(app.notice, Some(MsgKey::ModelsRequired));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    keys(&mut app, &[Enter]);
+    type_text(&mut app, "sample-model");
+    keys(&mut app, &[Enter, End, Enter]);
+    let cfg = AppConfig::from_file(&path).unwrap();
+    let saved = &cfg.providers["openai-compat"];
+    assert_eq!(saved.model.as_deref(), Some("sample-model"));
+    assert!(saved.endpoint.is_none());
+}
+
+#[test]
+fn endpoint_preview_does_not_hide_a_gemini_generation_error() {
+    let (_root, path, mut app) = fixture(
+        "brain='studio'\n[providers.studio]\nkind='anthropic'\nmodel='abc'\nreasoning_effort='max'\n",
+    );
+    let original = fs::read(&path).unwrap();
+    keys(
+        &mut app,
+        &[Char('2'), Char('e'), Down, Enter, Down, Down, Down, Enter],
+    );
+    let form = draw(&app, 120, 32);
+    assert!(
+        form.contains("https://generativelanguage.googleapis.com"),
+        "{form}"
+    );
+    keys(&mut app, &[End, Enter]);
+    assert_eq!(
+        app.notice,
+        Some(MsgKey::ModelsInvalidRoute),
+        "{}",
+        draw(&app, 120, 32)
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    // The failed save returns to Protocol. Switching back must keep the option.
+    keys(&mut app, &[Enter, Up, Up, Up, Enter, End, Enter]);
+    assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+    let cfg = AppConfig::from_file(&path).unwrap();
+    let saved = &cfg.providers["studio"];
+    assert_eq!(saved.kind, "anthropic");
+    assert_eq!(saved.reasoning_effort.as_deref(), Some("max"));
+}
+
+#[test]
 fn switching_a_gemini_live_provider_keeps_its_voice_only_while_the_protocol_supports_it() {
     let edit = |fields: &str, change: &dyn Fn(&mut Console)| {
         let (_dir, path, mut app) = fixture(&format!(

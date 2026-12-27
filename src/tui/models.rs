@@ -5,7 +5,10 @@ use crate::{
         ModelEdit, PROVIDER_KINDS, ProbeStage, ProbeStatus, ProviderConfig, ProviderProbeResult,
         RoleRoute, SecretValue, effective_model_id, persist::save_model_edit,
     },
-    models::{CapabilityRole as Role, Catalog, ModelError, WireProtocol},
+    models::{
+        CapabilityRole as Role, Catalog, EnginePresetId, ModelError, WireProtocol,
+        catalog::resolve_endpoint,
+    },
 };
 use std::collections::BTreeMap;
 
@@ -161,6 +164,19 @@ fn kind_of(p: &ProviderConfig) -> &str {
         .resolve_protocol(p)
         .map_or(p.kind.as_str(), |p| p.profile_adapter())
 }
+
+// A draft can have a known address before its model or generation options
+// are valid. Keep the full route checks for saving and binding.
+fn endpoint_preview(p: &ProviderConfig) -> Option<String> {
+    if let Some(ep) = &p.endpoint {
+        return Some(ep.clone());
+    }
+    let protocol = Catalog.resolve_protocol(p).ok()?;
+    resolve_endpoint(p, EnginePresetId::from_kind(p.kind.trim()), protocol)
+        .ok()
+        .map(|ep| ep.0)
+}
+
 fn endpoint(p: &ProviderConfig) -> Option<String> {
     if let Some(ep) = &p.endpoint {
         return Some(ep.clone());
@@ -229,7 +245,9 @@ fn validate_endpoint(p: &ProviderConfig) -> Result<(), K> {
         .resolve_protocol(p)
         .map_err(|_| K::ModelsInvalidRoute)?;
     let Some(ep) = endpoint(p) else {
-        return Err(if protocol == WireProtocol::DashScopeRealtime {
+        return Err(if endpoint_preview(p).is_some() {
+            K::ModelsInvalidRoute
+        } else if protocol == WireProtocol::DashScopeRealtime {
             K::ModelsInvalidWorkspace
         } else {
             K::ModelsRequired
@@ -387,7 +405,7 @@ impl ProviderForm {
         match field {
             K::ModelsName => self.name.clone(),
             K::ModelsProtocol => protocol(kind_of(p), ui),
-            K::ModelsEndpoint => endpoint(p).unwrap_or_default(),
+            K::ModelsEndpoint => endpoint_preview(p).unwrap_or_default(),
             K::ModelsModelId => {
                 if self.needs_model() {
                     p.model.clone().unwrap_or_default()
@@ -428,17 +446,17 @@ impl ProviderForm {
             self.select(K::ModelsName);
             return Err(K::ModelsNameTaken);
         }
-        if let Err(k) = validate_endpoint(&self.provider) {
-            self.select(if k == K::ModelsInvalidWorkspace {
-                K::ModelsWorkspace
-            } else {
-                K::ModelsEndpoint
-            });
-            return Err(k);
-        }
         if self.needs_model() && self.provider.model.is_none() {
             self.select(K::ModelsModelId);
             return Err(K::ModelsRequired);
+        }
+        if let Err(k) = validate_endpoint(&self.provider) {
+            self.select(match k {
+                K::ModelsInvalidWorkspace => K::ModelsWorkspace,
+                K::ModelsInvalidRoute => K::ModelsProtocol,
+                _ => K::ModelsEndpoint,
+            });
+            return Err(k);
         }
         if self.setup
             && self.secret.is_none()
