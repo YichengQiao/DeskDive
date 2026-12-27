@@ -56,6 +56,8 @@ Get-Content -LiteralPath $log -Encoding UTF8 |
 
 `input_class` distinguishes `keyboard`, `button`, `scroll` and `motion`. For motion, `threshold_exceeded` indicates that movement crossed the takeover threshold. `review_state` distinguishes `none`, `reviewing` and `rechecking`. This event omits key names, pointer coordinates and device identity. Protected input suppresses the event, so an empty result alone cannot rule out a takeover.
 
+If Ollama also reports an HTTP error, compare the time from the start of that request to the pause with the configured timeout. The brain provider's `timeout_secs` takes precedence over `[control] model_timeout_secs`. If neither is set, the limit is 60 seconds. A server can write a response while DeskDive is cancelling a request. The HTTP status alone cannot tell you what paused the session.
+
 ## App identity and privilege boundaries
 
 Use the exact app identity for `[policy] allowed_apps` and `denied_apps`. Windows resolves `launch_app` targets to either an executable filename (such as `cmd.exe`) or a registered Start-app `AppUserModelID` (AUMID). For executable targets, `denied_apps` matches the exact filename or its `.exe` stem ignoring ASCII case: `cmd` blocks `CMD.EXE` while `mycmd.exe` remains a different program. An executable filename rule does not necessarily match a registered `AppUserModelID`, so list both the executable filename and the registered `AppUserModelID` when restricting a Start or packaged app. `allowed_apps` always requires the exact ID. Check the window owner when a shell runs inside Windows Terminal or an IDE. To hide content too, use `[privacy] excluded_apps` with the actual app IDs as in [recipe C](./configuration.md#c-shell-and-password-manager).
