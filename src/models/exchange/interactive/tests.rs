@@ -1117,6 +1117,49 @@ pub(in crate::models) async fn accept_session(listener: &TcpListener) -> (Peer, 
 }
 
 #[tokio::test]
+async fn gemini_dev_trace_identifies_setup_audio_overflow_without_sending_the_utterance() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = client(&listener, "gemini-live");
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let traced = brain::with_standalone_trace_sink(Arc::new(live), move |line| {
+        sink.lock().unwrap().push(line.to_string());
+    });
+    let (input, mut events) = stream_client(traced.as_ref());
+    let mut ws = accept_async(timeout(WAIT, listener.accept()).await.unwrap().unwrap().0)
+        .await
+        .unwrap();
+    assert!(read(&mut ws).await["setup"].is_object());
+    // Hold setupComplete. Exactly eight seconds fit, one more sample does not.
+    input
+        .unbounded_send(BrainInput::Audio(vec![12345; 128_000]))
+        .unwrap();
+    input
+        .unbounded_send(BrainInput::Audio(vec![12345]))
+        .unwrap();
+    assert!(matches!(
+        timeout(WAIT, events.next()).await.unwrap(),
+        Some(Err(ModelError::Unavailable(message))) if message.contains("repeat")
+    ));
+    assert!(events.next().await.is_none());
+    assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+    let lines = lines.lock().unwrap();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.ends_with("event=setup_audio_buffer_exceeded"))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("12345") || line.contains("repeat"))
+    );
+}
+
+#[tokio::test]
 async fn setup_preserves_opening_audio_and_rejects_overflow_before_actions() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     for overflow in [false, true] {

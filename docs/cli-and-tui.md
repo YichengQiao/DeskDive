@@ -68,6 +68,10 @@ The transcript is off by default. It can display private speech, so take care wh
 
 The HUD has a separate opt-in setting, `[ui] voice_transcript = true`. A listening indicator covers ambiguous speech. A classified command can appear briefly. Dictation, typed text and agent output stay out of this line. A recording that can see the line must wait for the HUD to clear it.
 
+In a standalone session, `deskdive run --dev` prints diagnostic events to stderr. For a realtime Brain, `event=setup_audio_buffer_exceeded` means the first audio sample waited eight seconds for setup or more than eight seconds of audio arrived before setup finished. DeskDive rejects that utterance instead of sending a partial instruction. A generic `Brain/Unavailable` log alone does not identify this cause.
+
+For actions, match `event=tool_result` to the command ID. The status describes one tool result. A later successful step can follow a failure in the same command. Check the visible result before repeating an action. The trace omits free-form failure reasons.
+
 ### Route diagnostics
 
 By default, `deskdive doctor` checks active endpoints directly without sending credentials. Use `deskdive doctor --auth` to test active routes with their configured credentials, proxy settings, `NO_PROXY` and trusted certificates. If a routed request fails, DeskDive reports the failure without retrying directly.

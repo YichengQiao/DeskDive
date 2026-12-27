@@ -861,6 +861,9 @@ impl Live {
         let mut samples = 0;
         let mut expires = None;
         let repeat = || {
+            if brain {
+                brain::trace::setup_audio_buffer_exceeded();
+            }
             ModelError::Unavailable(
                 "Speech exceeded the setup buffer. Please repeat the instruction.".into(),
             )

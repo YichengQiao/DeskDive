@@ -511,7 +511,9 @@ async fn dev_trace_exposes_declared_fields_but_never_interleaved_argument_values
             );
             assert!(lines.any(|line| line.contains(" seq=")), "{trace}");
             assert!(
-                lines.any(|line| line.contains("event=tool_result")),
+                lines
+                    .any(|line| line.contains("event=tool_result")
+                        && line.ends_with("status=failed")),
                 "{trace}"
             );
         }
@@ -519,6 +521,7 @@ async fn dev_trace_exposes_declared_fields_but_never_interleaved_argument_values
             "private",
             "Bearer",
             "open_url",
+            "try again",
             "https",
             "example.test",
             "token",

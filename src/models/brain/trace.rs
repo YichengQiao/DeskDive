@@ -15,7 +15,7 @@ use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream};
 use serde_json::Value;
 
 use super::{Brain, BrainEvent, BrainInput, Ctx, Input, Output, Usage, chat::Call, tools};
-use crate::control::Update;
+use crate::control::{ResultMsg, Update};
 
 /// Opt in only after the CLI has selected a local, human-facing `run --dev`.
 pub fn with_standalone_trace(brain: Arc<dyn Brain>) -> Arc<dyn Brain> {
@@ -68,9 +68,24 @@ impl Brain for TracedBrain {
         };
         let input_trace = trace.clone();
         let input = input.inspect(move |item| {
-            if let BrainInput::ToolResult { command_id: id, .. } = item {
+            if let BrainInput::ToolResult {
+                command_id: id,
+                result,
+            } = item
+            {
+                // Reasons, previews and verdict details may contain private text.
+                let status = match result {
+                    ResultMsg::StillExported { .. } => "still_exported",
+                    ResultMsg::Block(_) => "block",
+                    ResultMsg::Planned { .. } => "planned",
+                    ResultMsg::AppliedUnverified { .. } => "applied_unverified",
+                    ResultMsg::Executed { .. } => "executed",
+                    ResultMsg::Verified(_) => "verified",
+                    ResultMsg::Failed(_) => "failed",
+                    ResultMsg::Nack { .. } => "nack",
+                };
                 input_trace.write(format_args!(
-                    "event=tool_result command_id={}",
+                    "event=tool_result command_id={} status={status}",
                     command_id(id)
                 ));
             }
@@ -153,6 +168,10 @@ fn command_id(id: &str) -> Cow<'_, str> {
         return Cow::Borrowed(id);
     }
     Cow::Owned(format!("#{:016x}", KEY.hash_one(id)))
+}
+
+pub(in crate::models) fn setup_audio_buffer_exceeded() {
+    let _ = ACTIVE.try_with(|trace| trace.write(format_args!("event=setup_audio_buffer_exceeded")));
 }
 
 pub(in crate::models) fn http_request() {
