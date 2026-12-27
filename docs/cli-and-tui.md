@@ -70,6 +70,13 @@ The HUD has a separate opt-in setting, `[ui] voice_transcript = true`. A listeni
 
 In a standalone session, `deskdive run --dev` prints diagnostic events to stderr. For a realtime Brain, `event=setup_audio_buffer_exceeded` means the first audio sample waited eight seconds for setup or more than eight seconds of audio arrived before setup finished. DeskDive rejects that utterance instead of sending a partial instruction. A generic `Brain/Unavailable` log alone does not identify this cause.
 
+If you see `Speech exceeded the setup buffer`, check that the session is listening before speaking again.
+
+- **Interactive standalone terminal** — If paused, type `/resume` and wait for `Listening`.
+- **Resident daemon** — Run `deskdive --json session status`. If `status.session.state` is `paused`, `error_pause: true` indicates a runtime error. In a Standard session that allows remote resume, run `deskdive session resume` and check the state again. If local resume is required, use the local controls.
+
+Once listening, try a short question that needs no desktop action.
+
 For actions, match `event=tool_result` to the command ID. The status describes one tool result. A later successful step can follow a failure in the same command. Check the visible result before repeating an action. The trace omits free-form failure reasons.
 
 ### Route diagnostics
