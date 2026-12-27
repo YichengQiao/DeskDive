@@ -37,6 +37,102 @@ pub struct LocalDecider {
     pub wake_words: Vec<String>,
 }
 
+/// Free-speech local decider used when the user manages microphone state
+/// manually (e.g. toggling mute on the HUD pill): any real spoken sentence
+/// is forwarded as a command without requiring a fixed verb prefix, while
+/// empty clips, one-syllable fillers, and common Whisper silence artifacts
+/// are still filtered out.
+#[derive(Clone, Default, Debug)]
+pub struct FreeSpeechDecider(pub LocalDecider);
+
+fn noise_or_hallucination(text: &str) -> bool {
+    matches!(
+        text,
+        "" | "uh"
+            | "um"
+            | "hmm"
+            | "mm"
+            | "ah"
+            | "oh"
+            | "you"
+            | "bye"
+            | "thanks for watching"
+            | "thank you for watching"
+            | "嗯"
+            | "呃"
+            | "啊"
+            | "哦"
+            | "唉"
+            | "诶"
+            | "谢谢观看"
+            | "感谢观看"
+            | "感谢收看"
+            | "谢谢收看"
+            | "请不吝点赞"
+    ) || [
+        "字幕由",
+        "字幕提供",
+        "请不吝点赞",
+        "subtitles by",
+        "amara org",
+        "以下是简体中文",
+        "以下是普通话",
+    ]
+    .iter()
+    .any(|pattern| text.contains(pattern))
+}
+
+impl FreeSpeechDecider {
+    fn classify(&self, transcript: &str, lines: &[String]) -> AddressabilityVerdict {
+        if !self.0.wake_words.is_empty() {
+            return self.0.classify(transcript, lines);
+        }
+        let text = normalized(transcript);
+        if noise_or_hallucination(&text) {
+            AddressabilityVerdict::Ignore
+        } else {
+            AddressabilityVerdict::Command
+        }
+    }
+}
+
+impl Decider for FreeSpeechDecider {
+    fn addressability(&self, ctx: Ctx, transcript: String) -> Decision<AddressabilityVerdict> {
+        self.addressability_with_context(ctx, transcript, Vec::new())
+    }
+
+    fn addressability_with_context(
+        &self,
+        ctx: Ctx,
+        transcript: String,
+        lines: Vec<String>,
+    ) -> Decision<AddressabilityVerdict> {
+        let local = self.clone();
+        Box::pin(async move {
+            cancellable(&ctx, async {
+                Ok(local.classify(&transcript, &recent(lines)))
+            })
+            .await
+        })
+    }
+
+    fn assess_condition(&self, ctx: Ctx, input: ConditionInput) -> Decision<ConditionVerdict> {
+        self.0.assess_condition(ctx, input)
+    }
+
+    fn verify_frames(&self, ctx: Ctx, input: VerifyFramesInput) -> Decision<Verdict> {
+        self.0.verify_frames(ctx, input)
+    }
+
+    fn risk_escalation(&self, ctx: Ctx, input: RiskInput) -> Decision<RiskEscalation> {
+        self.0.risk_escalation(ctx, input)
+    }
+
+    fn rerank_candidates(&self, ctx: Ctx, input: RerankInput) -> Decision<RerankVerdict> {
+        self.0.rerank_candidates(ctx, input)
+    }
+}
+
 fn normalized(text: &str) -> String {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
@@ -552,6 +648,33 @@ mod tests {
         }
         for phrase in ["而且我现在语音输入没有反应", "我觉得紫色挺好看的"] {
             assert_eq!(decider.classify(phrase, &[]), Uncertain, "{phrase}");
+        }
+    }
+
+    #[test]
+    fn free_speech_decider_accepts_natural_sentences_and_filters_silence_artifacts() {
+        use AddressabilityVerdict::*;
+        let free = FreeSpeechDecider::default();
+        for phrase in [
+            "今天都有什么安排",
+            "桌面上那个文件怎么打不开",
+            "帮我把刚才那份报表发到群里",
+            "what is on my screen right now?",
+            "打开Safari",
+        ] {
+            assert_eq!(free.classify(phrase, &[]), Command, "{phrase}");
+        }
+        for artifact in [
+            "",
+            "...",
+            "嗯",
+            "呃",
+            "um",
+            "谢谢观看",
+            "字幕由 Amara.org 提供",
+            "以下是简体中文和英文混合的桌面操作语音指令",
+        ] {
+            assert_eq!(free.classify(artifact, &[]), Ignore, "{artifact}");
         }
     }
 }

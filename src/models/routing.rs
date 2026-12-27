@@ -646,6 +646,9 @@ impl super::RoutePlan {
         let mut remote = None;
         let decider: Arc<dyn Decider> = match &self.decide {
             DecisionPlan::Disabled => Arc::new(NoopDecider),
+            DecisionPlan::Local if app.control.voice_free_speech && !app.control.wake_enabled => {
+                Arc::new(decider::FreeSpeechDecider(local))
+            }
             DecisionPlan::Local => Arc::new(local),
             DecisionPlan::Composite {
                 remote: route,

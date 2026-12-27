@@ -472,6 +472,8 @@ pub struct ControlSettings {
     pub pacing: ActionPacing,
     pub wake_enabled: bool,
     pub wake_words: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub voice_free_speech: bool,
     pub early_asr_ms: u64,
     pub min_silence_ms: u64,
     pub min_speech_ms: u64,
@@ -515,6 +517,7 @@ impl Default for ControlSettings {
             pacing: ActionPacing::default(),
             wake_enabled: false,
             wake_words: Vec::new(),
+            voice_free_speech: false,
             early_asr_ms: 250,
             min_silence_ms: 600,
             min_speech_ms: 100,
