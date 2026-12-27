@@ -14,8 +14,8 @@ use crate::{
         foreground::target_key,
         render::{
             AMBER as PAUSE, INK, MUTED as SECONDARY, OBSIDIAN, OrbTone, PURE_WHITE, VIOLET_ACCENT,
-            draw_buffer, draw_cloud_medallion, draw_ready_emblem, face, fill, fill_stop_pill,
-            rounded, stroke,
+            VIOLET_DEEP, draw_buffer, draw_cloud_medallion, draw_ready_emblem, face, fill,
+            fill_stop_pill, rounded, stroke,
         },
     },
     recording::{RecordingErrorCode, RecordingState, RecordingStatus},
@@ -1019,12 +1019,18 @@ impl Symbol {
         };
         let cx = x + 8. * s;
         let cy = y + 8. * s;
-        let circle = |r| PathBuilder::from_circle(cx, cy, r * s).unwrap();
+        let cloud_cy = 8.65;
+        let circle = |r| PathBuilder::from_circle(cx, cy + 0.65 * s, r * s).unwrap();
         match self {
             Self::Status(SessionState::Paused) => {
                 draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Paused);
-                for dx in [-2.0_f32, 2.0] {
-                    line(dst, &[(8. + dx, 5.), (8. + dx, 11.)], PURE_WHITE, 2.0);
+                for dx in [-1.2_f32, 1.2] {
+                    line(
+                        dst,
+                        &[(8. + dx, cloud_cy - 1.6), (8. + dx, cloud_cy + 1.6)],
+                        OBSIDIAN,
+                        1.3,
+                    );
                 }
             }
             Self::Pause => {
@@ -1034,24 +1040,27 @@ impl Symbol {
             }
             Self::Status(SessionState::Listening) => {
                 draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Violet);
-                for (dx, h) in [(-2.8_f32, 1.8), (0., 3.6), (2.8, 1.8)] {
+                for (dx, h, col) in [
+                    (-1.7_f32, 0.95_f32, VIOLET_ACCENT),
+                    (0., 1.75, VIOLET_DEEP),
+                    (1.7, 0.95, VIOLET_ACCENT),
+                ] {
                     line(
                         dst,
-                        &[(8. + dx, 8. - h), (8. + dx, 8. + h)],
-                        PURE_WHITE,
-                        1.6,
+                        &[(8. + dx, cloud_cy - h), (8. + dx, cloud_cy + h)],
+                        col,
+                        1.1,
                     );
                 }
             }
             Self::Status(SessionState::Running) => {
                 draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Running);
-                fill(dst, &circle(4.3), PURE_WHITE);
-                fill(dst, &circle(3.0), VIOLET_ACCENT);
-                fill(dst, &circle(1.2), PURE_WHITE);
+                fill(dst, &circle(2.1), VIOLET_ACCENT);
+                fill(dst, &circle(0.85), PURE_WHITE);
             }
             Self::Status(SessionState::Terminated) => {
                 draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Stopped);
-                fill(dst, &circle(2.6), OBSIDIAN);
+                fill(dst, &circle(1.6), SECONDARY);
             }
             Self::Status(_) => {
                 draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Violet);

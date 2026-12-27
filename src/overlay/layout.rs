@@ -374,9 +374,16 @@ impl PillLayout {
             recording: None,
             live_width: 0,
         };
-        let stop_w = (34.
-            + (render::measure_text(fonts, c.text(MsgKey::BtnStop), None, s, Weight::SEMIBOLD).0
-                as f32
+        let pill_scale = s * render::PILL_FONT_SCALE;
+        let stop_w = (32.
+            + (render::measure_text(
+                fonts,
+                c.text(MsgKey::BtnStop),
+                None,
+                pill_scale,
+                Weight::SEMIBOLD,
+            )
+            .0 as f32
                 / s))
             .ceil() as u32;
         let stop_w = stop_w.max(68);
@@ -385,7 +392,9 @@ impl PillLayout {
         } else {
             use MsgKey::*;
             let label_width = |fonts: &mut FontSystem, key| {
-                (render::measure_text(fonts, c.text(key), None, s, Weight::SEMIBOLD).0 as f32 / s)
+                (render::measure_text(fonts, c.text(key), None, pill_scale, Weight::SEMIBOLD).0
+                    as f32
+                    / s)
                     .ceil() as u32
             };
             let stopped = *state == PillState::Terminated;

@@ -414,11 +414,16 @@ async fn overlay_rasterizes_four_shapes_and_hides_nested_captures() {
     }
     assert_eq!(frame.canvas.pixel(160, 210).unwrap().alpha(), 0);
     assert_eq!(frame.pill.pixel(0, 0).unwrap().alpha(), 0);
-    let orb = frame.pill.pixel(21, frame.pill.height() / 2 - 3).unwrap();
-    assert_eq!(
-        [orb.red(), orb.green(), orb.blue(), orb.alpha()],
-        [124, 58, 237, 255]
-    );
+    let cy = frame.pill.height() / 2;
+    let has_violet_core = (19..=23).any(|x| {
+        (cy - 1..=cy + 4).any(|y| {
+            let p = frame.pill.pixel(x, y).unwrap();
+            p.alpha() == 255 && p.blue() > 210 && p.red() < 160 && p.green() < 110
+        })
+    });
+    assert!(has_violet_core);
+    let orb_cloud = frame.pill.pixel(21, cy - 4).unwrap();
+    assert!(orb_cloud.red() > 240 && orb_cloud.green() > 235 && orb_cloud.blue() > 245);
     let outline = frame.canvas.pixel(300, 350).unwrap();
     assert_eq!(
         [outline.red(), outline.green(), outline.blue()],

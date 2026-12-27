@@ -30,6 +30,9 @@ const CANVAS_STROKE: Color = Color::rgb(244, 241, 234);
 pub(super) const AMBER: Color = Color::rgb(109, 40, 217);
 const LIVE_AMBER_BG: Color = Color::rgb(245, 183, 49);
 pub(super) const VIOLET_ACCENT: Color = Color::rgb(124, 58, 237);
+pub(super) const VIOLET_DEEP: Color = Color::rgb(109, 40, 217);
+pub(super) const PILL_TEXT_PT: f32 = 12.0;
+pub(super) const PILL_FONT_SCALE: f32 = PILL_TEXT_PT / 14.0;
 const VOICE_ACTIVE_BAR: Color = Color::rgb(232, 121, 249);
 const EDITOR_MARK: Color = Color::rgb(147, 88, 252);
 const EDITOR_CARET: Color = Color::rgb(124, 58, 237);
@@ -88,31 +91,8 @@ fn sk_color(r: u8, g: u8, b: u8, a: u8) -> SkColor {
     SkColor::from_rgba8(r, g, b, a)
 }
 
-/// Build a plump 6-lobe cloud silhouette inspired by Skydive's luminous badge.
-fn cloud_path(cx: f32, cy: f32, r: f32) -> Option<Path> {
-    use std::f32::consts::TAU;
-    const LOBES: usize = 6;
-    let step = TAU / LOBES as f32;
-    let base = -0.32_f32;
-    let r_valley = r * 0.83;
-    let r_ctrl = r * 1.12;
-    let pt = |angle: f32, rad: f32| (cx + rad * angle.cos(), cy + rad * angle.sin());
-    let mut pb = PathBuilder::new();
-    let (sx, sy) = pt(base, r_valley);
-    pb.move_to(sx, sy);
-    for i in 0..LOBES {
-        let a0 = base + i as f32 * step;
-        let a1 = base + (i + 1) as f32 * step;
-        let (c1x, c1y) = pt(a0 + step * 0.16, r_ctrl);
-        let (c2x, c2y) = pt(a1 - step * 0.16, r_ctrl);
-        let (ex, ey) = pt(a1, r_valley);
-        pb.cubic_to(c1x, c1y, c2x, c2y, ex, ey);
-    }
-    pb.close();
-    pb.finish()
-}
-
-/// Paint a Skydive-inspired luminous frosted cloud medallion centered at `(cx, cy)`.
+/// Paint a rounded-squircle badge matching the DeskDive App icon:
+/// deep indigo -> electric violet gradient tile with a snow-white cloud silhouette.
 pub(super) fn draw_cloud_medallion(
     pixels: &mut Pixmap,
     cx: f32,
@@ -121,77 +101,88 @@ pub(super) fn draw_cloud_medallion(
     s: f32,
     tone: OrbTone,
 ) {
-    let Some(outer) = cloud_path(cx, cy, radius) else {
+    let tile_rect = Rect {
+        x: (cx - radius).round() as i32,
+        y: (cy - radius).round() as i32,
+        width: (radius * 2.).round().max(1.) as u32,
+        height: (radius * 2.).round().max(1.) as u32,
+    };
+    let Some(tile_path) = rounded(tile_rect, radius * 0.46) else {
         return;
     };
-    let (rim_color, bloom_bg, core_stops) = match tone {
-        OrbTone::Violet => (
-            Color::rgba(139, 92, 246, 212),
-            Color::rgb(255, 255, 255),
+    let (tile_stops, glow_color, rim_color, cloud_top, cloud_bot) = match tone {
+        OrbTone::Violet | OrbTone::Running => (
             [
-                GradientStop::new(0.0, sk_color(238, 152, 255, 255)),
-                GradientStop::new(0.40, sk_color(154, 72, 252, 255)),
-                GradientStop::new(0.80, sk_color(96, 36, 224, 248)),
-                GradientStop::new(1.0, sk_color(216, 180, 254, 72)),
+                GradientStop::new(0.0, sk_color(20, 15, 38, 255)),
+                GradientStop::new(0.55, sk_color(54, 24, 118, 255)),
+                GradientStop::new(1.0, sk_color(109, 40, 217, 255)),
             ],
-        ),
-        OrbTone::Running => (
-            Color::rgba(124, 58, 237, 220),
-            Color::rgb(255, 255, 255),
-            [
-                GradientStop::new(0.0, sk_color(232, 121, 249, 255)),
-                GradientStop::new(0.42, sk_color(147, 51, 234, 255)),
-                GradientStop::new(0.82, sk_color(88, 28, 208, 250)),
-                GradientStop::new(1.0, sk_color(216, 180, 254, 72)),
-            ],
+            sk_color(167, 139, 250, 92),
+            Color::rgba(237, 233, 254, 118),
+            sk_color(255, 255, 255, 255),
+            sk_color(238, 230, 255, 255),
         ),
         OrbTone::Paused => (
-            Color::rgba(28, 24, 46, 185),
-            Color::rgb(255, 255, 255),
             [
-                GradientStop::new(0.0, sk_color(68, 58, 104, 255)),
-                GradientStop::new(0.52, sk_color(28, 23, 46, 250)),
-                GradientStop::new(0.86, sk_color(14, 12, 24, 244)),
-                GradientStop::new(1.0, sk_color(120, 112, 152, 55)),
+                GradientStop::new(0.0, sk_color(17, 15, 28, 255)),
+                GradientStop::new(0.58, sk_color(38, 32, 62, 255)),
+                GradientStop::new(1.0, sk_color(68, 58, 102, 255)),
             ],
+            sk_color(148, 134, 198, 62),
+            Color::rgba(237, 233, 254, 96),
+            sk_color(255, 255, 255, 255),
+            sk_color(236, 233, 246, 255),
         ),
-        OrbTone::Muted => (
-            Color::rgba(36, 32, 56, 112),
-            Color::rgb(255, 255, 255),
+        OrbTone::Muted | OrbTone::Stopped => (
             [
-                GradientStop::new(0.0, sk_color(244, 242, 250, 255)),
-                GradientStop::new(0.62, sk_color(224, 220, 236, 236)),
-                GradientStop::new(0.92, sk_color(200, 194, 218, 198)),
-                GradientStop::new(1.0, sk_color(244, 242, 250, 40)),
+                GradientStop::new(0.0, sk_color(236, 234, 246, 255)),
+                GradientStop::new(0.6, sk_color(219, 214, 236, 255)),
+                GradientStop::new(1.0, sk_color(202, 196, 224, 255)),
             ],
-        ),
-        OrbTone::Stopped => (
-            Color::rgba(36, 32, 56, 106),
-            Color::rgb(255, 255, 255),
-            [
-                GradientStop::new(0.0, sk_color(246, 245, 251, 255)),
-                GradientStop::new(0.65, sk_color(228, 225, 238, 230)),
-                GradientStop::new(0.92, sk_color(208, 204, 222, 188)),
-                GradientStop::new(1.0, sk_color(246, 245, 251, 30)),
-            ],
+            sk_color(255, 255, 255, 50),
+            Color::rgba(94, 88, 118, 108),
+            sk_color(255, 255, 255, 255),
+            sk_color(246, 244, 252, 255),
         ),
     };
 
-    // Crisp snow-white cloud shell + luminous rim.
-    fill(pixels, &outer, bloom_bg);
-
-    // Radiant inner electric-violet (or obsidian) core inset so the bright white cloud edge glows cleanly.
-    if let Some(core_path) = cloud_path(cx, cy, radius * 0.86)
-        && let Some(shader) = RadialGradient::new(
-            Point::from_xy(cx + radius * 0.14, cy - radius * 0.18),
-            0.0,
-            Point::from_xy(cx, cy),
-            radius * 0.88,
-            core_stops.to_vec(),
-            SpreadMode::Pad,
+    // Diagonal obsidian-indigo -> electric-violet squircle background.
+    if let Some(shader) = LinearGradient::new(
+        Point::from_xy(cx - radius, cy - radius),
+        Point::from_xy(cx + radius, cy + radius),
+        tile_stops.to_vec(),
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) {
+        let p = Paint {
+            shader,
+            anti_alias: true,
+            ..Default::default()
+        };
+        pixels.fill_path(
+            &tile_path,
+            &p,
+            FillRule::Winding,
             Transform::identity(),
-        )
-    {
+            None,
+        );
+    } else {
+        fill(pixels, &tile_path, VIOLET_DEEP);
+    }
+
+    // Soft ambient radial violet aura behind the cloud.
+    if let Some(shader) = RadialGradient::new(
+        Point::from_xy(cx, cy - radius * 0.04),
+        0.0,
+        Point::from_xy(cx, cy),
+        radius * 0.92,
+        vec![
+            GradientStop::new(0.0, glow_color),
+            GradientStop::new(1.0, sk_color(109, 40, 217, 0)),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) {
         let mut p = Paint {
             shader,
             anti_alias: true,
@@ -199,7 +190,7 @@ pub(super) fn draw_cloud_medallion(
         };
         p.blend_mode = BlendMode::SourceOver;
         pixels.fill_path(
-            &core_path,
+            &tile_path,
             &p,
             FillRule::Winding,
             Transform::identity(),
@@ -207,7 +198,61 @@ pub(super) fn draw_cloud_medallion(
         );
     }
 
-    stroke(pixels, &outer, rim_color, (0.9 * s).max(0.9));
+    // Sculpted cloud silhouette matching DeskDive.app's AppIcon.
+    let draw_cloud = |pixels: &mut Pixmap, ox: f32, oy: f32, paint: &Paint<'_>| {
+        let circles = [
+            (0.0_f32, -0.15_f32, 0.36_f32),
+            (-0.31, 0.06, 0.27),
+            (0.31, 0.06, 0.27),
+            (-0.16, 0.14, 0.25),
+            (0.16, 0.14, 0.25),
+        ];
+        for (dx, dy, cr) in circles {
+            if let Some(path) =
+                PathBuilder::from_circle(cx + ox + dx * radius, cy + oy + dy * radius, cr * radius)
+            {
+                pixels.fill_path(&path, paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        let base = Rect {
+            x: (cx + ox - 0.39 * radius).round() as i32,
+            y: (cy + oy + 0.06 * radius).round() as i32,
+            width: (0.78 * radius).round().max(1.) as u32,
+            height: (0.33 * radius).round().max(1.) as u32,
+        };
+        if let Some(path) = rounded(base, 0.14 * radius) {
+            pixels.fill_path(&path, paint, FillRule::Winding, Transform::identity(), None);
+        }
+    };
+
+    // Subtle grounding shadow beneath the snow-white cloud.
+    let shadow_paint = paint(Color::rgba(20, 12, 48, 72));
+    draw_cloud(pixels, 0.0, 0.06 * radius, &shadow_paint);
+
+    // Luminous snow-white -> pale-orchid cloud fill.
+    if let Some(shader) = LinearGradient::new(
+        Point::from_xy(cx, cy - 0.50 * radius),
+        Point::from_xy(cx, cy + 0.42 * radius),
+        vec![
+            GradientStop::new(0.0, cloud_top),
+            GradientStop::new(1.0, cloud_bot),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) {
+        let cloud_paint = Paint {
+            shader,
+            anti_alias: true,
+            ..Default::default()
+        };
+        draw_cloud(pixels, 0.0, 0.0, &cloud_paint);
+    } else {
+        let cloud_paint = paint(PURE_WHITE);
+        draw_cloud(pixels, 0.0, 0.0, &cloud_paint);
+    }
+
+    // Crisp glass rim border around the squircle tile.
+    stroke(pixels, &tile_path, rim_color, (0.85 * s).max(0.85));
 }
 
 /// Paint a sleek satin obsidian-black capsule for Stop controls.
@@ -272,17 +317,18 @@ pub(super) fn fill_violet_cta(pixels: &mut Pixmap, rect: Rect, path: &Path, s: f
     );
 }
 
-/// Draw the crisp snow-white rounded geometric dive/cursor emblem inside the violet cloud medallion.
+/// Draw the crisp electric-violet dive emblem inside the snow-white cloud icon.
 pub(super) fn draw_ready_emblem(pixels: &mut Pixmap, cx: f32, cy: f32, r: f32, s: f32) {
+    let wy = cy + r * 0.08;
     let mut pb = PathBuilder::new();
-    pb.move_to(cx - r * 0.25, cy - r * 0.30);
-    pb.line_to(cx + r * 0.35, cy - r * 0.03);
-    pb.line_to(cx + r * 0.03, cy + r * 0.08);
-    pb.line_to(cx - r * 0.09, cy + r * 0.36);
+    pb.move_to(cx - r * 0.17, wy - r * 0.18);
+    pb.line_to(cx + r * 0.23, wy - r * 0.01);
+    pb.line_to(cx + r * 0.02, wy + r * 0.06);
+    pb.line_to(cx - r * 0.06, wy + r * 0.24);
     pb.close();
     if let Some(path) = pb.finish() {
-        fill(pixels, &path, PURE_WHITE);
-        stroke(pixels, &path, PURE_WHITE, (1.6 * s).max(1.2));
+        fill(pixels, &path, VIOLET_DEEP);
+        stroke(pixels, &path, VIOLET_ACCENT, (0.8 * s).max(0.7));
     }
 }
 
@@ -1593,7 +1639,7 @@ impl Renderer {
             if let Some(r) = layout.editor {
                 if *state == PillState::Editing {
                     draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Violet);
-                    pencil(&mut p, x, y, 0.82, PURE_WHITE);
+                    pencil(&mut p, x, y + orb_r * 0.08, 0.56, VIOLET_DEEP);
                     if let Some(well) = rounded(r, (r.height as f32 * 0.42).min(12. * s)) {
                         fill(&mut p, &well, Color::rgba(255, 255, 255, 240));
                         stroke(
@@ -1621,56 +1667,59 @@ impl Renderer {
                     );
                 }
             }
+            let cloud_y = y + orb_r * 0.08;
             let key = match state {
                 PillState::Listening | PillState::Ready if layout.muted => {
                     draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Muted);
                     let k = orb_r / (11.8 * s);
+                    for (dx, h) in [(-2.4_f32, 1.4), (0., 2.3), (2.4, 1.4)] {
+                        segment(
+                            &mut p,
+                            (x + dx * s * k, cloud_y - h * s * k),
+                            (x + dx * s * k, cloud_y + h * s * k),
+                            MUTED,
+                            1.35 * k,
+                        );
+                    }
                     segment(
                         &mut p,
-                        (x, y - 4.4 * s * k),
-                        (x, y + 0.8 * s * k),
-                        MUTED,
-                        3.2 * k,
-                    );
-                    segment(
-                        &mut p,
-                        (x, y + 3.2 * s * k),
-                        (x, y + 5.4 * s * k),
-                        OBSIDIAN,
-                        1.5 * k,
-                    );
-                    segment(
-                        &mut p,
-                        (x - 4.8 * s * k, y - 4.8 * s * k),
-                        (x + 4.8 * s * k, y + 4.8 * s * k),
+                        (x - 4.0 * s * k, cloud_y - 3.6 * s * k),
+                        (x + 4.0 * s * k, cloud_y + 3.6 * s * k),
                         PURE_WHITE,
-                        3.4 * k,
+                        2.8 * k,
                     );
                     segment(
                         &mut p,
-                        (x - 4.8 * s * k, y - 4.8 * s * k),
-                        (x + 4.8 * s * k, y + 4.8 * s * k),
+                        (x - 4.0 * s * k, cloud_y - 3.6 * s * k),
+                        (x + 4.0 * s * k, cloud_y + 3.6 * s * k),
                         OBSIDIAN,
-                        1.55 * k,
+                        1.4 * k,
                     );
                     StatusMicMuted
                 }
                 PillState::Listening => {
                     draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Violet);
                     let k = orb_r / (11.8 * s);
-                    for dx in [-4.0_f32, 0., 4.0] {
-                        let h = if dx == 0. { 4.8 } else { 2.5 } * k;
-                        let color = if dx == 0. && voice.is_some() {
-                            VOICE_ACTIVE_BAR
-                        } else {
-                            PURE_WHITE
-                        };
+                    for (dx, h, w, color) in [
+                        (-2.6_f32, 1.45_f32, 1.5_f32, VIOLET_ACCENT),
+                        (
+                            0.0,
+                            2.55,
+                            2.0,
+                            if voice.is_some() {
+                                VOICE_ACTIVE_BAR
+                            } else {
+                                VIOLET_DEEP
+                            },
+                        ),
+                        (2.6, 1.45, 1.5, VIOLET_ACCENT),
+                    ] {
                         segment(
                             &mut p,
-                            (x + dx * s * k, y - h * s),
-                            (x + dx * s * k, y + h * s),
+                            (x + dx * s * k, cloud_y - h * s * k),
+                            (x + dx * s * k, cloud_y + h * s * k),
                             color,
-                            2.2 * k,
+                            w * k,
                         );
                     }
                     StatusListening
@@ -1678,13 +1727,13 @@ impl Renderer {
                 PillState::Paused => {
                     draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Paused);
                     let k = orb_r / (11.8 * s);
-                    for dx in [-2.6_f32, 2.6] {
+                    for dx in [-1.6_f32, 1.6] {
                         segment(
                             &mut p,
-                            (x + dx * s * k, y - 4.2 * s * k),
-                            (x + dx * s * k, y + 4.2 * s * k),
-                            PURE_WHITE,
-                            2.6 * k,
+                            (x + dx * s * k, cloud_y - 2.2 * s * k),
+                            (x + dx * s * k, cloud_y + 2.2 * s * k),
+                            OBSIDIAN,
+                            1.65 * k,
                         );
                     }
                     if let Some(r) = layout.resume {
@@ -1706,13 +1755,10 @@ impl Renderer {
                 PillState::Running => {
                     draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Running);
                     let k = orb_r / (11.8 * s);
-                    if let Some(halo) = PathBuilder::from_circle(x, y, 5.4 * s * k) {
-                        fill(&mut p, &halo, Color::rgba(255, 255, 255, 245));
-                    }
-                    if let Some(core) = PathBuilder::from_circle(x, y, 3.9 * s * k) {
+                    if let Some(core) = PathBuilder::from_circle(x, cloud_y, 2.75 * s * k) {
                         fill(&mut p, &core, VIOLET_ACCENT);
                     }
-                    if let Some(spark) = PathBuilder::from_circle(x, y, 1.55 * s * k) {
+                    if let Some(spark) = PathBuilder::from_circle(x, cloud_y, 1.15 * s * k) {
                         fill(&mut p, &spark, PURE_WHITE);
                     }
                     match phase {
@@ -1730,7 +1776,7 @@ impl Renderer {
                 PillState::Ready | PillState::Terminated => {
                     if *state == PillState::Terminated {
                         draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Stopped);
-                        if let Some(dot) = PathBuilder::from_circle(x, y, 3.6 * s) {
+                        if let Some(dot) = PathBuilder::from_circle(x, cloud_y, 2.1 * s) {
                             fill(&mut p, &dot, MUTED);
                         }
                         StatusStopped
@@ -1756,7 +1802,7 @@ impl Renderer {
                     label,
                     c.text(ReviewStatusUnknown),
                     MUTED,
-                    (11. * s, Weight::MEDIUM, Align::Left),
+                    (10. * s, Weight::MEDIUM, Align::Left),
                     false,
                 );
             }
@@ -1772,7 +1818,7 @@ impl Renderer {
                     status,
                     line,
                     INK,
-                    (14. * s, Weight::SEMIBOLD, Align::Right),
+                    (PILL_TEXT_PT * s, Weight::SEMIBOLD, Align::Right),
                     true,
                 );
             } else if matches!(state, PillState::Ready | PillState::Listening)
@@ -1785,13 +1831,20 @@ impl Renderer {
                     .reply
                     .as_ref()
                     .map_or_else(|| c.text(view.notice), AssistantReply::preview);
-                self.wrapped(&mut p, status, detail, s, Weight::SEMIBOLD, Align::Left);
+                self.wrapped(
+                    &mut p,
+                    status,
+                    detail,
+                    s * PILL_FONT_SCALE,
+                    Weight::SEMIBOLD,
+                    Align::Left,
+                );
             } else if *state != PillState::Editing {
                 self.wrapped(
                     &mut p,
                     status,
                     c.text(layout.notice.unwrap_or(key)),
-                    s,
+                    s * PILL_FONT_SCALE,
                     Weight::SEMIBOLD,
                     Align::Left,
                 );
@@ -1847,9 +1900,16 @@ impl Renderer {
                 fill_stop_pill(&mut p, pill_stop, &path, s);
             }
             let stop_text = c.text(BtnStop);
-            let label_w = measure_text(&mut self.fonts, stop_text, None, s, Weight::SEMIBOLD).0;
-            let sq_w = px(9.);
-            let gap = px(6.);
+            let label_w = measure_text(
+                &mut self.fonts,
+                stop_text,
+                None,
+                s * PILL_FONT_SCALE,
+                Weight::SEMIBOLD,
+            )
+            .0;
+            let sq_w = px(8.);
+            let gap = px(5.5);
             let pad = px(7.);
             let content_w = sq_w + gap + label_w;
             let start_x = b.x
@@ -1862,7 +1922,7 @@ impl Renderer {
                 width: sq_w,
                 height: sq_w,
             };
-            if let Some(path) = rounded(square, 2.2 * s) {
+            if let Some(path) = rounded(square, 2.0 * s) {
                 fill(&mut p, &path, PURE_WHITE);
             }
             let label_x = start_x + (sq_w + gap) as i32;
@@ -1876,7 +1936,7 @@ impl Renderer {
                 label,
                 stop_text,
                 PURE_WHITE,
-                (14. * s, Weight::SEMIBOLD, Align::Left),
+                (PILL_TEXT_PT * s, Weight::SEMIBOLD, Align::Left),
                 false,
             );
         }
