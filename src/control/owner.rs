@@ -1519,6 +1519,8 @@ impl Owner {
             }),
             review: Some(self.review_status()),
             handoff_stop_failed: self.handoff_stop_failed,
+            high_contrast_annotations: self.config.execution_mode == ExecutionMode::Guide
+                && self.config.guide_high_contrast,
             annotations: self.annotations.clone(),
             generation_id: self.status.generation_id,
             command: self.hud_command.clone(),

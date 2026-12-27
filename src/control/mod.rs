@@ -1007,6 +1007,7 @@ pub struct ControlConfig {
     pub review_policy: ReviewPolicy,
     pub pacing: ActionPacing,
     pub action_block_enabled: bool,
+    pub guide_high_contrast: bool,
     pub motion_trail: bool,
     pub wake_enabled: bool,
     pub wake_words: Vec<String>,
@@ -1048,6 +1049,7 @@ impl From<&crate::config::AppConfig> for ControlConfig {
             surface: app.surface.clone(),
             screenshots: app.screenshots.clone(),
             memory: app.memory.clone(),
+            guide_high_contrast: app.ui.guide_high_contrast,
             motion_trail: app.ui.motion_trail,
             ..Self::from(&app.control)
         }
@@ -1080,6 +1082,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             review_policy: settings.review_policy,
             pacing: settings.pacing,
             action_block_enabled: settings.action_block_enabled,
+            guide_high_contrast: false,
             motion_trail: false,
             wake_enabled: settings.wake_enabled,
             wake_words: settings.wake_words.clone(),

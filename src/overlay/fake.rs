@@ -37,6 +37,7 @@ impl Overlay for NoopOverlay {
 #[derive(Default)]
 struct State {
     scene: Option<Scene>,
+    high_contrast_annotations: bool,
     annotations: Option<Arc<AnnotationLayer>>,
     pointing: Option<(i32, i32)>,
     presentation: HudPresentation,
@@ -130,6 +131,7 @@ impl FakeOverlay {
         // Off-screen previews may draw the badge, but cannot attest visibility
         // to a live subscriber through Overlay::set_frame_tap.
         state.chrome.sharing = context.sharing() && context.allows_sharing(&scene.pill);
+        state.high_contrast_annotations = context.high_contrast_annotations;
         state.annotations = context.annotations;
         state.live = live;
         state.chrome.set_foreground(context.foreground);
@@ -334,6 +336,7 @@ impl FakeOverlay {
         let State {
             options,
             chrome,
+            high_contrast_annotations,
             scene: Some(scene),
             pointing,
             presentation,
@@ -361,7 +364,13 @@ impl FakeOverlay {
             *notice,
         );
         chrome.configure(&scene.pill, presentation, *live, options, &mut layout);
-        let mut canvas = renderer.annotations(scene, scene.bounds, presentation, layout.scale)?;
+        let mut canvas = renderer.annotations(
+            scene,
+            scene.bounds,
+            presentation,
+            layout.scale,
+            *high_contrast_annotations,
+        )?;
         if pointing.is_some()
             && !(chrome.model.recording.is_active() && chrome.model.recording.include_hud)
         {

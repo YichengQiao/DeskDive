@@ -4104,6 +4104,43 @@ async fn ipc_observation_preserves_monitor_window_and_pointer_geometry() {
     );
 }
 
+#[tokio::test]
+async fn high_contrast_annotations_follow_the_current_guide_mode_only_when_enabled() {
+    for (setting, enabled) in [("", false), ("guide_high_contrast = true", true)] {
+        let app = AppConfig::from_toml_str(&format!("version=1\n[ui]\n{setting}\n")).unwrap();
+        let hud = Arc::new(Recorder::default());
+        let control = hud
+            .io
+            .start_with_overlay(deskdive::control::ControlConfig::from(&app), hud.clone())
+            .await;
+        for mode in [
+            ExecutionMode::Standard,
+            ExecutionMode::Guide,
+            ExecutionMode::Standard,
+        ] {
+            control.set_execution_mode(mode).await.unwrap();
+            let draw = call(
+                1,
+                "overlay_annotate",
+                json!({"shapes":[
+                    {"circle":{"center":{"x":0.5,"y":0.5},"radius_px":8.0}}
+                ]}),
+            );
+            let reply = exchange(&control, &[draw]).await;
+            assert_eq!(
+                reply[0]["result"]["structuredContent"]["status"],
+                "executed"
+            );
+            assert_eq!(
+                hud.last().1.high_contrast_annotations,
+                enabled && mode == ExecutionMode::Guide
+            );
+        }
+        assert!(hud.io.applied.lock().unwrap().is_empty());
+        control.stop().await.unwrap();
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn guide_can_draw_but_review_rejects_canvas_changes_on_both_transports() {

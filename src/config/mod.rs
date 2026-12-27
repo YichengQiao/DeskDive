@@ -626,6 +626,8 @@ pub struct UiSettings {
     pub locale: Option<String>,
     pub hud_scale: Option<f32>,
     pub skin: SkinId,
+    #[serde(skip_serializing_if = "crate::control::is_false")]
+    pub guide_high_contrast: bool,
     pub motion_trail: bool,
     pub hud_anchor: HudAnchor,
     pub hud_style: HudStyle,

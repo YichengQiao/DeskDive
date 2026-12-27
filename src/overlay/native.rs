@@ -717,6 +717,7 @@ struct Hud<S> {
     #[cfg(windows)]
     canvas_generation: u64,
     passive: Option<Pixmap>,
+    canvas_high_contrast: bool,
     canvas_presentation: HudPresentation,
     replay_visible: bool,
     pill: Option<Pixmap>,
@@ -800,6 +801,7 @@ impl<S: Surfaces> Hud<S> {
             #[cfg(windows)]
             canvas_generation: 0,
             passive: None,
+            canvas_high_contrast: false,
             canvas_presentation: HudPresentation::None,
             replay_visible: false,
             pill: None,
@@ -1629,6 +1631,7 @@ impl<S: Surfaces> Hud<S> {
         let full = self.canvas.is_none()
             || self.passive.is_some() != share
             || workspace != self.workspace
+            || self.canvas_high_contrast != self.context.high_contrast_annotations
             || self.canvas_presentation != self.context.presentation
             || self
                 .layout
@@ -1648,6 +1651,7 @@ impl<S: Surfaces> Hud<S> {
                 workspace,
                 &self.context.presentation,
                 layout.scale,
+                self.context.high_contrast_annotations,
             )?;
             // Split only the model's static marks, before any trusted or transient paint.
             let (base, passive) = if share {
@@ -1657,6 +1661,7 @@ impl<S: Surfaces> Hud<S> {
             };
             self.passive = passive;
             self.canvas = Some(Canvas::new(base));
+            self.canvas_high_contrast = self.context.high_contrast_annotations;
             self.canvas_presentation = self.context.presentation.clone();
         }
         if authoritative {
@@ -1741,6 +1746,7 @@ impl<S: Surfaces> Hud<S> {
                 self.workspace,
                 &HudPresentation::None,
                 layout.scale,
+                self.canvas_high_contrast,
             )?));
             self.canvas_presentation = HudPresentation::None;
         }
@@ -1806,6 +1812,7 @@ impl<S: Surfaces> Hud<S> {
                     self.workspace,
                     &self.canvas_presentation,
                     layout.scale,
+                    self.canvas_high_contrast,
                 )?
             };
             self.canvas = Some(Canvas::new(base));

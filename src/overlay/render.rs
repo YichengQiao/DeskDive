@@ -211,9 +211,14 @@ pub(super) fn stroke(pixels: &mut Pixmap, path: &Path, color: Color, width: f32)
     pixels.stroke_path(path, &paint(color), &stroke, Transform::identity(), None);
 }
 
-fn outline(canvas: &mut Pixmap, path: &Path) {
-    stroke(canvas, path, alpha(COAL, 0.9), 3.5);
-    stroke(canvas, path, INK, 1.5);
+fn outline(canvas: &mut Pixmap, path: &Path, high_contrast: bool) {
+    let (ink, width, halo) = if high_contrast {
+        (AMBER, 3.5, 6.5)
+    } else {
+        (INK, 1.5, 3.5)
+    };
+    stroke(canvas, path, alpha(COAL, 0.9), halo);
+    stroke(canvas, path, ink, width);
 }
 
 pub(super) fn fill(pixels: &mut Pixmap, path: &Path, color: Color) {
@@ -551,7 +556,7 @@ impl Renderer {
             presentation,
             &mut self.fonts,
         );
-        let canvas = self.annotations(scene, workspace, presentation, layout.scale)?;
+        let canvas = self.annotations(scene, workspace, presentation, layout.scale, false)?;
         let pill = self.pill(&scene.pill, &layout, "", None)?;
         Ok(RenderedScene {
             canvas,
@@ -777,6 +782,7 @@ impl Renderer {
         workspace: Rect,
         presentation: &HudPresentation,
         scale: f32,
+        high_contrast: bool,
     ) -> Result<Pixmap, OverlayError> {
         let mut canvas = raster(workspace)?;
         if !Self::has_annotations(scene, presentation) {
@@ -874,7 +880,7 @@ impl Renderer {
                 }
             }
             .ok_or_else(|| OverlayError::Backend("annotation path".into()))?;
-            outline(&mut canvas, &path);
+            outline(&mut canvas, &path, high_contrast);
         }
         Ok(canvas)
     }

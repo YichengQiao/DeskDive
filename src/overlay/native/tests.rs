@@ -1567,6 +1567,47 @@ async fn finished_instant_shortcut_survives_only_until_its_original_deadline() {
 }
 
 #[test]
+fn changing_guide_contrast_repaints_retained_outlines_without_moving_the_target() {
+    let mut hud = live_hud();
+    let mut marked = scene(PillState::Ready);
+    marked.shapes.push(OverlayShape::Box {
+        bounds: Rect {
+            x: -280,
+            y: 200,
+            width: 24,
+            height: 24,
+        },
+    });
+    let mut draw = |high_contrast_annotations| {
+        hud.present_context(
+            marked.clone(),
+            Some(HudContext {
+                high_contrast_annotations,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let canvas = hud.windows.canvas.as_ref().unwrap();
+        assert_eq!(canvas.pixel(52, 212).unwrap().alpha(), 0);
+        (34..47)
+            .map(|x| canvas.pixel(x, 212).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let normal = draw(false);
+    let bold = draw(true);
+    assert_eq!(draw(false), normal);
+    let bright = |row: &[tiny_skia::PremultipliedColorU8]| {
+        row.iter()
+            .filter(|p| p.red() > 150 && p.green() > 140)
+            .count()
+    };
+    assert!(bright(&bold) > bright(&normal));
+    assert!(bold[6].red() > bold[6].blue() + 60);
+    assert!(bold[3].alpha() > 0 && bold[3].red() < 50);
+    assert_eq!(bold[0].alpha(), 0);
+}
+
+#[test]
 fn physical_annotation_targets_stay_fixed_as_labels_scale() {
     let mut hud = live_hud();
     let mut s = scene(PillState::Ready);

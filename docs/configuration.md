@@ -443,6 +443,7 @@ Set the following fields under `[ui]`.
 - `locale`: `"en"`, `"zh-cn"`, `"ja"`, `"ko"`, `"es"`, `"pt-br"`, `"ru"`, `"de"`
 - `hud_style`: `"pill"`, `"companion"`, `"tray-only"`
 - `hud_anchor`: `"top-left"`, `"top-right"`, `"middle-left"`, `"middle-right"`, `"bottom-left"`, `"bottom-right"`
+- `guide_high_contrast`: set to `true` for thicker amber circles, boxes and arrows with a dark outer edge in Guide mode. Off by default. Labels and review previews keep their usual appearance.
 - `hud_scale`: `0.5` to `3.0`
 - `hud_monitor`: optional display identifier pinning HUD placement independently of the captured display. Can be overridden per invocation with `--hud-monitor <ID>`.
 - `share_annotations`: `false` by default. On Windows, allows only the separate non-interactive passive annotation layer to be shared when display affinity exclusion is effective. Pill, Panel, Canvas, Confirm, review previews, and REC remain excluded.

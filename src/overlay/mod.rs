@@ -215,6 +215,8 @@ pub struct HudContext {
     pub frame_tap: FrameTapState,
     pub review: Option<crate::control::ReviewStatus>,
     pub handoff_stop_failed: bool,
+    /// Only static annotation outlines use this style, never review previews.
+    pub high_contrast_annotations: bool,
     /// Retain ownership and lifecycle when presenting a Guide scene.
     pub annotations: Option<std::sync::Arc<AnnotationLayer>>,
     /// Presentation-only companion ring. Physical F8 uses pointing_cue.
