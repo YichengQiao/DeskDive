@@ -33,6 +33,7 @@ pub(super) const VIOLET_ACCENT: Color = Color::rgb(124, 58, 237);
 pub(super) const VIOLET_DEEP: Color = Color::rgb(109, 40, 217);
 pub(super) const PILL_TEXT_PT: f32 = 12.0;
 pub(super) const PILL_FONT_SCALE: f32 = PILL_TEXT_PT / 14.0;
+#[cfg(any(target_os = "macos", test))]
 const EDITOR_MARK: Color = Color::rgb(147, 88, 252);
 const EDITOR_CARET: Color = Color::rgb(124, 58, 237);
 const CARD_BODY: Color = Color::rgb(252, 251, 255);
