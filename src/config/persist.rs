@@ -102,6 +102,17 @@ fn save_document(path: &Path, mut doc: DocumentMut, kind: io::ErrorKind) -> io::
     Ok(updated)
 }
 
+fn require_v1_for_edit(doc: &DocumentMut) -> io::Result<()> {
+    if super::is_v1(doc) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "Review the changes with `deskdive config migrate --preview`, then run \
+         `deskdive config migrate --apply` before editing. Reuse the same `--config` path if specified.",
+    ))
+}
+
 fn valid_provider_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -201,12 +212,7 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
     let mut doc = source
         .parse::<DocumentMut>()
         .map_err(|_| io::ErrorKind::InvalidData)?;
-    if !super::is_v1(&doc) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Run `deskdive config migrate --preview` before editing legacy configuration",
-        ));
-    }
+    require_v1_for_edit(&doc)?;
     let current = AppConfig::from_toml_str(&source)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
@@ -355,12 +361,7 @@ pub fn save_recording_settings(path: &Path, settings: &RecordingSettings) -> io:
     let mut doc = source
         .parse::<DocumentMut>()
         .map_err(|_| io::ErrorKind::InvalidData)?;
-    if !super::is_v1(&doc) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Run `deskdive config migrate --preview` before editing legacy configuration",
-        ));
-    }
+    require_v1_for_edit(&doc)?;
     AppConfig::from_toml_str(&source)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     let table = doc
@@ -471,11 +472,9 @@ macos_stream_idle_secs = 3
     fn model_edits_preserve_comments_update_bindings_and_reject_legacy() {
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join("legacy.toml");
-        fs::write(
-            &legacy,
-            "[routing]\nbrain = 'fast'\n[profiles.fast]\nadapter = 'deepseek-chat'\n",
-        )
-        .unwrap();
+        let source = "[routing]\nspeech = 'disabled'\nbrain = 'fast'\nmotor = 'direct'\nverify = 'os'\n\
+                      [profiles.fast]\nadapter = 'deepseek-chat'\n";
+        fs::write(&legacy, source).unwrap();
         let err = save_model_edit(
             &legacy,
             ModelEdit::Bind {
@@ -484,10 +483,15 @@ macos_stream_idle_secs = 3
             },
         )
         .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("deskdive config migrate --preview")
-        );
+        let recording_err =
+            save_recording_settings(&legacy, &RecordingSettings::default()).unwrap_err();
+        for error in [err, recording_err] {
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            let hint = error.to_string();
+            assert!(hint.contains("deskdive config migrate --preview"));
+            assert!(hint.contains("deskdive config migrate --apply"));
+        }
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), source);
 
         let path = dir.path().join("deskdive.toml");
         fs::write(
