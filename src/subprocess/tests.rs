@@ -163,22 +163,32 @@ mod unix {
         assert_eq!(pipes.diagnostic(), format!("a{}", " ".repeat(4095)));
     }
 
+    // An unrelated fork can briefly hold a copy of the stdout writer. After
+    // the evaluator exits, the supervisor must reject a pipe without POLLHUP.
+    // Exercise these short-lived helpers without concurrent forks in the runner.
+    fn run_isolated(name: &str) -> bool {
+        const KEY: &str = "DESKDIVE_TEST_PROVIDER_SECRET";
+        if std::env::var(KEY).as_deref() == Ok(name) {
+            return false;
+        }
+        let test = format!("subprocess::tests::unix::{name}");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env(KEY, name)
+            .args(["--exact", &test])
+            .output()
+            .unwrap();
+        // A stale filter also exits successfully when it selects no tests.
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains(&test),
+            "{output:?}"
+        );
+        true
+    }
+
     #[tokio::test]
     async fn explicit_arguments_and_no_inherited_secrets() {
-        // Run the test binary in a child with a synthetic key so this test never
-        // mutates the multithreaded test runner's environment.
-        const KEY: &str = "DESKDIVE_TEST_PROVIDER_SECRET";
-        if std::env::var_os(KEY).is_none() {
-            let status = Command::new(std::env::current_exe().unwrap())
-                .env_clear()
-                .env(KEY, "test-value")
-                .args([
-                    "--exact",
-                    "subprocess::tests::unix::explicit_arguments_and_no_inherited_secrets",
-                ])
-                .status()
-                .unwrap();
-            assert!(status.success());
+        if run_isolated("explicit_arguments_and_no_inherited_secrets") {
             return;
         }
         let mut config = shell(r#"printf '%s\n' "${DESKDIVE_TEST_PROVIDER_SECRET-unset} $1""#);
@@ -194,6 +204,9 @@ mod unix {
     async fn even_inheritable_descriptors_are_closed_at_exec() {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
+        if run_isolated("even_inheritable_descriptors_are_closed_at_exec") {
+            return;
+        }
         let file = std::fs::File::open("/dev/null").unwrap();
         // F_DUPFD deliberately clears CLOEXEC on the new descriptor.
         let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 64) };
@@ -245,6 +258,9 @@ mod unix {
 
     #[tokio::test]
     async fn single_line_round_trip_and_limits() {
+        if run_isolated("single_line_round_trip_and_limits") {
+            return;
+        }
         let mut config = shell("cat");
         config.max_input_bytes = 4;
         config.max_output_bytes = 4;
