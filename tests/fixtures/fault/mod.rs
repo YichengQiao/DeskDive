@@ -7,6 +7,12 @@ pub mod wire;
 use std::time::Duration;
 use tokio::{net::TcpListener, time::timeout};
 
+// The model deadline includes capture and JPEG encoding. Give debug builds
+// on large displays time to reach the loopback peer before injecting a fault.
+// The separate pointing JPEG matrix keeps its own sizes and deadlines.
+pub const FAULT_VISION_EDGE: u32 = 384;
+pub const FAULT_TIMEOUT_SECS: u64 = 5;
+
 const WAIT: Duration = Duration::from_secs(12);
 const PROMPT: &str = "C3_PRIVATE_prompt";
 

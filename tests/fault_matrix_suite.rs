@@ -479,8 +479,8 @@ async fn f12_realtime_timeout_and_midstream_drop() {
         let home = Home::new();
         home.configure(&fault::realtime::config(
             &listener,
-            768,
-            if drop_stream { 5 } else { 2 },
+            fault::FAULT_VISION_EDGE,
+            fault::FAULT_TIMEOUT_SECS,
         ));
         let peer = fault::realtime::failure(&listener, drop_stream);
         let out = drive(home.prompt(), fault::bounded(peer)).await;

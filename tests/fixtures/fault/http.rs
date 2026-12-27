@@ -17,11 +17,14 @@ speech="disabled"
 kind="openai-compat"
 model="test-model"
 endpoint="http://{}/C3_PRIVATE_route/v1"
-timeout_secs=2
+vision_max_edge={}
+timeout_secs={}
 [logging]
 max_file_bytes=4096
 "#,
-        peer.local_addr().unwrap()
+        peer.local_addr().unwrap(),
+        super::FAULT_VISION_EDGE,
+        super::FAULT_TIMEOUT_SECS
     )
 }
 
