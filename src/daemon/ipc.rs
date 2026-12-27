@@ -382,20 +382,37 @@ pub fn default_ipc_endpoint() -> PathBuf {
 #[derive(Clone, Debug)]
 pub struct LocalIpcClient {
     endpoint: PathBuf,
-    timeout: Duration,
+    timeout_override: Option<Duration>,
 }
 
 impl LocalIpcClient {
     pub fn new(endpoint: impl Into<PathBuf>) -> Self {
         Self {
             endpoint: endpoint.into(),
-            timeout: IPC_CLIENT_TIMEOUT,
+            timeout_override: None,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.timeout_override = Some(timeout);
         self
+    }
+
+    fn timeout_for(&self, request: &IpcRequest) -> Duration {
+        use crate::host::{ExternalAction, ExternalRequest};
+
+        if let Some(timeout) = self.timeout_override {
+            return timeout;
+        }
+        if let IpcRequest::External(external) = request
+            && let ExternalRequest::Act { action, .. } = &external.request
+            && matches!(action.action, ExternalAction::Workflow(_))
+        {
+            // Preserve the three seconds of reply headroom the 12s workflow had.
+            // The Owner still enforces the workflow, turn and grant deadlines.
+            return Duration::from_secs(crate::control::block::WORKFLOW_DEADLINE_SECS + 3);
+        }
+        IPC_CLIENT_TIMEOUT
     }
 
     pub fn connect_default() -> Self {
@@ -408,10 +425,12 @@ impl LocalIpcClient {
 
     /// Read the additive operator fields without creating a controller registration.
     pub async fn current_status(&self) -> io::Result<super::CurrentStatus> {
-        let reply: CurrentReply =
-            tokio::time::timeout(self.timeout, self.exchange(IpcRequest::StatusCurrent, None))
-                .await
-                .map_err(|_| io::ErrorKind::TimedOut)??;
+        let reply: CurrentReply = tokio::time::timeout(
+            self.timeout_for(&IpcRequest::StatusCurrent),
+            self.exchange(IpcRequest::StatusCurrent, None),
+        )
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)??;
         Ok(reply.status)
     }
 
@@ -481,7 +500,7 @@ impl DaemonIpc for LocalIpcClient {
         nonce: Option<Uuid>,
     ) -> BoxFuture<'_, io::Result<IpcResponse>> {
         Box::pin(async move {
-            tokio::time::timeout(self.timeout, async {
+            tokio::time::timeout(self.timeout_for(&request), async {
                 if !matches!(request, IpcRequest::StatusCurrent) {
                     let jpeg_bin_v1 = nonce.filter(|_| request.may_return_image());
                     return self.exchange(request, jpeg_bin_v1).await;
@@ -782,6 +801,46 @@ async fn serve(
 mod tests {
     use super::*;
     use crate::control::{CommandOutcome, FailureDetail};
+
+    #[test]
+    fn only_workflow_submissions_extend_the_default_ipc_timeout() {
+        use serde_json::json;
+
+        let client = LocalIpcClient::new("unused");
+        let act = |action: serde_json::Value| {
+            serde_json::from_value::<IpcRequest>(json!({"external":{
+                "nonce": Uuid::nil(), "request":{"act":{
+                    "client": Uuid::nil(), "request_id":"1", "action":{
+                        "observation":{"surface_id":"1","observation_id":"1"},
+                        "action":action
+                    }
+                }}
+            }}))
+            .unwrap()
+        };
+        let steps = json!([{"press_key":{"chord":["a"]}}]);
+        let workflow = act(json!({"workflow":{"steps":steps}}));
+        let block = act(json!({"update":{"block":steps}}));
+        let limit = Duration::from_secs(crate::control::block::WORKFLOW_DEADLINE_SECS);
+        assert_eq!(
+            client.timeout_for(&workflow),
+            limit + Duration::from_secs(3)
+        );
+        assert_eq!(client.timeout_for(&block), IPC_CLIENT_TIMEOUT);
+        assert_eq!(
+            client.timeout_for(&IpcRequest::StatusCurrent),
+            IPC_CLIENT_TIMEOUT
+        );
+        for timeout in [
+            Duration::from_secs(1),
+            IPC_CLIENT_TIMEOUT,
+            Duration::from_secs(45),
+        ] {
+            let custom = client.clone().with_timeout(timeout);
+            assert_eq!(custom.timeout_for(&workflow), timeout);
+            assert_eq!(custom.timeout_for(&block), timeout);
+        }
+    }
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
