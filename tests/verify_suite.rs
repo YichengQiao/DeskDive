@@ -2316,7 +2316,7 @@ mod w34_native_settlement {
             Primitive::Click {
                 point: expected,
                 button: MouseButton::Left,
-                count: 1
+                count: 1,
                 modifiers: Vec::new(),
             }
         );
