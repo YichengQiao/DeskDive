@@ -1557,6 +1557,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn isolated_xvfb_active_monitor_precedes_scaling() -> XResult<()> {
+        if std::env::var(CHILD).as_deref() != Ok("monitors") {
+            return run_xvfb(
+                "isolated_xvfb_active_monitor_precedes_scaling",
+                "monitors",
+                "",
+            );
+        }
+        let (c, screen) = session::connect_x11()?;
+        let root = c.setup().roots[screen].root;
+        let outputs = c.randr_get_screen_resources_current(root)?.reply()?.outputs;
+        for (id, x, width, height) in [("wide", 0, 400, 240), ("right", 400, 240, 180)] {
+            c.randr_set_monitor(
+                root,
+                x11rb::protocol::randr::MonitorInfo {
+                    name: c.intern_atom(false, id.as_bytes())?.reply()?.atom,
+                    primary: x == 0,
+                    automatic: false,
+                    x,
+                    y: 0,
+                    width,
+                    height,
+                    width_in_millimeters: u32::from(width) / 4,
+                    height_in_millimeters: u32::from(height) / 4,
+                    outputs: if x == 0 { outputs.clone() } else { vec![] },
+                },
+            )?
+            .check()?;
+        }
+        let desktop = X11Desktop::new()?;
+        let window = client(&c, root, b"editor\0Editor\0")?;
+        c.set_input_focus(xproto::InputFocus::PARENT, window, x11rb::CURRENT_TIME)?
+            .check()?;
+        let request = CaptureRequest {
+            max_size: Some((240, 180)),
+            ..Default::default()
+        };
+        let full = desktop.observe(request.clone()).await?;
+        assert_eq!(full.bounds, BOUNDS);
+        assert_eq!(full.frame.dimensions(), (240, 90));
+        for (x, id, size) in [(420, "right", (240, 180)), (20, "wide", (240, 144))] {
+            c.configure_window(window, &ConfigureWindowAux::new().x(x).y(20))?
+                .check()?;
+            let obs = desktop.observe_active_monitor(request.clone()).await?;
+            assert_eq!(obs.captured_monitor().as_deref(), Some(id));
+            assert_eq!(obs.frame.dimensions(), size);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn isolated_xvfb_plain_capture() -> XResult<()> {
         if std::env::var_os(CHILD).is_none() {
             return run_xvfb("isolated_xvfb_plain_capture", "plain", "");
