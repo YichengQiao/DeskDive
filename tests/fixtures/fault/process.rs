@@ -205,6 +205,9 @@ pub mod linux {
         pub fn attach(&self, cmd: &mut Command) {
             cmd.env("DISPLAY", &self.name)
                 .env("DESKDIVE_SESSION", "x11");
+            if let Some(auth) = std::env::var_os("XAUTHORITY") {
+                cmd.env("XAUTHORITY", auth);
+            }
         }
 
         pub async fn start() -> Self {

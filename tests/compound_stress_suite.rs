@@ -590,11 +590,7 @@ async fn sigkill_recovery_queue() {
         },
         process::Stdio,
     };
-    use tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-        process::Command,
-        time::timeout,
-    };
+    use tokio::{io::AsyncReadExt, process::Command, time::timeout};
     use x11rb::{
         connection::Connection,
         protocol::{
@@ -607,12 +603,18 @@ async fn sigkill_recovery_queue() {
         wrapper::ConnectionExt as _,
     };
 
-    // -displayfd lets Xvfb claim an unused display atomically. Keep an
-    // independent client connected across death so an X reset cannot hide a down.
+    // As in cli_suite, avoid automatic allocation. Xvfb can take a
+    // compositor's XWayland socket when it has no corresponding X lock.
+    let number = (1000 + std::process::id() % 30_000..60_000)
+        .find(|n| {
+            !std::path::Path::new(&format!("/tmp/.X{n}-lock")).exists()
+                && !std::path::Path::new(&format!("/tmp/.X11-unix/X{n}")).exists()
+        })
+        .expect("free private X display");
+    let display = format!(":{number}");
     let mut server = Command::new("Xvfb")
+        .arg(&display)
         .args([
-            "-displayfd",
-            "1",
             "-terminate",
             "-nolisten",
             "tcp",
@@ -620,21 +622,30 @@ async fn sigkill_recovery_queue() {
             "0",
             "640x480x24",
         ])
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut line = String::new();
-    timeout(
-        fixtures::WAIT,
-        BufReader::new(server.stdout.take().unwrap()).read_line(&mut line),
-    )
+    // Keep the first client connected across death so an X reset cannot hide
+    // a down. A separate readiness connection would trigger -terminate.
+    let lock = format!("/tmp/.X{number}-lock");
+    let pid = server.id().unwrap().to_string();
+    let (x, screen) = timeout(fixtures::WAIT, async {
+        loop {
+            if let Some(status) = server.try_wait().unwrap() {
+                panic!("Xvfb {display} exited before startup: {status}");
+            }
+            if fs::read_to_string(&lock).is_ok_and(|s| s.trim() == pid)
+                && let Ok(connection) = x11rb::connect(Some(&display))
+            {
+                break connection;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
     .await
-    .unwrap()
-    .unwrap();
-    let display = format!(":{}", line.trim().parse::<u32>().unwrap());
-    let (x, screen) = x11rb::connect(Some(&display)).unwrap();
+    .expect("private Xvfb ready");
     let root = x.setup().roots[screen].root;
     let window = x.generate_id().unwrap();
     x.create_window(
@@ -700,6 +711,9 @@ async fn sigkill_recovery_queue() {
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .kill_on_drop(true);
+            if let Some(auth) = std::env::var_os("XAUTHORITY") {
+                cmd.env("XAUTHORITY", auth);
+            }
             cmd
         };
         let start = || async {
