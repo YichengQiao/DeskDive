@@ -1,0 +1,4 @@
+# Keep POSIX scripts and directly executed Python fixtures runnable from Windows checkouts.
+*.sh text eol=lf
+/tests/fixtures/shell/adversarial.py text eol=lf
+/tests/fixtures/wayland_remote/pipewire.py text eol=lf
