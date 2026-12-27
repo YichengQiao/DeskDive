@@ -5658,6 +5658,74 @@ fn workflow_request(steps: Value, checkpoints: Value, terminal: bool) -> Value {
 }
 
 #[tokio::test]
+async fn workflow_uncertain_click_returns_its_own_frame_without_running_the_tail() {
+    for remote in [false, true] {
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 120,
+        };
+        let desktop = Arc::new(
+            FakeDesktop::with_monitors(vec![MonitorInfo {
+                id: "primary".into(),
+                bounds,
+                scale_factor: 1.0,
+                primary: true,
+                work_area: None,
+            }])
+            .unwrap(),
+        );
+        desktop.set_active_window(Some(deskdive::desktop::WindowInfo {
+            id: "editor".into(),
+            title: "Draft".into(),
+            app: Some("Editor".into()),
+            editable: Some(true),
+            bounds: Some(bounds),
+        }));
+        let rig = Arc::new(Recorder::default());
+        let profile = toml::from_str("adapter='os'").unwrap();
+        let verify = deskdive::models::verify::build(&profile, None).unwrap();
+        let control = rig.start_with(desktop.clone(), verify).await;
+        let steps = json!([
+            {"wait":{"ms":0}},
+            {"click":{"target":{"point":{"x":0.5,"y":0.5}}}},
+            {"move":{"target":{"point":{"x":0.75,"y":0.5}}}}
+        ]);
+        let replies = exchange_on(
+            &control,
+            remote,
+            &[
+                call(1, "desktop_observe", json!({})),
+                workflow_request(steps, json!([1]), true),
+                call(3, "session_status", json!({"get_result":"1"})),
+            ],
+        )
+        .await;
+        let result = &replies[1]["result"];
+        assert_eq!(result["isError"], true);
+        let content = &result["content"];
+        let meta: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["outcome"]["status"], "aborted", "{meta}");
+        assert_eq!(meta["outcome"]["completed_steps"], 2, "{meta}");
+        assert_eq!(meta["outcome"]["planned_steps"], 1);
+        assert_eq!(desktop.recorded().len(), 1);
+        assert!(meta.get("checkpoints").is_none());
+        assert!(meta.get("observation_error").is_none(), "{meta}");
+        assert_eq!(content.as_array().unwrap().len(), 2);
+        let id = meta["observation"]["observation_id"].as_u64().unwrap();
+        assert_eq!(id, desktop.observations().last().unwrap().observation_id);
+        let jpeg = STANDARD
+            .decode(content[1]["data"].as_str().unwrap())
+            .unwrap();
+        assert!(image::load_from_memory(&jpeg).is_ok());
+        let lookup = &replies[2]["result"];
+        assert_eq!(lookup["content"].as_array().unwrap().len(), 1);
+        assert_eq!(lookup["structuredContent"]["outcome"], meta["outcome"]);
+    }
+}
+
+#[tokio::test]
 async fn workflow_review_discards_checkpoint_and_tail_and_settles_once() {
     for (mode, completed) in [
         (ExecutionMode::Standard, 2),
