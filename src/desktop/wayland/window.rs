@@ -100,8 +100,11 @@ async fn query(bus: &Connection, dir: &Path, point: Point) -> Result<Sample, Fai
     let path = script.0.to_str().ok_or("invalid runtime directory")?;
     // Subscribe first. KWin can answer before run() returns.
     let mut messages = MessageStream::from(bus);
-    let loaded = call(bus, SCRIPTING, "loadScript", &(path, plugin.as_str())).await?;
+    // KWin may have registered the plugin even if its reply times out.
+    // Propagate load errors inside the block so we still try to unload by name.
+    let loaded = call(bus, SCRIPTING, "loadScript", &(path, plugin.as_str())).await;
     let run = async {
+        let loaded = loaded?;
         let id: i32 = loaded.body().deserialize()?;
         let object = format!("/Scripting/Script{id}");
         call(bus, (&object, "org.kde.kwin.Script"), "run", &()).await?;
@@ -255,16 +258,22 @@ mod tests {
         const WINDOW: &str = r#"{"id":"{1}","title":"Notes","app":"org.kde.kwrite","pid":42,
             "x":1,"y":2,"width":3,"height":4}"#;
 
-        #[derive(Clone, Default)]
-        struct KWin(Arc<Mutex<(String, Vec<String>)>>);
+        #[derive(Clone)]
+        struct KWin(Arc<Mutex<(String, Vec<String>)>>, bool);
 
         #[zbus::interface(name = "org.kde.kwin.Scripting")]
         impl KWin {
             #[zbus(name = "loadScript")]
-            fn load_script(&self, path: &str, plugin: &str) -> i32 {
-                let mut state = self.0.lock().unwrap();
-                state.0 = std::fs::read_to_string(path).unwrap();
-                state.1.push(plugin.into());
+            async fn load_script(&self, path: &str, plugin: &str) -> i32 {
+                {
+                    let mut state = self.0.lock().unwrap();
+                    state.0 = std::fs::read_to_string(path).unwrap();
+                    state.1.push(plugin.into());
+                }
+                if self.1 {
+                    // KWin registered the script but the caller never saw the ID in time.
+                    tokio::time::sleep(ANSWER + Duration::from_millis(100)).await;
+                }
                 7
             }
             #[zbus(name = "unloadScript")]
@@ -317,8 +326,8 @@ mod tests {
             .unwrap();
         let connect = async || Builder::address(address.trim()).build().await.unwrap();
         let dir = tempfile::tempdir().unwrap();
-        for answers in [true, false] {
-            let kwin = KWin::default();
+        for (answers, slow_load) in [(true, false), (false, false), (false, true)] {
+            let kwin = KWin(Default::default(), slow_load);
             let service = Builder::address(address.trim())
                 .serve_at("/Scripting", kwin.clone())
                 .serve_at(
@@ -334,7 +343,10 @@ mod tests {
             assert_eq!(sample.ok(), answers.then_some(Sample { active, hit: None }));
             let (source, loaded) = kwin.0.lock().unwrap().clone();
             assert!(source.starts_with("const point = { x: 5, y: 6 };"));
-            assert!(loaded.is_empty());
+            assert!(
+                loaded.is_empty(),
+                "answers={answers}, slow_load={slow_load}"
+            );
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
             service.close().await.unwrap();
         }
