@@ -499,6 +499,7 @@ msg_keys! {
     DoctorCheckRealtimeAuth,
     DoctorCheckRecording,
     DoctorDetailAvailable,
+    DoctorDetailXWaylandOnly,
     DoctorDetailUnavailable,
     DoctorDetailActive,
     DoctorDetailPresent,

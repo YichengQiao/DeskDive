@@ -451,15 +451,6 @@ fn x11_image(report: &mut Report, xwayland: bool, frame: &image::RgbaImage) {
     }
 }
 
-fn supervised_actions(report: &mut Report, ready: bool, detail: &str, fix: &str) {
-    report.check(
-        DoctorCheckSupervisedActions,
-        ready,
-        CheckText::availability(detail, ready),
-        fix,
-    );
-}
-
 fn input_checks(
     report: &mut Report,
     caps: Capabilities,
@@ -479,7 +470,10 @@ fn input_checks(
         if !caps.input_injection {
             CheckText::availability("unavailable (raw capability)", false)
         } else if xwayland {
-            CheckText::from("available for XWayland windows only")
+            CheckText::translated(
+                "available for XWayland windows only",
+                DoctorDetailXWaylandOnly,
+            )
         } else {
             CheckText::availability("available (raw capability)", true)
         },
@@ -499,12 +493,14 @@ fn input_checks(
     } else {
         None
     };
-    let ready = if xwayland {
-        "ready for XWayland windows only"
-    } else {
-        "ready"
+    let detail = match blocked {
+        Some(reason) => CheckText::availability(reason, false),
+        None if xwayland => {
+            CheckText::translated("ready for XWayland windows only", DoctorDetailXWaylandOnly)
+        }
+        None => CheckText::availability("ready", true),
     };
-    supervised_actions(report, blocked.is_none(), blocked.unwrap_or(ready), fix);
+    report.check(DoctorCheckSupervisedActions, blocked.is_none(), detail, fix);
 }
 
 #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -594,10 +590,13 @@ fn wayland_input_checks(report: &mut Report, enabled: bool) {
         CheckText::availability("raw injection unavailable on native Wayland", false),
         fix,
     );
-    supervised_actions(
-        report,
+    report.check(
+        DoctorCheckSupervisedActions,
         false,
-        "native Wayland actions unavailable. Readable evdev devices do not prove live takeover",
+        CheckText::availability(
+            "native Wayland actions unavailable. Readable evdev devices do not prove live takeover",
+            false,
+        ),
         fix,
     );
     #[cfg(feature = "wayland")]
@@ -744,7 +743,7 @@ async fn display(
     _wayland_monitor: bool,
 ) -> Result<(), super::Error> {
     #[cfg(target_os = "linux")]
-    let (desktop, xwayland, xwayland_server) = {
+    let (desktop, xwayland) = {
         use deskdive::session::{self, Session};
         let xwayland = match session::resolve() {
             Outcome::Headless => {
@@ -825,12 +824,13 @@ async fn display(
             Err(e) => return Err(e.into()),
         };
         report.check("DISPLAY", true, display, "");
+        // Explicit X11 selection can hide XWayland from session detection.
+        // Use the same evidence for input scope and the blank-frame warning.
         let xwayland_server = extensions(report, display);
-        (desktop, xwayland, xwayland || xwayland_server)
+        (desktop, xwayland || xwayland_server)
     };
     #[cfg(not(target_os = "linux"))]
-    let (desktop, xwayland, xwayland_server) =
-        (deskdive::desktop::platform_desktop()?, false, false);
+    let (desktop, xwayland) = (deskdive::desktop::platform_desktop()?, false);
     desktop.configure_exclusions(exclusions)?;
     let caps = desktop.capabilities();
     let monitoring = caps.physical_input_monitoring
@@ -862,7 +862,7 @@ async fn display(
     let observation = desktop.observe(request.clone()).await;
     input_checks(report, caps, monitoring, observation.is_ok(), xwayland);
     let obs = observation?;
-    x11_image(report, xwayland_server, &obs.frame);
+    x11_image(report, xwayland, &obs.frame);
     for m in &obs.monitors {
         let b = m.bounds;
         report.check(
@@ -1439,6 +1439,43 @@ mod tests {
             );
             assert_eq!(report.0[1].name.render(catalog), "Supervised actions");
             assert_eq!(report.0[1].detail.render(catalog) == "ready", ready);
+        }
+    }
+
+    #[test]
+    fn xwayland_scope_survives_localization_and_capture_failure() {
+        use super::{Capabilities, Duration, I18nCatalog, Locale, Report, input_checks};
+        use deskdive::desktop::{InterventionCapability, InterventionSource};
+
+        for captured in [true, false] {
+            let mut report = Report::default();
+            let caps = Capabilities {
+                input_injection: true,
+                physical_input_monitoring: true,
+                intervention: Some(InterventionCapability {
+                    source: InterventionSource::XInput2,
+                    relinquishment_bound: Duration::from_millis(100),
+                }),
+                capture: true,
+                ..Default::default()
+            };
+            input_checks(&mut report, caps, true, captured, true);
+            let checks = serde_json::to_value(&report.0).unwrap();
+            assert_eq!(checks[0]["detail"], "available for XWayland windows only");
+            assert_eq!(checks[1]["ok"], captured);
+            if captured {
+                assert_eq!(checks[1]["detail"], "ready for XWayland windows only");
+            } else {
+                assert_eq!(checks[1]["detail"], "desktop capture unavailable");
+            }
+            for locale in Locale::ALL {
+                let catalog = I18nCatalog::new(locale);
+                assert!(report.0[0].detail.render(catalog).contains("XWayland"));
+                assert_eq!(
+                    report.0[1].detail.render(catalog).contains("XWayland"),
+                    captured
+                );
+            }
         }
     }
 
