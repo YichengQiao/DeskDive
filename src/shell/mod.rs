@@ -12,6 +12,7 @@ use crate::{
     connect::descriptor::ShellTransport,
     control::{ProposalOrigin, SurfaceBindingRef},
 };
+pub(crate) use command::installed_agents;
 pub(crate) use session::run;
 use std::{ffi::OsString, path::PathBuf, process::ExitStatus as ProcessExit};
 use uuid::Uuid;

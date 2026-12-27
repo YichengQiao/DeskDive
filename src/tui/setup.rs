@@ -1,4 +1,8 @@
 use super::*;
+use crate::{
+    config::{PromptTarget, ShellProfile},
+    connect::descriptor::{McpDelivery, ShellDescriptor},
+};
 use models::{FormEvent, ProviderForm, credential};
 use std::{fs, io::Write};
 
@@ -70,6 +74,7 @@ pub enum Preset {
     Gemini,
     GeminiHttp,
     DashScope(QwenRegion),
+    AgentShell,
     Custom,
     Skip,
 }
@@ -84,6 +89,7 @@ impl Preset {
             Self::Gemini,
             Self::GeminiHttp,
             Self::DashScope(QwenRegion::Beijing),
+            Self::AgentShell,
             Self::Custom,
             Self::Skip,
         ]
@@ -103,6 +109,7 @@ impl Preset {
     }
     fn label(&self, ui: Ui) -> String {
         match self {
+            Self::AgentShell => ui.text(K::ShellAgentShell).into(),
             Self::Custom => ui.text(K::SetupCustom).into(),
             Self::Skip => ui.text(K::SetupStep2Skip).into(),
             _ => models::protocol(self.kind(), ui),
@@ -116,6 +123,23 @@ pub enum Step {
     Model,
     Mode,
 }
+#[derive(Default)]
+struct Agents {
+    choices: Vec<(&'static ShellDescriptor, bool)>,
+    selected: usize,
+}
+
+impl Agents {
+    fn label(ui: Ui, d: &ShellDescriptor, desktop: bool) -> String {
+        let mode = ui.text(if desktop {
+            K::SetupAgentRequired
+        } else {
+            K::SetupAgentOff
+        });
+        format!("{} / {mode}", d.executable)
+    }
+}
+
 pub struct Wizard {
     pub step: Step,
     pub locale: Locale,
@@ -129,6 +153,7 @@ pub struct Wizard {
     store: EnvFileStore,
     form: Option<ProviderForm>,
     custom: Option<usize>,
+    agents: Option<Agents>,
     scroll: Scroll,
 }
 impl Default for Wizard {
@@ -140,6 +165,7 @@ impl Default for Wizard {
 pub enum WizardAction {
     Continue,
     SelfCheck,
+    FindAgents,
     Save,
     Quit,
 }
@@ -155,12 +181,30 @@ impl Wizard {
             display: Display::detect(),
             form: None,
             custom: None,
+            agents: None,
             notice: None,
             checks: Checks::default(),
             store: EnvFileStore::new(root.join("env")),
             scroll: Scroll::default(),
         }
     }
+    pub(super) fn agents_found(&mut self, found: Vec<&'static ShellDescriptor>) {
+        let Some(agents) = &mut self.agents else {
+            return;
+        };
+        if found.is_empty() {
+            self.agents = None;
+            self.notice = Some(K::SetupNoAgents);
+            return;
+        }
+        for d in found {
+            agents.choices.push((d, false));
+            if d.mcp != McpDelivery::None {
+                agents.choices.push((d, true));
+            }
+        }
+    }
+
     fn begin_form(&mut self, kind: &str) {
         let mut form = ProviderForm::new(kind, true);
         if let Preset::DashScope(r) = self.presets[self.selected] {
@@ -218,6 +262,16 @@ impl Wizard {
                         Err(k) => self.notice = Some(k),
                         _ => {}
                     }
+                } else if let Some(agents) = &mut self.agents {
+                    if key == Esc {
+                        self.agents = None;
+                    } else if !agents.choices.is_empty() {
+                        if key == Enter {
+                            self.step = Step::Mode;
+                        } else {
+                            navigate(key, &mut agents.selected, agents.choices.len(), page);
+                        }
+                    }
                 } else if let Some(i) = &mut self.custom {
                     if key == Esc {
                         self.custom = None
@@ -232,6 +286,10 @@ impl Wizard {
                     self.step = Step::Language
                 } else if key == Enter {
                     match &self.presets[self.selected] {
+                        Preset::AgentShell => {
+                            self.agents = Some(Agents::default());
+                            return FindAgents;
+                        }
                         Preset::Custom => self.custom = Some(0),
                         Preset::Skip => self.step = Step::Mode,
                         p => self.begin_form(p.kind()),
@@ -288,6 +346,15 @@ impl Wizard {
                 store.resolve(&p)?;
             }
             cfg.providers.insert(form.name.clone(), p);
+        } else if let Some(agents) = &self.agents {
+            let &(d, desktop) = agents
+                .choices
+                .get(agents.selected)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+            cfg.shells
+                .insert(d.id.into(), ShellProfile::builtin(d.kind, desktop));
+            cfg.shell.selected = Some(d.id.into());
+            cfg.routing.prompt_target = PromptTarget::AgentShell;
         } else if self.presets[self.selected] != Preset::Skip {
             return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
         }
@@ -325,6 +392,22 @@ impl Wizard {
             Step::Model => {
                 if let Some(form) = &self.form {
                     form.render(&mut page)
+                } else if let Some(agents) = &self.agents {
+                    if agents.choices.is_empty() {
+                        page.body.heading(t(K::ShellAgentShell));
+                        page.body.push(t(K::StatusRunning));
+                        page.hints.push(BACK);
+                    } else {
+                        page.menu(
+                            K::ShellAgentShell,
+                            agents
+                                .choices
+                                .iter()
+                                .map(|(d, desktop)| Agents::label(ui, d, *desktop)),
+                            agents.selected,
+                        );
+                        page.body.push(t(K::ShellScopeDisclosure));
+                    }
                 } else if let Some(i) = self.custom {
                     page.menu(
                         K::ModelsProtocol,
@@ -344,10 +427,18 @@ impl Wizard {
             Step::Mode => {
                 page.body.heading(t(K::SetupStep3));
                 page.body.blank();
-                page.body.push(self.form.as_ref().map_or_else(
-                    || self.presets[self.selected].label(ui),
-                    |f| ui.safe(&f.name),
-                ));
+                if let Some(agents) = &self.agents {
+                    let (d, desktop) = agents.choices[agents.selected];
+                    page.body.push(Agents::label(ui, d, desktop));
+                    page.body
+                        .push(format!("{} / {}", t(K::ModelsModelId), t(K::TuiDefault)));
+                    page.body.push(t(K::ShellScopeDisclosure));
+                } else {
+                    page.body.push(self.form.as_ref().map_or_else(
+                        || self.presets[self.selected].label(ui),
+                        |f| ui.safe(&f.name),
+                    ));
+                }
                 page.body.blank();
                 for mode in MODES {
                     page.body.item(mode == self.mode, t(mode_keys(mode).0))
@@ -378,5 +469,84 @@ impl Wizard {
             Style::default().bold(),
         );
         page.draw(frame, header, &self.scroll)
+    }
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::*;
+    use crate::connect::descriptor::{SHELL_DESCRIPTORS, ShellKind};
+
+    fn picker(root: &Path) -> Wizard {
+        let mut wizard = Wizard::new(root);
+        wizard.handle(Enter);
+        wizard.selected = index(&wizard.presets, &Preset::AgentShell);
+        assert_eq!(wizard.handle(Enter), WizardAction::FindAgents);
+        wizard
+    }
+
+    #[test]
+    fn agent_setup_saves_only_the_selected_preset_and_explicit_attachment() {
+        for d in SHELL_DESCRIPTORS
+            .iter()
+            .filter(|d| d.kind != ShellKind::Custom)
+        {
+            for attach in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("settings.toml");
+                let store = EnvFileStore::new(dir.path().join("env"));
+                let mut wizard = picker(dir.path());
+                wizard.agents_found(vec![d]);
+                if attach {
+                    wizard.handle(Down);
+                }
+                wizard.handle(Enter);
+                assert_eq!(wizard.step, Step::Mode);
+                assert!(!path.exists());
+                assert_eq!(wizard.handle(Enter), WizardAction::Save);
+                wizard.save(&path, &store).unwrap();
+                let cfg = detect_config(&path).unwrap().unwrap();
+                assert_eq!(cfg.routing.prompt_target, PromptTarget::AgentShell);
+                assert_eq!(cfg.shell.selected.as_deref(), Some(d.id));
+                assert_eq!(cfg.shells.len(), 1);
+                let profile = &cfg.shells[d.id];
+                assert_eq!(profile.descriptor().unwrap().kind, d.kind);
+                assert_eq!(
+                    profile.desktop_required(),
+                    attach && d.mcp != McpDelivery::None
+                );
+                assert!(cfg.providers.is_empty() && !store.path.exists());
+                let saved = fs::read(&path).unwrap();
+                assert!(wizard.save(&path, &store).is_err());
+                assert_eq!(fs::read(path).unwrap(), saved);
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_or_empty_discovery_cannot_route_a_skipped_setup_to_an_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = picker(dir.path());
+        w.handle(Enter);
+        assert_eq!(w.step, Step::Model);
+        w.handle(Esc);
+        w.agents_found(vec![&SHELL_DESCRIPTORS[0]]);
+        assert_eq!(w.handle(Enter), WizardAction::FindAgents);
+        w.agents_found(vec![]);
+        assert_eq!(w.notice, Some(K::SetupNoAgents));
+        assert_eq!(w.handle(Enter), WizardAction::FindAgents);
+        w.agents_found(vec![&SHELL_DESCRIPTORS[0]]);
+        for key in [Down, Enter, Esc, Esc, End, Enter] {
+            w.handle(key);
+        }
+        assert_eq!(w.handle(Enter), WizardAction::Save);
+        let cfg = w
+            .save(
+                &dir.path().join("settings.toml"),
+                &EnvFileStore::new(dir.path().join("env")),
+            )
+            .unwrap();
+        assert!(cfg.shells.is_empty() && cfg.shell.selected.is_none());
+        assert_eq!(cfg.routing.prompt_target, PromptTarget::LocalBrain);
     }
 }

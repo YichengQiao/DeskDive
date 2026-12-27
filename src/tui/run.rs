@@ -1369,6 +1369,7 @@ async fn run_console(
         let mut wizard = Wizard::new(&root);
         wizard.locale = hud.locale;
         let mut checks = FuturesUnordered::new();
+        let mut scans = FuturesUnordered::new();
         loop {
             terminal.draw(|frame| wizard.render(frame, ""))?;
             tokio::select! {
@@ -1380,6 +1381,11 @@ async fn run_console(
                     };
                     match wizard.handle(k){
                         WizardAction::Continue=>{}
+                        WizardAction::FindAgents=>{
+                            if scans.is_empty() {
+                                scans.push(tokio::task::spawn_blocking(crate::shell::installed_agents));
+                            }
+                        }
                         WizardAction::Quit=>return Ok(crate::cli::ExitStatusCode::Ok),
                         WizardAction::SelfCheck=>{
                             hud.locale=wizard.locale;
@@ -1394,6 +1400,7 @@ async fn run_console(
                         }
                     }
                 }
+                Some(result)=scans.next(),if !scans.is_empty()=>wizard.agents_found(result.unwrap_or_default()),
                 Some(result)=checks.next(),if !checks.is_empty()=>wizard.checks.finish(false,result),
             }
         }

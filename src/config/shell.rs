@@ -75,6 +75,21 @@ impl std::fmt::Debug for ShellProfile {
 }
 
 impl ShellProfile {
+    pub(crate) fn builtin(kind: ShellKind, desktop: bool) -> Self {
+        Self {
+            kind,
+            desktop: if desktop {
+                Desktop::Required
+            } else {
+                Desktop::Off
+            },
+            transport: None,
+            executable: None,
+            argv: None,
+            input: None,
+        }
+    }
+
     pub fn desktop_required(&self) -> bool {
         self.desktop == Desktop::Required
     }

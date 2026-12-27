@@ -8,7 +8,7 @@ Run `deskdive ui` in any terminal (local or over SSH):
 
 - **First-run wizard** (when no `deskdive.toml` exists yet):
   1. Choose interface language (auto-selects from your system locale across 8 languages: `en`, `zh-cn`, `ja`, `ko`, `es`, `pt-br`, `ru`, `de`).
-  2. Pick a model provider preset or skip configuration for now.
+  2. Pick a model provider, choose **Agent shell** to find an installed CLI, or skip configuration for now.
   3. Choose execution mode (`Standard`, `Confirm all`, `Dry run` or `Guide`) and pacing.
 - **Four console views** (switch with `1`-`4` or `Tab`, exit with `q`):
   - **`1 Live`**: Resident daemon status, `[s] Start daemon`, typed pause reason when paused, active route, execution defaults, local recording toggle (`v`), transient path-free still-export notices, and most recent run.
@@ -123,7 +123,9 @@ When an action requires local approval while trusted confirmation is unavailable
 
 ## 4. Foreground agent sessions
 
-Configure an installed agent in [the settings file](./configuration.md#foreground-destination-and-local-aliases). In the Live view, press `t` to choose the local Brain or a configured profile and `e` to enter a prompt. Wait for the Owner to confirm the selection. The HUD also lets you switch between the local Brain and the selected agent. Changes apply to this session while idle. Use `routing.prompt_target` to set the startup destination.
+In first-run setup, **Agent shell** checks the built-in executable names on `PATH` without starting an agent. The list shows each program with **Without DeskDive tools** first. Choose **Require DeskDive tools** to require a fresh desktop attachment. Cline only supports the first option. The agent retains its own permissions in either case. Discovery does not verify sign-in or model availability. Select the model in the CLI itself.
+
+Finishing setup saves one profile and makes it the prompt destination at startup. For an existing configuration, edit [the settings file](./configuration.md#foreground-destination-and-local-aliases). In the Live view, press `t` to choose the local Brain or a configured profile and `e` to enter a prompt. Wait for the Owner to confirm the selection. The HUD also lets you switch between the local Brain and the selected agent. Changes apply to this session while idle. Use `routing.prompt_target` to set the startup destination.
 
 ```sh
 deskdive run --text-only --prompt "Summarize the current workspace"

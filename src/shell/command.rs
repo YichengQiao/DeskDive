@@ -195,7 +195,30 @@ fn executable(path: &Path) -> Option<PathBuf> {
 
 fn resolve(name: &str, args: &mut Vec<OsString>) -> Result<PathBuf, ShellError> {
     let path = env::var_os("PATH").ok_or(ShellNotFound)?;
-    for dir in env::split_paths(&path).filter(|p| p.is_absolute()) {
+    resolve_on(&path, name, args)
+}
+
+// Only look up the built-in programs. Do not start them or check login state.
+pub(crate) fn installed_agents() -> Vec<&'static ShellDescriptor> {
+    let path = env::var_os("PATH").unwrap_or_default();
+    presets_on(&path)
+}
+
+fn presets_on(path: &std::ffi::OsStr) -> Vec<&'static ShellDescriptor> {
+    SHELL_DESCRIPTORS
+        .iter()
+        .filter(|d| {
+            d.kind != ShellKind::Custom && resolve_on(path, d.executable, &mut Vec::new()).is_ok()
+        })
+        .collect()
+}
+
+fn resolve_on(
+    path: &std::ffi::OsStr,
+    name: &str,
+    args: &mut Vec<OsString>,
+) -> Result<PathBuf, ShellError> {
+    for dir in env::split_paths(path).filter(|p| p.is_absolute()) {
         #[cfg(unix)]
         {
             let _ = &args;
@@ -209,7 +232,7 @@ fn resolve(name: &str, args: &mut Vec<OsString>) -> Result<PathBuf, ShellError> 
                 return Ok(program);
             }
             if let Some(entry) = node_entry(&dir, name) {
-                let node = env::split_paths(&path)
+                let node = env::split_paths(path)
                     .filter(|p| p.is_absolute())
                     .find_map(|p| executable(&p.join("node.exe")))
                     .ok_or(ShellNotFound)?;
@@ -559,4 +582,52 @@ fn custom_codex_off_checks_the_child_home() {
             .0,
         ShellAttachFailed
     );
+}
+
+#[test]
+fn setup_only_offers_resolvable_builtin_executables() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = |name: &str| {
+        let path = dir
+            .path()
+            .join(format!("{name}{}", env::consts::EXE_SUFFIX));
+        fs::write(&path, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    };
+    let path = env::join_paths([Path::new("."), dir.path(), dir.path()]).unwrap();
+    fs::write(dir.path().join("agy.cmd"), b"").unwrap();
+    fs::write(dir.path().join("gemini"), b"").unwrap();
+    program("custom");
+    program("cursor");
+    assert!(presets_on(&path).is_empty());
+    program("cursor-agent");
+    program("agy");
+    assert_eq!(
+        presets_on(&path).iter().map(|d| d.id).collect::<Vec<_>>(),
+        ["agy", "cursor"]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn setup_checks_the_declared_node_entry_and_runtime_without_launching_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = dir.path().join("node_modules/@google/gemini-cli");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("package.json"),
+        r#"{"name":"@google/gemini-cli","bin":{"gemini":"bin.js"}}"#,
+    )
+    .unwrap();
+    let path = dir.path().as_os_str();
+    fs::write(package.join("bin.js"), b"").unwrap();
+    assert!(presets_on(path).is_empty());
+    fs::write(dir.path().join("node.exe"), b"").unwrap();
+    let agents = presets_on(path);
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].kind, ShellKind::Gemini);
 }
