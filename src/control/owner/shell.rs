@@ -519,6 +519,17 @@ impl Owner {
         }
         if self.pending.is_some() || self.active_automated_control(Instant::now()) {
             let _ = self.pause_for(PauseCause::ExternalInput).await;
+        } else if self
+            .shell
+            .active
+            .as_ref()
+            .is_some_and(|active| active.phase == ShellPhase::Settling)
+            && self.remote.inflight.is_none()
+            && self.holding.is_none()
+            && self.held.clear()
+        {
+            // ACP agents such as `agy` stop child MCP servers before exiting
+            // after emitting `end_turn` (Settling). Let the process exit cleanly.
         } else {
             self.cancel_shell(ShellFailure::ShellInterrupted).await;
         }
