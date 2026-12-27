@@ -91,7 +91,7 @@ deskdive doctor --json
 
 ```sh
 # Desde el código (v0.5.2, Rust 1.89+; añade --features wayland en Linux)
-cargo install --locked --git https://github.com/lymvista/DeskDive
+cargo install --locked --git https://github.com/lymvista/DeskDive --tag v0.5.2
 ```
 
 </details>

@@ -91,7 +91,7 @@ deskdive doctor --json
 
 ```sh
 # 소스 빌드(v0.5.2, Rust 1.89+, Linux는 --features wayland 추가)
-cargo install --locked --git https://github.com/lymvista/DeskDive
+cargo install --locked --git https://github.com/lymvista/DeskDive --tag v0.5.2
 ```
 
 </details>
