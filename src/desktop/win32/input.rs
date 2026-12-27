@@ -1141,6 +1141,78 @@ mod native {
         }
 
         #[test]
+        fn motion_buttons_wheels_and_modifiers_have_distinct_takeover_events() {
+            // Call only the message handlers. No hooks or synthetic OS input.
+            let (tx, mut rx) = broadcast::channel(8);
+            let watch = Watch {
+                tx,
+                cursor: Cell::default(),
+                keys: KeyEdges::default(),
+                scroll_owners: Arc::default(),
+            };
+            let mut check = |expected: InputKind| {
+                let sample = rx.try_recv().unwrap().unwrap();
+                assert_eq!(sample.source, InputSource::Physical);
+                assert_eq!(sample.kind, expected);
+                assert!(rx.is_empty());
+            };
+            let mut mouse = MSLLHOOKSTRUCT {
+                pt: POINT {
+                    x: -31_000,
+                    y: -32_000,
+                },
+                ..Default::default()
+            };
+            watch.on_mouse(WM_MOUSEMOVE, &mouse);
+            check(InputKind::Motion {
+                dx: -31_000.,
+                dy: -32_000.,
+            });
+            for (down, up, button) in [
+                (WM_LBUTTONDOWN, WM_LBUTTONUP, MouseButton::Left),
+                (WM_MBUTTONDOWN, WM_MBUTTONUP, MouseButton::Middle),
+                (WM_RBUTTONDOWN, WM_RBUTTONUP, MouseButton::Right),
+            ] {
+                for (message, pressed) in [(down, true), (up, false)] {
+                    watch.on_mouse(message, &mouse);
+                    check(InputKind::Button {
+                        button,
+                        pressed,
+                        on_overlay: false,
+                    });
+                }
+            }
+            for message in [WM_MOUSEWHEEL, WM_MOUSEHWHEEL] {
+                // High-resolution wheel ticks smaller than WHEEL_DELTA still count.
+                for delta in [-1_i32, 1] {
+                    mouse.mouseData = (delta as u32) << 16;
+                    watch.on_mouse(message, &mouse);
+                    check(InputKind::Scroll { delta });
+                }
+            }
+            for (vk, extra) in [
+                (VK_LSHIFT, 0),
+                (VK_RSHIFT, 0),
+                (VK_LCONTROL, 0),
+                (VK_RCONTROL, LLKHF_EXTENDED),
+                (VK_LMENU, LLKHF_ALTDOWN),
+                (VK_RMENU, LLKHF_ALTDOWN | LLKHF_EXTENDED),
+            ] {
+                for flags in [extra, LLKHF_UP | extra] {
+                    watch.on_key(&KBDLLHOOKSTRUCT {
+                        vkCode: u32::from(vk),
+                        flags,
+                        ..Default::default()
+                    });
+                    check(InputKind::Key {
+                        key: "Key".into(),
+                        pressed: flags & LLKHF_UP == 0,
+                    });
+                }
+            }
+        }
+
+        #[test]
         fn held_escape_is_one_tap_until_physical_release() {
             let (tx, mut rx) = broadcast::channel(8);
             let watch = Watch {
