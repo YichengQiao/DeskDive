@@ -1287,6 +1287,73 @@ impl deskdive::daemon::DaemonIpc for ReviewPeer {
 }
 
 #[tokio::test]
+async fn omitted_post_image_does_not_require_extended_post_support() {
+    use deskdive::{
+        daemon::{DaemonIpc, IpcRequest, IpcResponse},
+        host::ExternalReply,
+    };
+
+    struct Peer(DaemonServer);
+    impl DaemonIpc for Peer {
+        fn request(
+            &self,
+            request: IpcRequest,
+        ) -> futures::future::BoxFuture<'_, std::io::Result<IpcResponse>> {
+            Box::pin(async move {
+                let mut reply = self.0.request(request).await;
+                if let IpcResponse::External(ExternalReply::Registered(caps)) = &mut reply {
+                    caps.operations.desktop_post_v1 = false;
+                }
+                Ok(reply)
+            })
+        }
+    }
+
+    for mut args in [
+        json!({"request_id":"1","action":{"key":{"chord":["a"]}}}),
+        json!({"request_id":"1","workflow":{"steps":[{"press_key":{"chord":["a"]}}]}}),
+    ] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (server, _) = ipc_peer(&control, dir.path());
+        let host = IpcHost::new(Arc::new(Peer(server)));
+        let d = Dispatcher::new(&host);
+        let observed = d
+            .dispatch(call(1, "desktop_observe", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(observed["result"]["isError"], false);
+
+        args["return_observation"] = json!(true);
+        let denied = d
+            .dispatch(call(2, "desktop_act", args.clone()))
+            .await
+            .unwrap();
+        assert_eq!(denied["error"]["code"], -32000, "{denied}");
+        assert!(io.applied.lock().unwrap().is_empty());
+
+        args.as_object_mut().unwrap().remove("return_observation");
+        for id in [3, 4] {
+            let reply = d
+                .dispatch(call(id, "desktop_act", args.clone()))
+                .await
+                .unwrap();
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            assert_eq!(reply["result"]["content"].as_array().unwrap().len(), 1);
+            assert!(
+                reply["result"]["structuredContent"]
+                    .get("observation_error")
+                    .is_none()
+            );
+            assert_eq!(io.applied.lock().unwrap().len(), 1);
+        }
+        d.retire().await;
+        control.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn attached_status_refreshes_review_without_rebinding_or_guessing_missing_fields() {
     use deskdive::{control::PauseCause, overlay::OverlayEvent};
     let unattended = review_status(ReviewPolicy::Unattended);

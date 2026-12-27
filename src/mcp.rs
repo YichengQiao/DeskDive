@@ -2226,30 +2226,39 @@ impl Dispatcher<'_> {
                         | Action::Key { .. }
                 ))
         );
-        // An omitted return_observation returns a fresh final JPEG after
-        // controllable actions; clients that always need the new frame should
-        // not have to discover the option first.
-        if act.return_observation.is_none() && supports_observation {
-            let default = !cropped;
-            options.return_observation = act.request_id.map_or(default, |id| {
-                session.default_return_observation(id, default)
-            });
-        }
-        let expanded = match &action {
-            ExternalAction::Workflow(_) => options.return_observation,
-            ExternalAction::Update(update) => options.extended_post(update),
+        // An omitted image preference must not make an otherwise supported
+        // action require desktop_post_v1. Explicit requests still require it.
+        let implicit = act.return_observation.is_none() && supports_observation;
+        let extended = match &action {
+            ExternalAction::Workflow(_) => true,
+            ExternalAction::Update(update) => SubmitOptions {
+                return_observation: true,
+                ..options
+            }
+            .extended_post(update),
             _ => false,
         };
-        if workflow || expanded {
-            let ops = session
+        let wants_image = options.return_observation || (implicit && !cropped);
+        let ops = if workflow || (extended && wants_image) {
+            session
                 .read_capabilities(status.execution_epoch)
                 .await
                 .map_err(host_error)?
                 .map(|(_, ops)| ops)
-                .unwrap_or_default();
-            if (workflow && !ops.workflow_v1) || (expanded && !ops.desktop_post_v1) {
-                return Err(error(-32000, "Requested desktop operation unavailable"));
-            }
+                .unwrap_or_default()
+        } else {
+            HostOperations::default()
+        };
+        if implicit {
+            let default = !cropped && (!extended || ops.desktop_post_v1);
+            options.return_observation = act.request_id.map_or(default, |id| {
+                session.default_return_observation(id, default)
+            });
+        }
+        if (workflow && !ops.workflow_v1)
+            || (extended && options.return_observation && !ops.desktop_post_v1)
+        {
+            return Err(error(-32000, "Requested desktop operation unavailable"));
         }
         if let Some(request_id) = act.request_id {
             let observation = session.source(request_id, act.envelope.as_ref(), &status)?;
