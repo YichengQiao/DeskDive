@@ -89,4 +89,13 @@ Native Wayland currently supports capture only. A visible pill, ScreenCast conse
 
 Use `--session wayland` to test native behavior when both backends are reachable. With XWayland, `--session x11` selects the X11 backend. Interactive confirmation and AT-SPI2 reads depend on live X11 capabilities and window identity. This grants no authority over native Wayland windows.
 
+### Why does desktop_act return preflight_unavailable?
+
+After `desktop_observe`, call `session_status` again and compare two fields in `host_capabilities`:
+
+- `operations.act: true` means the host advertises pointer or keyboard support. The corresponding gestures and `text_entry` can also become available after the first observation.
+- `preflight: false` means the host cannot verify the target before sending input. On native Wayland, `desktop_act` can therefore return `preflight_unavailable` even for a single key or a text action.
+
+A live evdev monitor detects physical intervention. RemoteDesktop portal consent authorizes input devices. Neither verifies which window still has focus or which surface would receive a pointer event. If you see this combination, keep the session capture-only. Granting more device permissions or retrying the action will not resolve the refusal.
+
 Note: on Hide-only X11 environments without a compositor, `frame_tap` availability may differ between capability status and the native non-Hide exclusion check performed by the live sharing path.

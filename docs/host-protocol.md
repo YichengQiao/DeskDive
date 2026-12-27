@@ -40,6 +40,7 @@ Short-lived IPC requests do not define client identity. External hosts register 
   - `semantic_only` is enabled only when `observe` is true and `kind == native`.
   - On `external_capture`, `gestures` are cleared and `act`, `release`, and `action_admission` are forced to `false`.
 - Top-level flags: `intervention`, `confirmation`, `preflight`, `client_scope`, `action_admission`, `text_entry`.
+  - On [native Wayland](./wayland.md#why-does-desktop_act-return-preflight_unavailable), check `preflight` separately. A host can advertise `operations.act` and individual gestures while target verification is unavailable.
 
 Headless `Standard` mode keeps `observe`, `act`, and `release` available as supported by the surface, while setting `confirmation: false`. Any action requiring local approval immediately returns `confirmation_unavailable` instead of blocking indefinitely or bypassing review.
 
