@@ -3175,7 +3175,7 @@ async fn attached_mcp_hud_auto_reports_resident_visibility_without_changing_tool
 #[tokio::test]
 async fn attached_prompt_preserves_terminal_outcome_when_status_refresh_fails() {
     use deskdive::{
-        control::CommandOutcome::*,
+        control::{CommandOutcome::*, FailureDetail, FailureKind, FailureStage},
         daemon::{IpcRequest, IpcResponse},
     };
 
@@ -3185,14 +3185,30 @@ async fn attached_prompt_preserves_terminal_outcome_when_status_refresh_fails() 
         "instance":{"pid":1,"nonce":nonce,"protocol_version":2},
         "prompt_report":true
     })).unwrap());
-    for (outcome, stdin, success, notice) in [
-        (Completed, "", true, "status unavailable"),
-        (Completed, "\n/quit\n", true, "status unavailable"),
-        (Completed, "second\n", false, "status unavailable"),
-        (Planned, "", true, "Planned"),
-        (AppliedUnverified, "", true, "Applied without verification"),
-        (Failed, "", false, "Command failed"),
-        (Cancelled, "", false, "Command cancelled"),
+    let transport = Some(FailureDetail {
+        stage: FailureStage::Brain,
+        kind: FailureKind::Transport,
+        http_status: Some(400),
+        rpc_code: None,
+        os_error: None,
+    });
+    for (outcome, failure, stdin, code, notice) in [
+        (Completed, None, "", 0, "status unavailable"),
+        (Completed, None, "\n/quit\n", 0, "status unavailable"),
+        (Completed, None, "second\n", 1, "not sent"),
+        (Planned, None, "", 0, "Planned"),
+        (
+            AppliedUnverified,
+            None,
+            "",
+            0,
+            "Applied without verification",
+        ),
+        (AppliedUnverified, transport, "", 1, "HTTP 400"),
+        (Failed, None, "", 1, "Command failed"),
+        (Failed, transport, "", 1, "HTTP 400"),
+        (Cancelled, None, "", 1, "Command cancelled"),
+        (Stopped, None, "", 1, "Command cancelled"),
     ] {
         let answer = outcome == Completed;
         let output = ipc_session(
@@ -3208,7 +3224,7 @@ async fn attached_prompt_preserves_terminal_outcome_when_status_refresh_fails() 
                     },
                     IpcResponse::PromptReport {
                         outcome,
-                        failure: None,
+                        failure,
                         text: answer.then(|| "answer".into()),
                     },
                 ),
@@ -3226,16 +3242,18 @@ async fn attached_prompt_preserves_terminal_outcome_when_status_refresh_fails() 
         .await;
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(
-            output.status.success(),
-            success,
+            output.status.code(),
+            Some(code),
             "{outcome:?} {stdin:?} {stderr}"
         );
         assert_eq!(output.stdout, if answer { &b"answer\n"[..] } else { b"" });
         assert!(stderr.contains(notice), "{stderr}");
         assert!(!stderr.contains("REFRESH_CANARY"), "{stderr}");
-        if stdin == "second\n" {
-            assert!(stderr.contains("not sent"), "{stderr}");
-        }
+        assert_eq!(
+            stderr.contains("status unavailable"),
+            code == 0 || stdin == "second\n",
+            "{stderr}"
+        );
     }
 }
 
