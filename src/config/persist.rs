@@ -102,17 +102,6 @@ fn save_document(path: &Path, mut doc: DocumentMut, kind: io::ErrorKind) -> io::
     Ok(updated)
 }
 
-fn require_v1_for_edit(doc: &DocumentMut) -> io::Result<()> {
-    if super::is_v1(doc) {
-        return Ok(());
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "Review the changes with `deskdive config migrate --preview`, then run \
-         `deskdive config migrate --apply` before editing. Reuse the same `--config` path if specified.",
-    ))
-}
-
 fn valid_provider_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -196,6 +185,17 @@ fn sync_provider_fields(target: &mut dyn TableLike, mut fields: Table) {
     for (key, item) in fields {
         target.insert(&key, item);
     }
+}
+
+fn require_v1_for_edit(doc: &DocumentMut) -> io::Result<()> {
+    if super::is_v1(doc) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "Review the changes with `deskdive config migrate --preview`, then run \
+         `deskdive config migrate --apply` before editing. Reuse the same `--config` path if specified.",
+    ))
 }
 
 /// Apply one validated provider or role-binding edit atomically without rewriting
