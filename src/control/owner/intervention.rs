@@ -530,6 +530,16 @@ impl Owner {
                     self.motion.review.push(event);
                     return;
                 }
+                // Keep trusted review and recheck handling independent of the
+                // MCP motion preference. Never discard another source's history.
+                if physical
+                    && self.config.mcp_ignore_pointer_motion
+                    && self.pending.is_none()
+                    && self.authority.current_owner() == Some(GrantOwner::Mcp)
+                {
+                    self.motion.physical = MotionRing::default();
+                    return;
+                }
                 if running
                     && (self.pending.as_ref().is_some_and(Pending::rechecking)
                         || self.overlay.active_trusted().is_none())

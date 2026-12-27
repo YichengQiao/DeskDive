@@ -5570,6 +5570,110 @@ async fn workflow_review_discards_checkpoint_and_tail_and_settles_once() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn mcp_motion_opt_in_keeps_button_keyboard_and_wheel_takeover() {
+    use deskdive::desktop::MouseButton;
+    let motion = || InputKind::Motion {
+        dx: 50_000.,
+        dy: -40_000.,
+    };
+    let key = |name: &str| InputKind::Key {
+        key: name.into(),
+        pressed: true,
+    };
+    let button = |button| InputKind::Button {
+        button,
+        pressed: true,
+        on_overlay: false,
+    };
+    for (enabled, interrupt) in [
+        (false, None),
+        (true, None),
+        (true, Some(button(MouseButton::Left))),
+        (true, Some(button(MouseButton::Right))),
+        (true, Some(button(MouseButton::Middle))),
+        (true, Some(key("Shift"))),
+        (true, Some(key("Control"))),
+        (true, Some(key("Alt"))),
+        (true, Some(key("Key"))),
+        (true, Some(key("Escape"))),
+        (true, Some(key("F8"))),
+        (true, Some(InputKind::Scroll { delta: 1 })),
+    ] {
+        let app = AppConfig::from_toml_str(if enabled {
+            "version=1\n[control]\nmcp_ignore_pointer_motion=true"
+        } else {
+            "version=1"
+        })
+        .unwrap();
+        let io = Arc::new(Harness::default());
+        let control = io.start_with_config((&app).into()).await;
+        let host = LocalHost::new(control.clone());
+        let dispatcher = Dispatcher::new(&host);
+        dispatcher
+            .dispatch(call(1, "desktop_observe", json!({})))
+            .await
+            .unwrap();
+        let request = workflow_request(
+            json!([
+                {"press_key":{"chord":["a"]}}, {"wait":{"ms":1000}}, {"press_key":{"chord":["b"]}}
+            ]),
+            json!([1]),
+            true,
+        );
+        let completes = enabled && interrupt.is_none();
+        let input = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(io.applied.lock().unwrap().len(), 1);
+            io.physical(motion());
+            if enabled {
+                assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+                if let Some(event) = interrupt {
+                    io.physical(event);
+                }
+            }
+        };
+        let (reply, ()) = tokio::join!(dispatcher.dispatch(request), input);
+        let reply = reply.unwrap();
+        assert_eq!(reply["result"]["isError"], !completes);
+        if completes {
+            let meta: Value =
+                serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            let outcome = &meta["outcome"];
+            assert_eq!(outcome["status"], "completed");
+            assert_eq!(outcome["completed_steps"], 3);
+            assert_eq!(io.applied.lock().unwrap().len(), 2);
+        } else {
+            let outcome = &reply["result"]["structuredContent"]["outcome"];
+            assert_eq!(outcome["state"], "paused");
+            assert_eq!(outcome["completed_steps"], 1);
+            assert_eq!(io.applied.lock().unwrap().len(), 1);
+            assert_eq!(
+                control.status().await.unwrap().pause_cause,
+                Some(deskdive::control::PauseCause::PhysicalTakeover)
+            );
+        }
+        dispatcher.retire().await;
+        control.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_motion_opt_in_does_not_change_local_control() {
+    let io = Arc::new(Harness::default());
+    let control = io
+        .start_with_config(deskdive::control::ControlConfig {
+            mcp_ignore_pointer_motion: true,
+            ..config()
+        })
+        .await;
+    control.command("observe".into()).await.unwrap();
+    io.physical(InputKind::Motion { dx: 7., dy: 0. });
+    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+    control.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn workflow_protected_entry_after_checkpoint_erases_private_payload_and_keeps_watermark() {
     let io = Arc::new(Harness {

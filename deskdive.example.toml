@@ -56,6 +56,8 @@ model_timeout_secs = 60
 action_block_enabled = false
 unknown_text_focus = "block"
 interrupt_on_external_input = false
+# Optional for MCP. Pointer motion alone will no longer pause an active grant.
+# mcp_ignore_pointer_motion = false
 wayland_monitor = false
 wayland_restore_token = false
 # Optional voice capture timing & wake words (wake_enabled = true requires a
