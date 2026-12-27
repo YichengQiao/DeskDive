@@ -375,22 +375,23 @@ impl PillLayout {
             live_width: 0,
         };
         let pill_scale = s * render::PILL_FONT_SCALE;
-        let stop_w = (32.
-            + (render::measure_text(
-                fonts,
-                c.text(MsgKey::BtnStop),
-                None,
-                pill_scale,
-                Weight::SEMIBOLD,
-            )
-            .0 as f32
-                / s))
-            .ceil() as u32;
-        let stop_w = stop_w.max(68);
         if trusted {
+            let stop_w = (32.
+                + (render::measure_text(
+                    fonts,
+                    c.text(MsgKey::BtnStop),
+                    None,
+                    pill_scale,
+                    Weight::SEMIBOLD,
+                )
+                .0 as f32
+                    / s))
+                .ceil() as u32;
+            let stop_w = stop_w.max(68);
             l.trusted_card(state, presentation, fonts, px(stop_w));
         } else {
             use MsgKey::*;
+            let stop_w: u32 = 32;
             let label_width = |fonts: &mut FontSystem, key| {
                 (render::measure_text(fonts, c.text(key), None, pill_scale, Weight::SEMIBOLD).0
                     as f32
@@ -425,13 +426,13 @@ impl PillLayout {
                 .map(|&k| label_width(fonts, k))
                 .max()
                 .unwrap()
-                .max(72);
+                .max(56);
             let available = (host.width as f32 / s).floor() as u32;
-            let secondary = !stopped && (can_edit || paused) && 94 + longest + stop_w <= available;
+            let secondary = !stopped && (can_edit || paused) && 92 + longest + stop_w <= available;
             let reserved = if stopped {
                 54
             } else if secondary {
-                94 + stop_w
+                92 + stop_w
             } else {
                 54 + stop_w
             };
@@ -453,14 +454,14 @@ impl PillLayout {
                 )
             };
             l.orb = control(5, 32);
-            l.status = rect(px(36), 0, px(w - reserved + 36) - px(36), px(h));
+            l.status = rect(px(38), 0, px(w - reserved + 38) - px(38), px(h));
             if !stopped {
                 let x = w - 6 - stop_w;
                 l.stop = Some(control(x, stop_w));
                 if editing {
-                    l.editor = Some(control(36, x - 48));
+                    l.editor = Some(control(38, x - 46));
                 } else if secondary {
-                    let action = control(x - 40, 32);
+                    let action = control(x - 38, 32);
                     if paused {
                         l.resume = Some(action);
                     } else {
@@ -1073,7 +1074,7 @@ mod tests {
             if scene.pill == PillState::Editing {
                 assert_eq!(l.bounds.width, 448);
             } else {
-                assert!((234..320).contains(&l.bounds.width));
+                assert!((180..320).contains(&l.bounds.width));
                 assert!(l.editor.or(l.resume).is_some());
             }
         }

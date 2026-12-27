@@ -1895,50 +1895,68 @@ impl Renderer {
             }
         }
         if let Some(b) = layout.stop {
-            let pill_stop = inset(b, px(0.5), px(1.));
-            if let Some(path) = rounded(pill_stop, pill_stop.height as f32 * 0.5) {
-                fill_stop_pill(&mut p, pill_stop, &path, s);
+            if layout.card.is_none() {
+                // Sleek icon-only circular stop chip on the floating pill.
+                let pill_stop = inset(b, px(1.), px(1.));
+                if let Some(path) = rounded(pill_stop, pill_stop.height as f32 * 0.5) {
+                    fill_stop_pill(&mut p, pill_stop, &path, s);
+                }
+                let sq_w = px(9.5);
+                let square = Rect {
+                    x: b.x + (b.width.saturating_sub(sq_w) / 2) as i32,
+                    y: b.y + (b.height.saturating_sub(sq_w) / 2) as i32,
+                    width: sq_w,
+                    height: sq_w,
+                };
+                if let Some(path) = rounded(square, 2.3 * s) {
+                    fill(&mut p, &path, PURE_WHITE);
+                }
+            } else {
+                let pill_stop = inset(b, px(0.5), px(1.));
+                if let Some(path) = rounded(pill_stop, pill_stop.height as f32 * 0.5) {
+                    fill_stop_pill(&mut p, pill_stop, &path, s);
+                }
+                let stop_text = c.text(BtnStop);
+                let label_w = measure_text(
+                    &mut self.fonts,
+                    stop_text,
+                    None,
+                    s * PILL_FONT_SCALE,
+                    Weight::SEMIBOLD,
+                )
+                .0;
+                let sq_w = px(8.);
+                let gap = px(5.5);
+                let pad = px(7.);
+                let content_w = sq_w + gap + label_w;
+                let start_x = b.x
+                    + (b.width.saturating_sub(content_w) / 2)
+                        .max(pad)
+                        .min(b.width.saturating_sub(sq_w + gap)) as i32;
+                let square = Rect {
+                    x: start_x,
+                    y: b.y + (b.height.saturating_sub(sq_w) / 2) as i32,
+                    width: sq_w,
+                    height: sq_w,
+                };
+                if let Some(path) = rounded(square, 2.0 * s) {
+                    fill(&mut p, &path, PURE_WHITE);
+                }
+                let label_x = start_x + (sq_w + gap) as i32;
+                let label = Rect {
+                    x: label_x,
+                    width: (b.x + b.width as i32 - label_x).max(0) as u32,
+                    ..b
+                };
+                self.text(
+                    &mut p,
+                    label,
+                    stop_text,
+                    PURE_WHITE,
+                    (PILL_TEXT_PT * s, Weight::SEMIBOLD, Align::Left),
+                    false,
+                );
             }
-            let stop_text = c.text(BtnStop);
-            let label_w = measure_text(
-                &mut self.fonts,
-                stop_text,
-                None,
-                s * PILL_FONT_SCALE,
-                Weight::SEMIBOLD,
-            )
-            .0;
-            let sq_w = px(8.);
-            let gap = px(5.5);
-            let pad = px(7.);
-            let content_w = sq_w + gap + label_w;
-            let start_x = b.x
-                + (b.width.saturating_sub(content_w) / 2)
-                    .max(pad)
-                    .min(b.width.saturating_sub(sq_w + gap)) as i32;
-            let square = Rect {
-                x: start_x,
-                y: b.y + (b.height.saturating_sub(sq_w) / 2) as i32,
-                width: sq_w,
-                height: sq_w,
-            };
-            if let Some(path) = rounded(square, 2.0 * s) {
-                fill(&mut p, &path, PURE_WHITE);
-            }
-            let label_x = start_x + (sq_w + gap) as i32;
-            let label = Rect {
-                x: label_x,
-                width: (b.x + b.width as i32 - label_x).max(0) as u32,
-                ..b
-            };
-            self.text(
-                &mut p,
-                label,
-                stop_text,
-                PURE_WHITE,
-                (PILL_TEXT_PT * s, Weight::SEMIBOLD, Align::Left),
-                false,
-            );
         }
         Ok(p)
     }

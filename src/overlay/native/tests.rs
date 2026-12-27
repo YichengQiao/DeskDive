@@ -1411,7 +1411,7 @@ fn audit_live_stop_is_fixed_in_display_pixels() {
                 let right = (host.x + host.width as i32) - (l.bounds.x + l.bounds.width as i32);
                 assert!((left - right).abs() <= 1);
                 let mut stop = l.stop.unwrap();
-                assert!(stop.width + 1 >= (68. * l.scale).round() as u32);
+                assert!(stop.width.abs_diff((32. * l.scale).round() as u32) <= 1);
                 assert!(stop.height.abs_diff((32. * l.scale).round() as u32) <= 1);
                 stop.x += l.bounds.x;
                 stop.y += l.bounds.y;

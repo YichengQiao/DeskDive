@@ -716,7 +716,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
         ],
         StatusMicMuted => [
             "Mic muted",
-            "麦克风已静音",
+            "已静音",
             "マイク消音中",
             "마이크 음소거",
             "Micro silenciado",
