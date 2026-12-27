@@ -864,6 +864,56 @@ async fn completed_responses_emit_missing_assistant_text_once_and_keep_replay_it
 }
 
 #[tokio::test]
+async fn completed_text_only_extends_a_matching_streamed_prefix() {
+    use BrainEvent::{Finished, TextDelta};
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener), None).unwrap();
+    let server = async {
+        let delta = json!({"type":"response.output_text.delta","output_index":0,"delta":"位置"});
+        for text in ["位置在左边", "位", "另一条消息"] {
+            let (socket, _) = responses_request(&listener).await;
+            let item = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]});
+            sse(
+                socket,
+                &[
+                    delta.clone(),
+                    json!({"type":"response.completed","response":{"output":[item]}}),
+                ],
+            )
+            .await;
+        }
+        for index in [1, 0] {
+            let (socket, _) = responses_request(&listener).await;
+            sse(socket, &[
+                delta.clone(),
+                json!({"type":"response.output_text.done","output_index":index,"text":"位置 ↑"}),
+                json!({"type":"response.completed"}),
+            ]).await;
+        }
+    };
+    let input = (0..5).map(|i| BrainInput::Text(i.to_string())).collect();
+    let ((), events) = tokio::join!(server, run(&*model, input));
+    let prefix = || TextDelta("位置".into());
+    assert_eq!(
+        events,
+        [
+            prefix(),
+            TextDelta("在左边".into()),
+            Finished,
+            prefix(),
+            Finished,
+            prefix(),
+            Finished,
+            prefix(),
+            Finished,
+            prefix(),
+            TextDelta(" ↑".into()),
+            Finished,
+        ]
+    );
+}
+
+#[tokio::test]
 async fn refusals_are_emitted_and_replayed_once_with_or_without_deltas() {
     let listener = bind().await;
     let model = brain::build(&profile(&listener), None).unwrap();

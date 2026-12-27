@@ -51,15 +51,17 @@ fn output_index(record: &Value) -> Result<Option<u64>, ModelError> {
 }
 
 impl Reply {
-    // Only synthesize visible text for a completed, non-tool reply with no streamed text.
+    // Previously emitted deltas are immutable. Only append a matching final suffix.
     // Replay keeps the original response items, including opaque reasoning, unchanged.
     fn recover_text(&mut self) {
-        if !self.text.is_empty() || !self.calls.is_empty() {
+        if !self.calls.is_empty() {
             return;
         }
         self.items.sort_by_key(|(index, _)| *index);
         let mut has_message = false;
-        for (_, item) in &self.items {
+        let mut complete = String::new();
+        let mut first_index = None;
+        for &(index, ref item) in &self.items {
             if item["type"] != "message" || item["role"] != "assistant" {
                 continue;
             }
@@ -79,16 +81,37 @@ impl Reply {
                     _ => continue,
                 };
                 if let Some(text) = value.as_str() {
-                    self.text.push_str(text);
+                    first_index.get_or_insert(index);
+                    complete.push_str(text);
                 }
             }
         }
         if !has_message {
             for (&(index, _), text) in &self.done_text {
-                self.text_index.get_or_insert(index);
-                self.text.push_str(text);
+                first_index.get_or_insert(index);
+                complete.push_str(text);
             }
         }
+        if self
+            .text_index
+            .zip(first_index)
+            .is_some_and(|(a, b)| a != b)
+        {
+            return;
+        }
+        if let Some(suffix) = complete.strip_prefix(self.text.as_str()) {
+            self.text_index = self.text_index.or(first_index);
+            self.text.push_str(suffix);
+        }
+    }
+
+    fn remember_part(&mut self, record: &mut Value, key: &str) -> Result<(), ModelError> {
+        if let Value::String(text) = record[key].take() {
+            let index = output_index(record)?.unwrap_or(u64::MAX);
+            let part = record["content_index"].as_u64().unwrap_or(0);
+            self.done_text.insert((index, part), text);
+        }
+        Ok(())
     }
 
     fn stage(mut self) -> Assistant {
@@ -392,18 +415,14 @@ impl Codec for ResponsesCodec {
                 reply.emit_text(record.get("output_index"), &record["delta"])?;
             }
             Some("response.refusal.done") => {
-                if !reply.saw_refusal_delta {
+                if reply.saw_refusal_delta {
+                    reply.remember_part(&mut record, "refusal")?;
+                } else {
                     reply.emit_text(record.get("output_index"), &record["refusal"])?;
                 }
                 reply.saw_refusal_delta = false;
             }
-            Some("response.output_text.done") if reply.text.is_empty() => {
-                if let Some(text) = record["text"].as_str() {
-                    let index = output_index(&record)?.unwrap_or(u64::MAX);
-                    let part = record["content_index"].as_u64().unwrap_or(0);
-                    reply.done_text.insert((index, part), text.to_owned());
-                }
-            }
+            Some("response.output_text.done") => reply.remember_part(&mut record, "text")?,
             Some("response.output_item.added" | "response.output_item.done") => {
                 let item = record["item"].take();
                 reply.item(
