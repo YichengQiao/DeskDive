@@ -5571,6 +5571,54 @@ async fn workflow_review_discards_checkpoint_and_tail_and_settles_once() {
 }
 
 #[tokio::test]
+async fn multiline_workflow_reviews_the_whole_text_once() {
+    for text in ["Line 1\nLine 2", "Line 1\r\nLine 2", "Line 1\rLine 2"] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        let host = LocalHost::new(control.clone());
+        let dispatcher = Dispatcher::new(&host);
+        dispatcher
+            .dispatch(call(1, "desktop_observe", json!({})))
+            .await
+            .unwrap();
+        let request = workflow_request(json!([{"type_text":{"text":text}}]), json!([]), false);
+        let first = dispatcher.dispatch(request).await.unwrap();
+        let review = &first["result"]["structuredContent"];
+        assert_eq!(review["status"], "reviewing", "{first}");
+        assert_eq!(
+            review["review_progress"],
+            json!({"completed_steps":0,"planned_steps":1})
+        );
+        let lookup = call(3, "session_status", json!({"get_result":"1"}));
+        assert_eq!(
+            dispatcher.dispatch(lookup.clone()).await.unwrap()["result"],
+            first["result"]
+        );
+        assert!(io.applied.lock().unwrap().is_empty());
+        let mut outcomes = control.review_outcomes();
+        io.confirm(review["review_id"].as_u64().unwrap());
+        tokio::time::timeout(Duration::from_secs(2), outcomes.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .unwrap();
+        let done = dispatcher.dispatch(lookup.clone()).await.unwrap();
+        assert_eq!(done["result"]["isError"], false);
+        assert_eq!(
+            done["result"]["structuredContent"]["outcome"],
+            json!({"status":"completed","completed_steps":1})
+        );
+        assert_eq!(dispatcher.dispatch(lookup).await.unwrap(), done);
+        assert!(
+            matches!(io.applied.lock().unwrap().as_slice(), [(_, Primitive::Text(sent))] if sent == text)
+        );
+        dispatcher.retire().await;
+        control.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn workflow_protected_entry_after_checkpoint_erases_private_payload_and_keeps_watermark() {
     let io = Arc::new(Harness {
         entry: Some(deskdive::desktop::TextEntryEvidence::Protected),

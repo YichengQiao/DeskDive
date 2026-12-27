@@ -98,6 +98,14 @@ The host checks the same surface binding, display layout, source bounds, foregro
 
 Standard execution applies the active review policy. Guide refuses workflows. Dry run returns a plan with no dispatch or images. Confirm all reviews the first step, including a leading wait. Any review discards the remaining steps and images. A pending receipt may include `review_progress` with completed and planned counts. Query `session_status` with `get_result` and the same ID for settlement. Finish is unavailable while work is pending.
 
+For a multiline note in a verified text editor, put the lines in one text step. For example, after a fresh observation, send the following `desktop_act` arguments with a new request ID.
+
+```json
+{"request_id":"43","workflow":{"steps":[{"type_text":{"text":"Line 1\nLine 2"}}]}}
+```
+
+Standard review asks for local confirmation before typing either line. Splitting the note into text, Return and more text can leave the first line typed and discard the last step when Return enters review. Check `session_status` with `{"get_result":"43"}` on the same connection before sending more input. Check the resulting text in a fresh observation. Focus changes can interrupt a single step after a partial write. See [Windows text entry](windows.md#text-entry-and-confirmation) for target checks.
+
 `checkpoints` accepts up to three strictly increasing, one-based step numbers before the final step. The example requests one checkpoint after the wait and a separate final image. Checkpoints are independent of `return_observation` and appear only on first delivery. Each JPEG has a limit of 786,432 bytes and a 100 ms encoding budget. At most four images travel in a reply. If the final image is unavailable, check `observation_error` and request a fresh observation. Do not repeat an action to recover an image. A lookup cannot replay or recapture them. Only a newly captured, delivered final image can become the next implicit target. Review, protected entry, exclusion, revocation and handoff suppress image delivery.
 
 ### Post-action options
