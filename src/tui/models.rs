@@ -73,8 +73,16 @@ fn builtin(name: &str) -> Option<K> {
         _ => return None,
     })
 }
-fn provider_name(name: &str, ui: Ui) -> String {
-    builtin(name).map_or_else(|| ui.safe(name), |k| ui.text(k).into())
+fn provider_name(role: Role, name: &str, ui: Ui) -> String {
+    builtin(name)
+        .filter(|_| RoleRoute::is_builtin(role.as_str(), name))
+        .map_or_else(|| ui.safe(name), |k| ui.text(k).into())
+}
+fn role_provider<'a>(cfg: &'a AppConfig, role: Role, name: &str) -> Option<&'a ProviderConfig> {
+    if RoleRoute::is_builtin(role.as_str(), name) {
+        return None;
+    }
+    cfg.providers.get(name)
 }
 fn destinations(cfg: &AppConfig, role: Role) -> Vec<String> {
     let mut names = match role {
@@ -84,7 +92,7 @@ fn destinations(cfg: &AppConfig, role: Role) -> Vec<String> {
         Role::Decide => vec!["local", "disabled"],
     };
     if role == Role::Speech
-        && let Some(p) = cfg.providers.get(cfg.routing.brain.provider())
+        && let Some(p) = role_provider(cfg, Role::Brain, cfg.routing.brain.provider())
         && Catalog
             .resolve_provider(cfg.routing.brain.provider(), p, Role::Brain)
             .is_ok_and(|r| r.capabilities.duplex_audio)
@@ -97,7 +105,9 @@ fn destinations(cfg: &AppConfig, role: Role) -> Vec<String> {
         .chain(
             cfg.providers
                 .iter()
-                .filter(|(_, p)| p.supports_role(role.as_str()))
+                .filter(|(name, p)| {
+                    !RoleRoute::is_builtin(role.as_str(), name) && p.supports_role(role.as_str())
+                })
                 .map(|(name, _)| name.clone()),
         )
         .collect()
@@ -754,12 +764,13 @@ impl Models {
         match &self.view {
             View::Form(form) => form.accepts_paste(),
             View::Binding {
+                role,
                 choices,
                 selected,
                 field: 1,
                 input: Input::Browse | Input::Edit(_),
                 ..
-            } => builtin(&choices[*selected]).is_none(),
+            } => !RoleRoute::is_builtin(role.as_str(), &choices[*selected]),
             View::Key {
                 selected: 0,
                 confirm: false,
@@ -1010,7 +1021,7 @@ impl Models {
                 input,
                 field,
             } => {
-                let builtin = builtin(&choices[*selected]).is_some();
+                let builtin = RoleRoute::is_builtin(role.as_str(), &choices[*selected]);
                 match input {
                     Input::Choose(i) => {
                         if key == Esc {
@@ -1077,7 +1088,7 @@ impl Models {
                                         Input::Edit(Editor::new(model.as_deref().unwrap_or("")))
                                 }
                                 _ => {
-                                    if let Some(p) = self.cfg.providers.get(name) {
+                                    if let Some(p) = role_provider(&self.cfg, *role, name) {
                                         let mut p = p.clone();
                                         if model.is_some() {
                                             p.model = model.clone()
@@ -1246,10 +1257,8 @@ impl Models {
         }
         let role = self.role()?;
         let name = route(&self.cfg, role).provider();
-        self.cfg
-            .providers
-            .contains_key(name)
-            .then(|| (name.into(), Some(role.as_str().into())))
+        role_provider(&self.cfg, role, name)?;
+        Some((name.into(), Some(role.as_str().into())))
     }
     pub fn probe_result(
         &mut self,
@@ -1303,7 +1312,7 @@ impl Models {
     }
     pub fn saved_route(&self, ui: Ui, body: &mut Rows) {
         let brain = self.cfg.routing.brain.provider();
-        if let Some(p) = self.cfg.providers.get(brain) {
+        if let Some(p) = role_provider(&self.cfg, Role::Brain, brain) {
             body.push(format!(
                 "{}   {} / {}",
                 ui.text(K::RoleBrain),
@@ -1322,7 +1331,7 @@ impl Models {
         let Some((name, _)) = self.target() else {
             if let Some(role) = self.role() {
                 body.heading(t(role_key(role)));
-                body.push(provider_name(route(&self.cfg, role).provider(), ui))
+                body.push(provider_name(role, route(&self.cfg, role).provider(), ui))
             } else if self.cfg.providers.is_empty() {
                 body.push(t(K::SetupModelLater))
             }
@@ -1429,8 +1438,8 @@ impl Models {
                 body.heading(t(K::ModelsRoles));
                 for (i, role) in ROLES.into_iter().enumerate() {
                     let r = route(&self.cfg, role);
-                    let mut value = provider_name(r.provider(), ui);
-                    if let Some(p) = self.cfg.providers.get(r.provider()) {
+                    let mut value = provider_name(role, r.provider(), ui);
+                    if let Some(p) = role_provider(&self.cfg, role, r.provider()) {
                         let id = effective(&self.cfg, role, p);
                         if !id.is_empty() {
                             value.push_str(" / ");
@@ -1561,7 +1570,7 @@ impl Models {
                 match input {
                     Input::Choose(i) => page.menu(
                         role_key(*role),
-                        choices.iter().map(|name| provider_name(name, ui)),
+                        choices.iter().map(|name| provider_name(*role, name, ui)),
                         *i,
                     ),
                     Input::Leave(i) => page.menu(
@@ -1575,12 +1584,12 @@ impl Models {
                         page.body.field(
                             *field == 0,
                             t(K::CliProvider),
-                            &provider_name(name, ui),
+                            &provider_name(*role, name, ui),
                             None,
                             false,
                             ui,
                         );
-                        if let Some(p) = self.cfg.providers.get(name) {
+                        if let Some(p) = role_provider(&self.cfg, *role, name) {
                             let editor = if let Input::Edit(e) = input {
                                 Some(e)
                             } else {
@@ -1604,7 +1613,12 @@ impl Models {
                         }
                         page.body.blank();
                         page.body.item(
-                            *field == if builtin(name).is_some() { 1 } else { 2 },
+                            *field
+                                == if RoleRoute::is_builtin(role.as_str(), name) {
+                                    1
+                                } else {
+                                    2
+                                },
                             t(K::TuiSave),
                         );
                         if matches!(input, Input::Edit(_)) {

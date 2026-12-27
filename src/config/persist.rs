@@ -115,7 +115,9 @@ fn set_route(routing: &mut dyn TableLike, role: &str, route: &RoleRoute) -> io::
     let mut next = match route {
         RoleRoute::Named(name) => Value::from(name.as_str()),
         RoleRoute::WithModel { provider, model } => {
-            if !valid_provider_name(provider) || model.trim().is_empty() {
+            // This is a reference, not a new key. save_document validates the
+            // provider and any override for this role before replacing the file.
+            if model.trim().is_empty() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
             if let Some(table) = routing.get_mut(role).and_then(Item::as_table_like_mut) {

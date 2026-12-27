@@ -1537,6 +1537,38 @@ fn builtin_routes_do_not_block_deleting_an_unused_provider() {
 }
 
 #[test]
+fn a_provider_named_local_keeps_its_brain_model_override() {
+    let (_root, path, mut a) = fixture(
+        "brain={provider='local', model='special'}\n[providers.local]\nkind='ollama'\nmodel='base-model'\n",
+    );
+    keys(&mut a, &[Char('2'), Down, Down, Enter, Enter, End, Enter]);
+    assert_eq!(a.notice, Some(MsgKey::TuiSaved));
+    let saved = AppConfig::from_file(&path).unwrap();
+    assert_eq!(
+        saved.routing.brain,
+        RoleRoute::WithModel {
+            provider: "local".into(),
+            model: "special".into()
+        }
+    );
+    assert_eq!(
+        a.handle(Char('t')),
+        Action::Probe {
+            name: "local".into(),
+            role: Some("brain".into())
+        }
+    );
+}
+
+#[test]
+fn builtin_decide_does_not_display_or_probe_a_provider_named_local() {
+    let (_root, _path, mut a) = fixture("[providers.local]\nkind='ollama'\nmodel='base-model'\n");
+    keys(&mut a, &[Char('2'), Down, Down, Down]);
+    assert_eq!(a.handle(Char('t')), Action::None);
+    assert!(!draw(&a, 120, 32).contains("base-model"));
+}
+
+#[test]
 fn role_overrides_survive_rename_and_block_referenced_delete() {
     let (_root, path, mut a) = fixture("[providers.studio]\nkind='sglang-omni'\nmodel='a'\n");
     a.handle(Char('2'));
