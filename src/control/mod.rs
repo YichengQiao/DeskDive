@@ -1203,6 +1203,7 @@ enum Control {
     Pause(PauseCause, Reply<()>),
     SetExecutionMode(ExecutionMode, Reply<()>),
     SetPacing(ActionPacing, Reply<()>),
+    SetShellModel(String, String, Reply<()>),
     SetMotionTrail(bool, Reply<()>),
     SetMuted(bool, Reply<()>),
     ReloadMemory(Reply<()>),
@@ -1648,6 +1649,17 @@ impl ControlHandle {
 
     pub async fn set_pacing(&self, pacing: ActionPacing) -> Result<(), ControlError> {
         ask(&self.controls, |tx| Control::SetPacing(pacing, tx)).await
+    }
+
+    pub async fn set_shell_model(
+        &self,
+        profile: String,
+        model: String,
+    ) -> Result<(), ControlError> {
+        ask(&self.controls, |tx| {
+            Control::SetShellModel(profile, model, tx)
+        })
+        .await
     }
 
     pub async fn set_motion_trail(&self, enabled: bool) -> Result<(), ControlError> {

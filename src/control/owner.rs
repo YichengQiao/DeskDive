@@ -1286,6 +1286,11 @@ impl Owner {
                 self.refresh_local_panel();
                 let _ = reply.send(Ok(()));
             }
+            Control::SetShellModel(profile, model, reply) => {
+                let result = self.apply_shell_model(&profile, model);
+                self.refresh_local_panel();
+                let _ = reply.send(result);
+            }
             Control::SetMotionTrail(enabled, reply) => {
                 self.config.motion_trail = enabled;
                 self.overlay.set_motion_trail(enabled);
@@ -1410,7 +1415,29 @@ impl Owner {
             hud_style: self.local_style,
             muted: self.muted,
         };
+        let (active_route, shell_model, shell_models) = if self.config.prompt_target
+            == crate::config::PromptTarget::AgentShell
+            && let Some(selected) = self.config.shell.selected.as_deref()
+            && let Some(profile) = self.config.shells.get(selected)
+        {
+            let model = profile.model.clone();
+            let route = match model.as_deref() {
+                Some(m) => format!("{selected}/{m}"),
+                None => selected.to_owned(),
+            };
+            let choices = if profile.kind == crate::connect::descriptor::ShellKind::Agy {
+                crate::config::shell::agy_model_choices(model.as_deref())
+            } else {
+                Vec::new()
+            };
+            (Some(route), model, choices)
+        } else {
+            (None, None, Vec::new())
+        };
         let panel = crate::overlay::panel::QuickPanel {
+            active_route,
+            shell_model,
+            shell_models,
             session_state: Some(self.status.state),
             review: Some(self.review_status()),
             handoff_stop_failed: self.handoff_stop_failed,
@@ -1451,6 +1478,11 @@ impl Owner {
             SetPacing(pacing) => {
                 self.config.pacing = pacing;
             }
+            SetShellModel(model) => {
+                if let Some(selected) = self.config.shell.selected.clone() {
+                    let _ = self.apply_shell_model(&selected, model);
+                }
+            }
             SetLocale(locale) => {
                 self.local_locale = locale;
                 self.overlay.set_locale(locale);
@@ -1473,6 +1505,22 @@ impl Owner {
             ReplayHistory { .. } | OpenConsole => return,
         }
         self.refresh_local_panel();
+    }
+
+    fn apply_shell_model(&mut self, profile_name: &str, model: String) -> Result<(), ControlError> {
+        let model = model.trim().to_owned();
+        if !crate::config::shell::valid_model_id(&model) {
+            return Err(ControlError::InvalidRequest("invalid_model".into()));
+        }
+        let Some(profile) = self.config.shells.get_mut(profile_name) else {
+            return Err(ControlError::InvalidRequest("shell_unavailable".into()));
+        };
+        if profile.model.as_deref() != Some(model.as_str()) {
+            profile.model = Some(model);
+            // Drop cached resume handle so the next prompt starts cleanly on the new model.
+            self.shell.reset();
+        }
+        Ok(())
     }
 
     pub(super) fn present(&self) -> BoxFuture<'_, Result<(), OverlayError>> {

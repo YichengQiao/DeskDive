@@ -25,6 +25,7 @@ pub enum PanelAction {
     SetHudAnchor(HudAnchor),
     SetMode(ExecutionMode),
     SetPacing(ActionPacing),
+    SetShellModel(String),
     StartRecording,
     StopRecording,
     ReplayHistory {
@@ -39,6 +40,8 @@ pub enum PanelAction {
 pub struct QuickPanel {
     pub settings: RuntimeSettings,
     pub active_route: Option<String>,
+    pub shell_model: Option<String>,
+    pub shell_models: Vec<(String, String)>,
     pub available_skins: Vec<SkinId>,
     pub last_trace: Option<(uuid::Uuid, u64)>,
     pub session_state: Option<SessionState>,
@@ -49,6 +52,13 @@ pub struct QuickPanel {
 }
 
 impl QuickPanel {
+    pub fn shell_model_label(&self) -> Option<&str> {
+        let id = self.shell_model.as_deref()?;
+        self.shell_models
+            .iter()
+            .find_map(|(k, name)| (k == id).then_some(name.as_str()))
+            .or(Some(id))
+    }
     fn state(&self) -> SessionState {
         self.session_state.unwrap_or(SessionState::Ready)
     }
@@ -114,6 +124,7 @@ impl QuickPanel {
 pub enum PanelTarget {
     Destination,
     SelectTarget(PromptTarget),
+    ShellModel,
     Assistant,
     DismissReply,
     Mode,
@@ -729,5 +740,39 @@ mod tests {
         );
         // Clicking the body text does not dismiss.
         assert_eq!(popover.click_reply(&short, 20, 20), (false, false));
+    }
+
+    #[test]
+    fn quick_panel_shell_model_picker_lists_and_commits_selection() {
+        let mut fonts = font_system();
+        let model = QuickPanel {
+            active_route: Some("agy/gemini-4-neon-low".into()),
+            shell_model: Some("gemini-4-neon-low".into()),
+            shell_models: vec![
+                ("gemini-4-neon-low".into(), "Gemini Neon (Low)".into()),
+                ("gemini-4-carbon-low".into(), "Gemini Carbon (Low)".into()),
+            ],
+            ..Default::default()
+        };
+        let mut popover = Popover::default();
+        let main = popover
+            .render(&model, HudStyle::Pill, PILL, SCREEN, 1., &mut fonts)
+            .unwrap();
+        let row = target(&main, PanelTarget::ShellModel);
+        assert_eq!(popover.click(&main, row.x + 2, row.y + 2), (true, None));
+        let choices = popover
+            .render(&model, HudStyle::Pill, PILL, SCREEN, 1., &mut fonts)
+            .unwrap();
+        let carbon = target(
+            &choices,
+            PanelTarget::Action(PanelAction::SetShellModel("gemini-4-carbon-low".into())),
+        );
+        assert_eq!(
+            popover.click(&choices, carbon.x + 2, carbon.y + 2),
+            (
+                true,
+                Some(PanelAction::SetShellModel("gemini-4-carbon-low".into()))
+            )
+        );
     }
 }

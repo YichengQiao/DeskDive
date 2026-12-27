@@ -86,9 +86,7 @@ impl ShellProfile {
     pub(crate) fn descriptor(&self) -> Result<ShellDescriptor, &'static str> {
         let mut descriptor = *shell_descriptor(self.kind).ok_or("Unknown agent")?;
         if let Some(model) = &self.model
-            && (model.trim().is_empty()
-                || model.contains(char::is_control)
-                || super::looks_secret(model))
+            && !valid_model_id(model)
         {
             return Err("Invalid agent model identifier");
         }
@@ -162,6 +160,39 @@ impl ShellProfile {
         }
         Ok(descriptor)
     }
+}
+
+pub fn valid_model_id(model: &str) -> bool {
+    !model.trim().is_empty() && !model.contains(char::is_control) && !super::looks_secret(model)
+}
+
+pub fn agy_model_choices(current: Option<&str>) -> Vec<(String, String)> {
+    const BUILTIN: &[(&str, &str)] = &[
+        ("gemini-4-neon-low", "Gemini Neon (Low)"),
+        ("gemini-4-neon-medium", "Gemini Neon (Medium)"),
+        ("gemini-4-neon-high", "Gemini Neon (High)"),
+        ("gemini-4-neon-xhigh", "Gemini Neon (XHigh)"),
+        ("gemini-4-carbon-low", "Gemini Carbon (Low)"),
+        ("gemini-4-carbon-medium", "Gemini Carbon (Medium)"),
+        ("gemini-4-carbon-high", "Gemini Carbon (High)"),
+        ("gemini-4-hydrogen-low", "Gemini Hydrogen (Low)"),
+        ("gemini-4-hydrogen-medium", "Gemini Hydrogen (Medium)"),
+        ("gemini-4-hydrogen-high", "Gemini Hydrogen (High)"),
+        ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
+        ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
+        ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
+        ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+    ];
+    let mut out = Vec::with_capacity(BUILTIN.len() + 1);
+    if let Some(id) = current.map(str::trim).filter(|s| !s.is_empty())
+        && !BUILTIN.iter().any(|(b, _)| *b == id)
+    {
+        out.push((id.to_owned(), id.to_owned()));
+    }
+    for &(id, name) in BUILTIN {
+        out.push((id.to_owned(), name.to_owned()));
+    }
+    out
 }
 
 pub(crate) fn validate(

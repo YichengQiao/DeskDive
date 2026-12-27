@@ -371,6 +371,7 @@ impl Sheet<'_> {
                     | PanelTarget::Language
                     | PanelTarget::Skin
                     | PanelTarget::Destination
+                    | PanelTarget::ShellModel
                     | PanelTarget::Assistant
             )
         );
@@ -609,6 +610,17 @@ impl Sheet<'_> {
                         None,
                         Some(Action(SelectSkin(skin.clone()))),
                         skin == &settings.skin,
+                        None,
+                    );
+                }
+            }
+            ShellModel => {
+                for (id, name) in &model.shell_models {
+                    self.row(
+                        name,
+                        None,
+                        Some(Action(SetShellModel(id.clone()))),
+                        model.shell_model.as_deref() == Some(id.as_str()),
                         None,
                     );
                 }
@@ -984,6 +996,23 @@ impl Popover {
                             Some(reply.preview()),
                         );
                     }
+                }
+                if !model.shell_models.is_empty()
+                    && self
+                        .foreground
+                        .as_ref()
+                        .is_none_or(|view| view.target == PromptTarget::AgentShell)
+                {
+                    let current = model
+                        .shell_model_label()
+                        .unwrap_or_else(|| locale.text(MsgKey::PanelSkinDefault));
+                    sheet.row(
+                        locale.text(MsgKey::CliModel),
+                        Some(current),
+                        Some(PanelTarget::ShellModel),
+                        false,
+                        None,
+                    );
                 }
                 sheet.main(model, style, self.last_visible);
             }

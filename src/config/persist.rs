@@ -91,6 +91,42 @@ pub fn save_runtime_settings_patch(path: &Path, p: &RuntimeSettingsPatch) -> io:
     save_document(path, doc, io::ErrorKind::InvalidData).map(drop)
 }
 
+/// Persist `model` under `[shells.<profile>]` without disturbing comments or other sections.
+pub fn save_shell_model(path: &Path, profile: &str, model: &str) -> io::Result<()> {
+    let model = model.trim();
+    if profile.trim().is_empty() || !super::shell::valid_model_id(model) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let _guard = credentials::lock(path)?;
+    let source = fs::read_to_string(path)?;
+    let mut doc = source
+        .parse::<DocumentMut>()
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    if !super::is_v1(&doc) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    AppConfig::from_toml_str(&source).map_err(|_| io::ErrorKind::InvalidData)?;
+    let shells = doc
+        .get_mut("shells")
+        .and_then(Item::as_table_like_mut)
+        .ok_or(io::ErrorKind::NotFound)?;
+    let table = shells
+        .get_mut(profile)
+        .and_then(Item::as_table_like_mut)
+        .ok_or(io::ErrorKind::NotFound)?;
+    let mut new = Value::from(model);
+    if let Some(old) = table.get_mut("model").and_then(Item::as_value_mut) {
+        *new.decor_mut() = old.decor().clone();
+        *old = new;
+    } else {
+        table.insert("model", Item::Value(new));
+    }
+    save_document(path, doc, io::ErrorKind::InvalidData).map(drop)
+}
+
 // Edit only requested fields, preserving the original spelling and comments of
 // session-only settings, including alias phrases normalized by the runtime.
 fn save_document(path: &Path, mut doc: DocumentMut, kind: io::ErrorKind) -> io::Result<AppConfig> {
@@ -640,5 +676,23 @@ macos_stream_idle_secs = 3
         assert!(text.contains("# overlay"));
         assert!(!text.contains("output_dir"));
         assert!(!text.contains("max_disk_mb"));
+    }
+
+    #[test]
+    fn shell_model_save_updates_only_profile_model_and_preserves_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let source = "# keep header\nversion = 1\n[routing]\nprompt_target = 'agent_shell'\n[shell]\nselected = 'agy'\n[shells.agy]\nkind = 'agy'\ndesktop = 'required'\nmodel = 'gemini-4-neon-low' # fast\nauto_approve = true\n";
+        fs::write(&path, source).unwrap();
+        save_shell_model(&path, "agy", "gemini-4-carbon-low").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# keep header"));
+        assert!(text.contains("# fast"));
+        assert!(text.contains("auto_approve = true"));
+        let parsed = AppConfig::from_file(&path).unwrap();
+        assert_eq!(
+            parsed.shells["agy"].model.as_deref(),
+            Some("gemini-4-carbon-low")
+        );
     }
 }

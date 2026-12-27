@@ -30,10 +30,17 @@ mod persistent;
 #[derive(Clone)]
 pub struct DaemonServer(Arc<Resident>);
 
+struct ShellModelState {
+    selected: Option<String>,
+    model: Option<String>,
+    models: Vec<(String, String)>,
+}
+
 struct Resident {
     host: LocalHost,
     root: PathBuf,
-    active_route: Option<String>,
+    active_route: std::sync::Mutex<Option<String>>,
+    shell_model: std::sync::Mutex<ShellModelState>,
     overlay: Arc<dyn Overlay>,
     ledger: Arc<JsonlLedger>,
     config: PathBuf,
@@ -199,27 +206,37 @@ impl DaemonServer {
         }
         app.validate().map_err(|_| io::ErrorKind::InvalidData)?;
         let root = default_config_dir().ok_or(io::ErrorKind::NotFound)?;
+        let (shell_selected, shell_current_model, shell_models) = if app.routing.prompt_target
+            == crate::config::PromptTarget::AgentShell
+            && let Some(selected) = app.shell.selected.as_deref()
+            && let Some(profile) = app.shells.get(selected)
+        {
+            let model = profile
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned);
+            let choices = if profile.kind == crate::connect::descriptor::ShellKind::Agy {
+                crate::config::shell::agy_model_choices(model.as_deref())
+            } else {
+                Vec::new()
+            };
+            (Some(selected.to_owned()), model, choices)
+        } else {
+            (None, None, Vec::new())
+        };
         let active_route = match RoutePlan::resolve(app, &Catalog::builtin())
             .map_err(io::Error::other)?
             .brain
         {
             BrainPlan::Disabled => {
-                if app.routing.prompt_target == crate::config::PromptTarget::AgentShell {
-                    app.shell.selected.as_deref().map(|selected| {
-                        match app
-                            .shells
-                            .get(selected)
-                            .and_then(|profile| profile.model.as_deref())
-                            .map(str::trim)
-                            .filter(|model| !model.is_empty())
-                        {
-                            Some(model) => format!("{selected}/{model}"),
-                            None => selected.to_owned(),
-                        }
+                shell_selected
+                    .as_deref()
+                    .map(|selected| match shell_current_model.as_deref() {
+                        Some(model) => format!("{selected}/{model}"),
+                        None => selected.to_owned(),
                     })
-                } else {
-                    None
-                }
             }
             BrainPlan::Remote(route) => Some(match route.model {
                 Some(model) => format!("{}/{model}", route.provider_name),
@@ -248,7 +265,12 @@ impl DaemonServer {
             capture: crate::control::ControlConfig::from(app).capture,
             host: LocalHost::new(control).with_monitor(app.control.monitor_id.clone()),
             root,
-            active_route,
+            active_route: std::sync::Mutex::new(active_route),
+            shell_model: std::sync::Mutex::new(ShellModelState {
+                selected: shell_selected,
+                model: shell_current_model,
+                models: shell_models,
+            }),
             overlay,
             config,
             config_explicit: false,
@@ -510,7 +532,7 @@ impl DaemonServer {
             still_export,
             grant_owner,
             settings: self.0.settings.borrow().clone(),
-            active_route: self.0.active_route.clone(),
+            active_route: self.0.active_route.lock().unwrap().clone(),
             active_jobs: 0,
             permission_pending: false,
             instance: Some(self.instance().clone()),
@@ -549,8 +571,14 @@ impl DaemonServer {
                 tracing::error!(panic = e.is_panic(), "panel_refresh_aborted");
                 Default::default()
             });
+            let (shell_model, shell_models) = {
+                let state = self.0.shell_model.lock().unwrap();
+                (state.model.clone(), state.models.clone())
+            };
             self.publish_panel(Some(QuickPanel {
                 active_route: s.active_route,
+                shell_model,
+                shell_models,
                 session_state: Some(s.session.state),
                 review: s.session.supervision.as_ref().and_then(|s| s.review),
                 handoff_stop_failed: false,
@@ -926,6 +954,12 @@ impl DaemonServer {
             }
             SetMode(v) => patch.mode = Some(v),
             SetPacing(v) => patch.pacing = Some(v),
+            SetShellModel(model) => {
+                return self
+                    .update_shell_model(model)
+                    .await
+                    .unwrap_or_else(Into::into);
+            }
             SelectSkin(v) => patch.skin = Some(v),
             SetLocale(v) => patch.locale = Some(v),
             SetHudStyle(v) => patch.hud_style = Some(v),
@@ -942,6 +976,44 @@ impl DaemonServer {
         self.update_settings(patch, true, false)
             .await
             .unwrap_or_else(Into::into)
+    }
+
+    async fn update_shell_model(&self, model: String) -> Response {
+        let _claim = self.0.updates.lock().await;
+        let model = model.trim().to_owned();
+        if !crate::config::shell::valid_model_id(&model) {
+            return Err(Failure::Invalid("invalid_model"));
+        }
+        let selected = self
+            .0
+            .shell_model
+            .lock()
+            .unwrap()
+            .selected
+            .clone()
+            .ok_or(Failure::Invalid("shell_unavailable"))?;
+        let path = self.0.config.clone();
+        let save_profile = selected.clone();
+        let save_model = model.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::config::persist::save_shell_model(&path, &save_profile, &save_model)
+        })
+        .await
+        .map_err(|_| Failure::Invalid("config_save_aborted"))?
+        .map_err(Failure::from)?;
+        self.control()
+            .set_shell_model(selected.clone(), model.clone())
+            .await?;
+        {
+            let mut state = self.0.shell_model.lock().unwrap();
+            state.model = Some(model.clone());
+            if !state.models.iter().any(|(id, _)| id == &model) {
+                state.models.insert(0, (model.clone(), model.clone()));
+            }
+        }
+        *self.0.active_route.lock().unwrap() = Some(format!("{selected}/{model}"));
+        self.refresh_panel().await;
+        Ok(IpcResponse::Accepted)
     }
 
     async fn update_settings(
