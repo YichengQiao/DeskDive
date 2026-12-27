@@ -91,6 +91,8 @@ pub struct HostOperations {
     pub workflow_v1: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub desktop_post_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_step_v1: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +127,7 @@ impl HostCapabilities {
         }
         caps.operations.workflow_v1 &= caps.operations.act && surface.kind == SurfaceKind::Native;
         caps.operations.desktop_post_v1 &= caps.operations.act;
+        caps.operations.review_step_v1 &= caps.operations.workflow_v1;
         if surface.kind != SurfaceKind::Native {
             caps.text_entry &= surface.gestures.text;
             surface.gestures.text = caps.text_entry;

@@ -3005,9 +3005,10 @@ fn workflow_and_review_extensions_are_optional_on_the_original_wire() {
         host::{ExternalAction, HostOperations, ReviewId, SubmissionOutcome, SubmitReply},
     };
     let original: HostOperations = serde_json::from_value(json!({"act":true})).unwrap();
-    assert!(!original.workflow_v1 && !original.desktop_post_v1);
+    assert!(!original.workflow_v1 && !original.desktop_post_v1 && !original.review_step_v1);
     let data = serde_json::to_value(original).unwrap();
     assert!(data.get("workflow_v1").is_none() && data.get("desktop_post_v1").is_none());
+    assert!(data.get("review_step_v1").is_none());
     let reply = SubmitReply {
         outcome: SubmissionOutcome::Reviewing(ReviewId(3)),
         observation: None,

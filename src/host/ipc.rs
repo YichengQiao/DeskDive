@@ -347,6 +347,7 @@ impl ExternalHost for IpcHost {
                     "daemon instance changed".into(),
                 ));
             }
+            let mut review_step_v1 = false;
             if let Some((client, workflow, post)) = request.required_extensions() {
                 let cached = self.submit_peer.lock().unwrap().extensions;
                 let operations = if let Some((_, ops)) = cached.filter(|(id, _)| *id == client) {
@@ -356,6 +357,7 @@ impl ExternalHost for IpcHost {
                         .ipc_request(IpcRequest::External(ExternalIpcRequest {
                             nonce,
                             request: ExternalRequest::Capabilities { client },
+                            review_step_v1: false,
                         }))
                         .await?
                     else {
@@ -368,8 +370,13 @@ impl ExternalHost for IpcHost {
                             "Client registration changed".into(),
                         ));
                     }
+                    let mut peer = self.submit_peer.lock().unwrap();
+                    if peer.nonce == Some(nonce) {
+                        peer.extensions = Some((client, caps.operations));
+                    }
                     caps.operations
                 };
+                review_step_v1 = workflow && operations.review_step_v1;
                 if (workflow && !operations.workflow_v1) || (post && !operations.desktop_post_v1) {
                     return Err(HostError::Unavailable(
                         "Requested desktop operation unavailable".into(),
@@ -399,6 +406,14 @@ impl ExternalHost for IpcHost {
                     _ => {}
                 }
             }
+            if let ExternalRequest::GetResult { client, .. } = &request {
+                review_step_v1 = self
+                    .submit_peer
+                    .lock()
+                    .unwrap()
+                    .extensions
+                    .is_some_and(|(id, ops)| id == *client && ops.review_step_v1);
+            }
             let semantic = matches!(
                 request,
                 ExternalRequest::Observe {
@@ -407,7 +422,11 @@ impl ExternalHost for IpcHost {
                 }
             );
             let response = self
-                .ipc_request(IpcRequest::External(ExternalIpcRequest { nonce, request }))
+                .ipc_request(IpcRequest::External(ExternalIpcRequest {
+                    nonce,
+                    request,
+                    review_step_v1,
+                }))
                 .await;
             match response {
                 Ok(IpcResponse::External(mut reply))

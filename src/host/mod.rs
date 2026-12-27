@@ -251,6 +251,40 @@ pub struct SubmitReply {
 pub struct ReviewProgress {
     pub completed_steps: usize,
     pub planned_steps: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<WorkflowReviewStep>,
+}
+
+/// A reference to the caller's own workflow and source, never a HUD payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowReviewStep {
+    pub action: WorkflowVerb,
+    pub reason: WorkflowReviewReason,
+    pub source_observation_id: u64,
+    pub deadline_unix_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowVerb {
+    Move,
+    Click,
+    TypeText,
+    PressKey,
+    Scroll,
+    Wait,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowReviewReason {
+    StepConfirm,
+    EntryCheck,
+    RoutineEdit,
+    HighImpact,
+    RiskAdvice,
+    Policy,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -329,6 +329,16 @@ impl SafetyAdmission {
             gate::risk_band(update)
         };
         if mandatory_review || gate::needs_builtin_review(work.review_policy, band) {
+            use crate::host::WorkflowReviewReason as Reason;
+            work.review_reason = Some(if mode == ExecutionMode::StepConfirm {
+                Reason::StepConfirm
+            } else if mandatory_review {
+                Reason::EntryCheck
+            } else if band == Some(RiskBand::HighImpact) {
+                Reason::HighImpact
+            } else {
+                Reason::RoutineEdit
+            });
             work.decider_calls_saved += 1;
             return Ok(AdmissionDecision::Review {
                 review_id: self.review_id,
@@ -388,6 +398,7 @@ impl SafetyAdmission {
             }
             Err(error) => return Err(error.into()),
         }
+        work.review_reason = Some(crate::host::WorkflowReviewReason::RiskAdvice);
         Ok(AdmissionDecision::Review {
             review_id: self.review_id,
         })

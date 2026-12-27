@@ -104,6 +104,24 @@ Standard execution applies the active review policy. Guide refuses workflows. Dr
 
 When `desktop_act` returns `status: "reviewing"`, keep the original workflow and its `request_id`. If the receipt includes `review_progress`, use `completed_steps` as the zero-based index of the step awaiting confirmation. `planned_steps` counts all unfinished steps, including that step. For example, counts of 1 and 2 mean the second of three steps needs local confirmation. Review discards the images and cancels subsequent steps. Confirming step two does not execute step three.
 
+A pending workflow can also include `review_step`. For example, a single Return under Standard review can produce the following fields.
+
+```json
+{
+  "review_progress": {"completed_steps": 1, "planned_steps": 2},
+  "review_step": {
+    "action": "press_key",
+    "reason": "routine_edit",
+    "source_observation_id": 7,
+    "deadline_unix_ms": 1798335047922
+  }
+}
+```
+
+Match `source_observation_id` to the original observation to identify the pinned window. The action is the workflow verb. The receipt omits text, key chords, window names and images. The reason records one trigger among `routine_edit`, `high_impact`, `step_confirm`, `entry_check`, `risk_advice` and `policy`. Other restrictions may also apply. Approval remains local.
+
+The deadline is an estimate in Unix milliseconds computed once when the owner arms the review. Polling returns the same value. The owner enforces its monotonic deadline, and the review may end earlier. For IPC v2, only send `review_step_v1: true` on the external workflow request and result lookups after the registered host advertises it in `operations`. The optional IPC field is `review_progress.step`. MCP exposes it as `review_step` alongside unchanged counts. If either peer lacks support, use the original workflow and the counts.
+
 Call `session_status` with `{}` for the session state or with `{"get_result":"42","wait_ms":500}` to poll the example workflow by its original request ID. A pending receipt with `timed_out: true` means the poll expired. The workflow deadline is unchanged.
 
 During review, `desktop_observe` and `overlay_annotate` (even with `shapes: []`) can return a JSON-RPC error with code `-32001` and `error.data.state` set to `"reviewing"`. Check the top-level `error` field before reading `result`. Keep the connection open and poll for the outcome to avoid repeating completed actions.

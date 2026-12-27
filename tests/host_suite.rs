@@ -256,6 +256,7 @@ async fn host_capabilities_negotiate_effective_operations_per_registered_client(
                 .client
                 .request(IpcRequest::External(deskdive::daemon::ExternalIpcRequest {
                     nonce: uuid::Uuid::nil(),
+                    review_step_v1: false,
                     request: ExternalRequest::GetResult {
                         client: caps.client_scope,
                         request_id: RequestId(1),
@@ -2412,6 +2413,82 @@ async fn missing_requested_image_preserves_the_applied_receipt_without_replay() 
 }
 
 #[tokio::test]
+async fn workflow_review_step_requires_both_ipc_peers_and_never_changes_the_cached_receipt() {
+    use deskdive::{
+        control::Workflow,
+        daemon::ExternalIpcRequest,
+        host::{WorkflowReviewReason, WorkflowVerb},
+    };
+    let f = Fixture::start(true, ExecutionMode::Standard).await;
+    let external = f.host.external().unwrap();
+    let caps = register(external).await;
+    assert!(caps.operations.review_step_v1);
+    let client = caps.client_scope;
+    let (_, view) = observe_view(external, client).await;
+    let request_id = RequestId(1);
+    let action = ActRequest {
+        observation: view.source,
+        coordinates: Default::default(),
+        action: ExternalAction::Workflow(Box::new(Workflow {
+            steps: vec![
+                ActionBlockStep::PressKey {
+                    chord: vec!["Ctrl".into(), "Enter".into()],
+                },
+                ActionBlockStep::TypeText {
+                    text: "private tail".into(),
+                },
+            ],
+            checkpoints: vec![],
+        })),
+        options: SubmitOptions::default(),
+    };
+    let first = external
+        .request(ExternalRequest::Act {
+            client,
+            request_id,
+            action,
+        })
+        .await
+        .unwrap();
+    let ExternalReply::Result(RequestState::Submitted(reply)) = &first else {
+        panic!("{first:?}")
+    };
+    let step = reply.review_progress.unwrap().step.unwrap();
+    assert_eq!(step.action, WorkflowVerb::PressKey);
+    assert_eq!(step.reason, WorkflowReviewReason::HighImpact);
+    assert_eq!(step.source_observation_id, view.source.observation_id.get());
+    let lookup = ExternalRequest::GetResult { client, request_id };
+    let legacy = ExternalIpcRequest {
+        nonce: f.server.instance().nonce,
+        request: lookup.clone(),
+        review_step_v1: false,
+    };
+    assert!(
+        serde_json::to_value(&legacy)
+            .unwrap()
+            .get("review_step_v1")
+            .is_none()
+    );
+    let response = f
+        .client
+        .request(IpcRequest::External(legacy))
+        .await
+        .unwrap();
+    let IpcResponse::External(ExternalReply::Result(RequestState::Submitted(old))) = response
+    else {
+        panic!("{response:?}")
+    };
+    assert_eq!(
+        serde_json::to_value(old.review_progress).unwrap(),
+        serde_json::json!({"completed_steps":0,"planned_steps":2})
+    );
+    assert_eq!(old.outcome, reply.outcome);
+    assert_eq!(external.request(lookup).await.unwrap(), first);
+    assert!(f.io.applied.lock().unwrap().is_empty());
+    f.close().await;
+}
+
+#[tokio::test]
 async fn correlated_block_keeps_review_progress_until_confirmation_or_pause() {
     for remote in [false, true] {
         for approve in [false, true] {
@@ -2463,7 +2540,8 @@ async fn correlated_block_keeps_review_progress_until_confirmation_or_pause() {
                 reply.review_progress,
                 Some(deskdive::host::ReviewProgress {
                     completed_steps: 1,
-                    planned_steps: 2
+                    planned_steps: 2,
+                    step: None,
                 })
             );
             assert!(reply.observation.is_none());

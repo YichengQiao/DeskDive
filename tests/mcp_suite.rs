@@ -5553,6 +5553,19 @@ async fn workflow_review_keeps_the_standalone_pipe_responsive() {
         review["review_progress"],
         json!({"completed_steps":1,"planned_steps":2})
     );
+    let step = &review["review_step"];
+    assert_eq!(step["action"], "press_key", "{review}");
+    assert_eq!(step["reason"], "routine_edit");
+    let source: Value =
+        serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        step["source_observation_id"],
+        source["envelope"]["observation_id"]
+    );
+    assert!(step["deadline_unix_ms"].is_u64());
+    assert_eq!(step.as_object().unwrap().len(), 4);
+    assert!(!review.to_string().contains("Line "));
+    assert!(!review.to_string().contains("Return"));
     assert_blocked(&replies[2], "reviewing");
     assert_blocked(&replies[3], "reviewing");
     let status = &replies[4]["result"]["structuredContent"];
@@ -5603,6 +5616,18 @@ async fn workflow_review_discards_checkpoint_and_tail_and_settles_once() {
             review["review_progress"],
             json!({"completed_steps":completed-1,"planned_steps":4-completed})
         );
+        let step = &review["review_step"];
+        let expected = if mode == ExecutionMode::StepConfirm {
+            ("wait", "step_confirm")
+        } else {
+            ("press_key", "routine_edit")
+        };
+        assert_eq!(step["action"], expected.0);
+        assert_eq!(step["reason"], expected.1);
+        let poll = call(4, "session_status", json!({"get_result":"1", "wait_ms":50}));
+        let pending = dispatcher.dispatch(poll).await.unwrap();
+        assert_eq!(pending["result"]["structuredContent"]["timed_out"], true);
+        assert_eq!(pending["result"]["structuredContent"]["review_step"], *step);
         let lookup = call(3, "session_status", json!({"get_result":"1"}));
         assert_eq!(
             dispatcher.dispatch(lookup.clone()).await.unwrap()["result"],
@@ -5614,6 +5639,11 @@ async fn workflow_review_discards_checkpoint_and_tail_and_settles_once() {
         let done = dispatcher.dispatch(lookup.clone()).await.unwrap();
         assert_eq!(done["result"]["isError"], true, "{done}");
         let outcome = &done["result"]["structuredContent"]["outcome"];
+        assert!(
+            done["result"]["structuredContent"]
+                .get("review_step")
+                .is_none()
+        );
         assert_eq!(outcome["completed_steps"], completed);
         assert_eq!(outcome["planned_steps"], 3 - completed);
         assert_eq!(dispatcher.dispatch(lookup).await.unwrap(), done);
@@ -5779,6 +5809,17 @@ async fn workflow_deadline_includes_review_and_cancellation_preserves_the_wait_p
         io.last_review().deadline,
         accepted + Duration::from_secs(12)
     );
+    let step = &review["result"]["structuredContent"]["review_step"];
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let remaining = step["deadline_unix_ms"]
+        .as_u64()
+        .unwrap()
+        .saturating_sub(now);
+    // The 1s wait consumed part of the 12s workflow cap, despite the 60s review setting.
+    assert!((10_000..=11_000).contains(&remaining), "{remaining}");
     tokio::time::advance(Duration::from_secs(12)).await;
     let lookup = call(3, "session_status", json!({"get_result":"1"}));
     let done = dispatcher.dispatch(lookup.clone()).await.unwrap();

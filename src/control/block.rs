@@ -172,6 +172,7 @@ impl WorkflowScope {
 pub(super) struct BlockRun {
     pub proposal_id: u64,
     pub workflow: Option<Arc<WorkflowScope>>,
+    pub review_reason: Option<crate::host::WorkflowReviewReason>,
     dry_run: bool,
     checkpoints: Vec<u8>,
     ordinal: u8,
@@ -220,6 +221,7 @@ impl BlockRun {
             Self {
                 proposal_id,
                 workflow: None,
+                review_reason: None,
                 dry_run,
                 checkpoints: Vec::new(),
                 ordinal: 0,
@@ -250,10 +252,50 @@ impl BlockRun {
         self.ordinal
     }
 
+    // Project the armed monotonic deadline once. Cached reads must never
+    // restart a timer or copy text, chords, window titles or overlay details.
+    pub fn review_step(
+        &self,
+        update: &super::Update,
+        deadline: tokio::time::Instant,
+    ) -> Option<crate::host::WorkflowReviewStep> {
+        use super::{Action, Update};
+        use crate::host::{WorkflowReviewReason, WorkflowReviewStep, WorkflowVerb};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        self.workflow.as_ref()?;
+        let Update::Ready(action) = update else {
+            return None;
+        };
+        let action = match action {
+            Action::Move { .. } => WorkflowVerb::Move,
+            Action::Click { .. } => WorkflowVerb::Click,
+            Action::Text(_) => WorkflowVerb::TypeText,
+            Action::Key { .. } => WorkflowVerb::PressKey,
+            Action::Scroll { .. } => WorkflowVerb::Scroll,
+            Action::Wait(_) => WorkflowVerb::Wait,
+            _ => return None,
+        };
+        let expires = SystemTime::now()
+            .checked_add(deadline.saturating_duration_since(tokio::time::Instant::now()))?;
+        Some(WorkflowReviewStep {
+            action,
+            reason: self.review_reason.unwrap_or(WorkflowReviewReason::Policy),
+            source_observation_id: self.observation_id?,
+            deadline_unix_ms: expires
+                .duration_since(UNIX_EPOCH)
+                .ok()?
+                .as_millis()
+                .try_into()
+                .ok()?,
+        })
+    }
+
     pub fn progress(&self) -> crate::host::ReviewProgress {
         crate::host::ReviewProgress {
             completed_steps: self.completed,
             planned_steps: self.total - self.completed,
+            step: None,
         }
     }
 

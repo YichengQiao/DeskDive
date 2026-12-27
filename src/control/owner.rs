@@ -990,6 +990,9 @@ impl Owner {
                             Completion::Admitted(_, _, Ok(AdmissionDecision::Review { .. }))
                                 if self.overlay.supports_confirmation() =>
                             {
+                                if let Some(run) = &mut self.block {
+                                    run.review_reason = work.review_reason;
+                                }
                                 self.status.observation_id
                             }
                             Completion::Proposed(..) | Completion::Rechecked(..) => {
@@ -1978,6 +1981,7 @@ impl Owner {
             pacing: self.config.pacing,
             post_action: PostAction::Automatic,
             entry: None,
+            review_reason: None,
             verify: self.models.verify.clone(),
             motor: self.models.motor.clone(),
             decider: self.models.decider.clone(),

@@ -55,6 +55,7 @@ pub(super) struct Work {
     pub pacing: ActionPacing,
     pub post_action: PostAction,
     pub entry: Option<TextEntryEvidence>,
+    pub review_reason: Option<crate::host::WorkflowReviewReason>,
     pub desktop: Arc<dyn DesktopBackend>,
     pub verify: Arc<dyn Verify>,
     pub motor: Arc<dyn Motor>,

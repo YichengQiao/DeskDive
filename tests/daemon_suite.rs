@@ -1359,6 +1359,7 @@ async fn ipc_v2_review_is_optional_on_status_and_registration_and_absent_from_se
     let IpcResponse::External(ExternalReply::Registered(mut caps)) = server
         .request(IpcRequest::External(ExternalIpcRequest {
             nonce: server.instance().nonce,
+            review_step_v1: false,
             request: ExternalRequest::RegisterClient,
         }))
         .await
@@ -2666,7 +2667,11 @@ mod v05_ipc {
 
         async fn request(&self, nonce: uuid::Uuid, request: ExternalRequest) -> IpcResponse {
             self.ipc
-                .request(IpcRequest::External(ExternalIpcRequest { nonce, request }))
+                .request(IpcRequest::External(ExternalIpcRequest {
+                    nonce,
+                    request,
+                    review_step_v1: false,
+                }))
                 .await
                 .unwrap()
         }
@@ -3324,6 +3329,7 @@ async fn legacy_daemon_rejects_semantic_only_without_any_image_fallback() {
                 IpcRequest::StatusCurrent,
                 IpcRequest::External(ExternalIpcRequest {
                     nonce,
+                    review_step_v1: false,
                     request: ExternalRequest::RegisterClient
                 }),
             ]

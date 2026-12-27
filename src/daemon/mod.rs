@@ -25,6 +25,9 @@ pub use watch::{WatchState, WatchStatus};
 pub struct ExternalIpcRequest {
     pub nonce: uuid::Uuid,
     pub request: crate::host::ExternalRequest,
+    /// Older v2 readers reject unknown fields in both requests and receipts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_step_v1: bool,
 }
 
 impl ExternalIpcRequest {

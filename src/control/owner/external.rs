@@ -206,6 +206,7 @@ impl Remote {
                     && workflow_capable(&caps)
                     && config.execution_mode != ExecutionMode::Guide,
                 desktop_post_v1: act,
+                review_step_v1: true,
                 release: act,
                 get_result: true,
                 external_turn: true,
@@ -1266,11 +1267,13 @@ impl Owner {
             }
             (Some(code), _) => RequestState::Refused(code),
             (_, Ok(msg)) => RequestState::Submitted(Box::new(SubmitReply {
-                review_progress: self
-                    .block
-                    .as_ref()
-                    .filter(|_| reviewing)
-                    .map(block::BlockRun::progress),
+                review_progress: self.block.as_ref().filter(|_| reviewing).map(|run| {
+                    let mut progress = run.progress();
+                    if !discard_images && let Some(pending) = &self.pending {
+                        progress.step = run.review_step(&pending.update, pending.prompt.deadline);
+                    }
+                    progress
+                }),
                 outcome: SubmissionOutcome::from_result(
                     msg,
                     self.status.review_id,

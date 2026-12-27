@@ -668,6 +668,15 @@ impl DaemonServer {
             External(wire) => {
                 wire.validate(self.instance())?;
                 let mut reply = self.0.host.request(wire.request).await?;
+                if !wire.review_step_v1 {
+                    use crate::host::{ExternalReply, RequestState};
+                    if let ExternalReply::Result(RequestState::Submitted(reply))
+                    | ExternalReply::Workflow { reply, .. } = &mut reply
+                        && let Some(progress) = &mut reply.review_progress
+                    {
+                        progress.step = None;
+                    }
+                }
                 if let crate::host::ExternalReply::Status(status) = &mut reply {
                     status.recording = self
                         .0
@@ -1213,6 +1222,7 @@ mod tests {
         let request_id = RequestId(1);
         let begin = ExternalRequest::BeginTurn { client, request_id };
         let stale = IpcRequest::External(ExternalIpcRequest {
+            review_step_v1: false,
             nonce: Uuid::new_v4(),
             request: begin.clone(),
         });

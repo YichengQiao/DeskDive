@@ -2340,7 +2340,10 @@ fn unavailable_result(request_id: RequestId) -> Outbound {
 
 fn reviewing(ReviewId(id): ReviewId, progress: Option<crate::host::ReviewProgress>) -> Value {
     let mut data = json!({"status":"reviewing","review_id":id,"reason":"Awaiting confirmation on the desktop"});
-    if let Some(progress) = progress {
+    if let Some(mut progress) = progress {
+        if let Some(step) = progress.step.take() {
+            data["review_step"] = json!(step);
+        }
         data["review_progress"] = json!(progress);
     }
     data
