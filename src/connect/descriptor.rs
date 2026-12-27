@@ -43,7 +43,7 @@ pub(crate) static HOST_DESCRIPTORS: &[HostDescriptor] = &[
         host: HostKind::OpenCode,
         format: HostFormat::OpenCodeJson,
         relative_path: ".config/opencode/opencode.json",
-        dir_env: None,
+        dir_env: Some("XDG_CONFIG_HOME"),
     },
     HostDescriptor {
         host: HostKind::Cursor,
@@ -143,7 +143,11 @@ fn every_cli_host_has_one_descriptor_with_its_original_format_and_path() {
         let expected = match host {
             HostKind::ClaudeCode => (StandardJson, ".claude.json", Some("CLAUDE_CONFIG_DIR")),
             HostKind::Codex => (CodexToml, ".codex/config.toml", Some("CODEX_HOME")),
-            HostKind::OpenCode => (OpenCodeJson, ".config/opencode/opencode.json", None),
+            HostKind::OpenCode => (
+                OpenCodeJson,
+                ".config/opencode/opencode.json",
+                Some("XDG_CONFIG_HOME"),
+            ),
             HostKind::Cursor => (StandardJson, ".cursor/mcp.json", None),
             HostKind::Antigravity => (StandardJson, ".gemini/config/mcp_config.json", None),
             HostKind::GeminiCli => (

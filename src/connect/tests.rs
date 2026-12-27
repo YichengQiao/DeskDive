@@ -286,7 +286,7 @@ fn copilot_config_path(
 }
 
 #[test]
-fn claude_and_codex_path_precedence_and_defaults() {
+fn claude_codex_and_opencode_path_precedence_and_defaults() {
     use std::ffi::OsStr;
 
     let home = env::temp_dir().join("h");
@@ -295,6 +295,11 @@ fn claude_and_codex_path_precedence_and_defaults() {
     for (host, default, file) in [
         (HostKind::ClaudeCode, ".claude.json", ".claude.json"),
         (HostKind::Codex, ".codex/config.toml", "config.toml"),
+        (
+            HostKind::OpenCode,
+            ".config/opencode/opencode.json",
+            "opencode/opencode.json",
+        ),
     ] {
         let path = |dir| host_config_path(host, None, dir, Some(&home));
         for unset in [None, Some(OsStr::new(""))] {
