@@ -194,7 +194,7 @@ denied_apps = ["cmd.exe", "powershell.exe", "pwsh.exe", "WindowsTerminal.exe", "
 excluded_apps = ["cmd.exe", "powershell.exe", "pwsh.exe", "WindowsTerminal.exe", "KeePassXC.exe"]
 ```
 
-`denied_apps` alone leaves pixels visible. `excluded_apps` can block the entire observation before cropping, including a crop over a different app. Hide excluded windows before retrying. Substitute [Bundle IDs or X11 classes](#policy-rules-in-toml-v1) on other systems. A password manager's browser extension may share the browser's identity.
+`denied_apps` alone leaves pixels visible. `excluded_apps` can block the entire observation before cropping, including a crop over a different app. Hide excluded windows before retrying. Substitute [Bundle IDs or X11 classes](#policy-rules-in-toml-v1) on other systems. A password manager's browser extension may share the browser's identity. See [Windows screenshot privacy](./windows.md#what-can-appear-in-a-screenshot) for desktop and taskbar considerations.
 
 ### D. Manual credential handoff
 

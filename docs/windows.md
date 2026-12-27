@@ -45,6 +45,14 @@ Use [recipe F](./configuration.md#f-windows-appcontainer-and-uac) to distinguish
 
 UAC can switch to a secure desktop that DeskDive cannot observe. Handle that prompt yourself. [Review settings](./cli-and-tui.md#choosing-review-at-owner-startup) cannot grant Windows privileges. Releasing held input never waits for an integrity check.
 
+## What can appear in a screenshot?
+
+`[policy] allowed_apps` limits action targets. Other apps can still appear in a screenshot. DeskDive has no observation allowlist. To withhold a screenshot when a particular app is present, use [`[privacy] excluded_apps`](./configuration.md#c-shell-and-password-manager). For an executable, include the extension. For example, `explorer` does not match `explorer.exe` in this list.
+
+On Windows, `explorer.exe` can own the desktop and taskbar as well as File Explorer windows. Excluding it can block the entire capture even when no folder is open. Requesting a crop away from the taskbar won't help because DeskDive checks the full capture source before cropping.
+
+If you leave the shell visible, the taskbar can show other apps' icons and notification badges, and the desktop can show filenames. Check what is visible on the selected display before sharing it.
+
 ## Capture exclusion and Hide fallback
 
 - DeskDive uses Windows Graphics Capture (WGC) for supported single displays. If D3D11 does not support the requested output size, DeskDive resizes the same frame on the CPU. Multi-display captures, basic virtual adapters and systems without WGC use GDI. DeskDive rejects the frame if it cannot verify HUD exclusion.
