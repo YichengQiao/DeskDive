@@ -98,6 +98,7 @@ impl ShellDriver for Driver {
                 profile.kind,
                 descriptor.attachment_timing,
                 profile.auto_approve,
+                profile.model.clone(),
                 run,
                 &spec.cwd,
             )?),

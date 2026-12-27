@@ -203,7 +203,24 @@ impl DaemonServer {
             .map_err(io::Error::other)?
             .brain
         {
-            BrainPlan::Disabled => None,
+            BrainPlan::Disabled => {
+                if app.routing.prompt_target == crate::config::PromptTarget::AgentShell {
+                    app.shell.selected.as_deref().map(|selected| {
+                        match app
+                            .shells
+                            .get(selected)
+                            .and_then(|profile| profile.model.as_deref())
+                            .map(str::trim)
+                            .filter(|model| !model.is_empty())
+                        {
+                            Some(model) => format!("{selected}/{model}"),
+                            None => selected.to_owned(),
+                        }
+                    })
+                } else {
+                    None
+                }
+            }
             BrainPlan::Remote(route) => Some(match route.model {
                 Some(model) => format!("{}/{model}", route.provider_name),
                 None => route.provider_name,

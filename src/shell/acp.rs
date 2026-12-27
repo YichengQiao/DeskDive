@@ -12,6 +12,8 @@ use std::path::Path;
 pub(super) struct Acp {
     kind: ShellKind,
     auto_approve: bool,
+    model: Option<String>,
+    configuring: bool,
     phase: ShellPhase,
     setup: Value,
     prompt: String,
@@ -28,6 +30,7 @@ impl Acp {
         kind: ShellKind,
         timing: AttachmentTiming,
         auto_approve: bool,
+        model: Option<String>,
         run: &ShellRun,
         cwd: &Path,
     ) -> Result<Self, ShellError> {
@@ -40,6 +43,8 @@ impl Acp {
         Ok(Self {
             kind,
             auto_approve,
+            model: model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()),
+            configuring: false,
             phase: ShellPhase::Starting,
             setup: json!({"cwd":cwd,"mcpServers":servers}),
             prompt: run.prompt.clone(),
@@ -103,7 +108,21 @@ impl Acp {
     // A load reply can share a read with trailing history. Keep consuming
     // setup records until stdout is drained, without a timer or replay guess.
     pub(super) fn prompt_when_ready(&mut self, drained: bool, emit: &mut dyn FnMut(ShellEffect)) {
-        if self.opened && !self.waiting && (self.phase != ShellPhase::Loading || drained) {
+        if self.opened
+            && !self.waiting
+            && !self.configuring
+            && (self.phase != ShellPhase::Loading || drained)
+        {
+            if let Some(model) = self.model.take() {
+                self.configuring = true;
+                emit(line(json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/set_model",
+                    "params": {"sessionId": self.session, "modelId": model}
+                })));
+                return;
+            }
             self.opened = false;
             let prompt = std::mem::take(&mut self.prompt);
             self.request(
@@ -196,6 +215,18 @@ impl Acp {
             return Ok(());
         }
         if self.cancelling {
+            return Ok(());
+        }
+        if self.configuring && frame["id"] == 4 {
+            if let Some(error) = frame.get("error") {
+                if error["code"].as_i64() != Some(-32601) {
+                    return Err(rpc_failure(self.kind, self.phase, error).into());
+                }
+            } else if frame.get("result").is_none() {
+                return Err(ShellProtocolError.into());
+            }
+            self.configuring = false;
+            self.prompt_when_ready(true, emit);
             return Ok(());
         }
         let expected = match self.phase {

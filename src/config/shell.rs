@@ -63,6 +63,8 @@ pub struct ShellProfile {
     pub(crate) executable: Option<PathBuf>,
     pub(crate) argv: Option<Vec<String>>,
     pub(crate) input: Option<TextInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) auto_approve: bool,
 }
@@ -83,6 +85,13 @@ impl ShellProfile {
 
     pub(crate) fn descriptor(&self) -> Result<ShellDescriptor, &'static str> {
         let mut descriptor = *shell_descriptor(self.kind).ok_or("Unknown agent")?;
+        if let Some(model) = &self.model
+            && (model.trim().is_empty()
+                || model.contains(char::is_control)
+                || super::looks_secret(model))
+        {
+            return Err("Invalid agent model identifier");
+        }
         if self.kind != ShellKind::Custom {
             if self.transport.is_some()
                 || self.executable.is_some()
@@ -213,15 +222,17 @@ mod tests {
             validate(&settings, &profiles, PromptTarget::AgentShell).is_ok()
         };
         assert!(check("kind='codex'\ndesktop='required'"));
-        assert!(check("kind='agy'\ndesktop='required'\nauto_approve=true"));
+        assert!(check(
+            "kind='agy'\ndesktop='required'\nmodel='gemini-4-neon-low'\nauto_approve=true"
+        ));
+        assert!(!check("kind='agy'\ndesktop='required'\nmodel='   '"));
         let default_profile: ShellProfile =
             toml::from_str("kind='agy'\ndesktop='required'").unwrap();
         assert!(!default_profile.auto_approve);
-        assert!(
-            !toml::to_string(&default_profile)
-                .unwrap()
-                .contains("auto_approve")
-        );
+        assert!(default_profile.model.is_none());
+        let encoded = toml::to_string(&default_profile).unwrap();
+        assert!(!encoded.contains("auto_approve"));
+        assert!(!encoded.contains("model"));
         assert!(check("kind='cline'\ndesktop='off'"));
         assert!(!check("kind='cline'\ndesktop='required'"));
         assert!(!check("kind='codex'\ndesktop='required'\nargv=['--trust']"));

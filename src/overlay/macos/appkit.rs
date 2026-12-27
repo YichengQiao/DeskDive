@@ -858,7 +858,7 @@ impl Windows {
             }
             self.pill.order(true);
             self.panel.order(true);
-            self.sync_hud_focus(was_panel_ordered);
+            self.sync_hud_focus(was_panel_ordered, f.panel_focus);
             self.publish();
         }
         Ok(())
@@ -875,7 +875,7 @@ impl Windows {
         }
     }
 
-    fn sync_hud_focus(&mut self, was_panel_ordered: bool) {
+    fn sync_hud_focus(&mut self, was_panel_ordered: bool, panel_focus: bool) {
         if self.editing {
             return;
         }
@@ -885,7 +885,7 @@ impl Windows {
             }
             return;
         }
-        if !was_panel_ordered && self.panel.ordered {
+        if panel_focus && !was_panel_ordered && self.panel.ordered {
             unsafe {
                 msg!(self.panel.window.0, c"makeKeyWindow", ());
             }

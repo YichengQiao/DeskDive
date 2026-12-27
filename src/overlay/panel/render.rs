@@ -674,6 +674,182 @@ fn position(
 }
 
 impl Popover {
+    /// Render a dedicated, auto-sizing frosted text reply window below the HUD pill.
+    pub(in crate::overlay) fn render_reply(
+        &mut self,
+        text: &str,
+        style: HudStyle,
+        anchor: Rect,
+        host: Rect,
+        scale: f32,
+        fonts: &mut FontSystem,
+    ) -> Result<PanelView, OverlayError> {
+        let s = if scale.is_finite() {
+            scale.clamp(0.5, 3.)
+        } else {
+            1.
+        };
+        let px = |v: f32| (v * s).round() as u32;
+        let pad_left = 18_f32;
+        let pad_top = 14_f32;
+        let pad_bottom = 14_f32;
+        let mut pad_right = 40_f32;
+        let max_card_w = (host.width as f32 / s - 24.).clamp(200., 440.);
+        let min_card_w = 180_f32.min(max_card_w);
+        let max_card_h = (host.height as f32 / s * 0.46).clamp(140., 420.);
+
+        let shape_reply = |fonts: &mut FontSystem, max_w: f32| {
+            let mut buffer = Buffer::new_empty(Metrics::new(14. * s, 21. * s));
+            buffer.set_size(Some((max_w * s).floor().max(1.)), None);
+            buffer.set_wrap(Wrap::WordOrGlyph);
+            buffer.set_text(
+                text,
+                &Attrs::new().weight(Weight::NORMAL),
+                Shaping::Advanced,
+                None,
+            );
+            buffer.shape_until_scroll(fonts, false);
+            let (width, height) = buffer.layout_runs().fold((0_f32, 0_f32), |(w, _), r| {
+                (w.max(r.line_w), r.line_top + r.line_height)
+            });
+            Label {
+                buffer,
+                width: width.ceil() / s,
+                height: height.ceil() / s,
+            }
+        };
+
+        let mut label = shape_reply(fonts, (max_card_w - pad_left - pad_right).max(100.));
+        let mut overflowing = pad_top + label.height + pad_bottom > max_card_h;
+        if overflowing {
+            pad_right = 44.;
+            label = shape_reply(fonts, (max_card_w - pad_left - pad_right).max(100.));
+            overflowing = pad_top + label.height + pad_bottom > max_card_h;
+        }
+        let card_w = if overflowing {
+            max_card_w
+        } else {
+            (pad_left + label.width + pad_right).clamp(min_card_w, max_card_w)
+        };
+        let content_h = label.height.max(21.);
+        let desired_h = (pad_top + content_h + pad_bottom).min(max_card_h);
+        let width = px(card_w).min(host.width);
+        let height = px(desired_h).min(host.height);
+        let bounds = position(style, anchor, host, width, height, height.min(px(120.)), s);
+        let pixels = Pixmap::new(width, bounds.height)
+            .ok_or_else(|| OverlayError::Backend(format!("reply card pixmap {bounds:?}")))?;
+        let radius_px = px(18.).min(width.min(bounds.height) / 2);
+        let mut view = PanelView {
+            pixels,
+            bounds,
+            radius_px,
+            hits: Vec::new(),
+            scroll: None,
+        };
+        face(&mut view.pixels, radius_px, s, 245);
+
+        let top_px = px(pad_top).min(bounds.height);
+        let bottom_px = bounds.height.saturating_sub(px(pad_bottom)).max(top_px);
+        let visible_px = bottom_px - top_px;
+        let content_px = px(content_h);
+        let max_scroll = content_px.saturating_sub(visible_px);
+        self.offset = self.offset.min(max_scroll);
+
+        let cache = self.cache.get_or_insert_with(SwashCache::new);
+        let text_w = width.saturating_sub(px(pad_left + pad_right)).max(1);
+        if visible_px > 0
+            && let Some(mut viewport) = Pixmap::new(text_w, visible_px)
+        {
+            let text_box = Rect {
+                x: 0,
+                y: -(self.offset as i32),
+                width: text_w,
+                height: content_px.max(visible_px),
+            };
+            draw_buffer(
+                (fonts, cache),
+                &mut viewport,
+                text_box,
+                INK,
+                &mut label.buffer,
+            );
+            view.pixels.draw_pixmap(
+                px(pad_left) as i32,
+                top_px as i32,
+                viewport.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+        }
+
+        // Top-right subtle close button (`×`).
+        let close_side = px(22.);
+        let close_rect = Rect {
+            x: (width as i32 - px(30.) as i32).max(0),
+            y: px(8.) as i32,
+            width: close_side,
+            height: close_side,
+        };
+        let hovered_close = self.hovered.as_ref() == Some(&PanelTarget::DismissReply);
+        if hovered_close && let Some(pill) = rounded(close_rect, close_side as f32 * 0.5) {
+            fill(&mut view.pixels, &pill, HOVER_BG);
+        }
+        let cx = close_rect.x as f32 + close_rect.width as f32 * 0.5;
+        let cy = close_rect.y as f32 + close_rect.height as f32 * 0.5;
+        let arm = 4.2 * s;
+        let close_ink = if hovered_close { INK } else { SECONDARY };
+        for (dx, dy) in [(arm, arm), (arm, -arm)] {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - dx, cy - dy);
+            pb.line_to(cx + dx, cy + dy);
+            if let Some(path) = pb.finish() {
+                stroke(&mut view.pixels, &path, close_ink, (1.6 * s).max(1.1));
+            }
+        }
+        view.hits.push((close_rect, PanelTarget::DismissReply));
+
+        if max_scroll > 0 && visible_px > 0 {
+            let track_top =
+                (close_rect.y + close_rect.height as i32 + px(4.) as i32).max(top_px as i32) as u32;
+            let track_h = bottom_px.saturating_sub(track_top);
+            if track_h > px(24.) {
+                let thumb_h = ((track_h as f32 * visible_px as f32 / content_px as f32).round()
+                    as u32)
+                    .max(px(24.))
+                    .min(track_h.saturating_sub(1));
+                let dy = ((track_h - thumb_h) as f32 * self.offset as f32 / max_scroll as f32)
+                    .round() as i32;
+                let track = Rect {
+                    x: width as i32 - px(22.) as i32,
+                    y: track_top as i32,
+                    width: px(22.),
+                    height: track_h,
+                };
+                let thumb = Rect {
+                    y: track.y + dy,
+                    height: thumb_h,
+                    ..track
+                };
+                let visual = Rect {
+                    x: width as i32 - px(13.) as i32,
+                    width: px(4.5),
+                    ..thumb
+                };
+                if let Some(path) = rounded(visual, 2.5 * s) {
+                    fill(&mut view.pixels, &path, SCROLL_THUMB);
+                }
+                view.scroll = Some(Scrollbar {
+                    track,
+                    thumb,
+                    max: max_scroll,
+                    step: px(36.),
+                });
+            }
+        }
+        Ok(view)
+    }
+
     pub(in crate::overlay) fn render(
         &mut self,
         model: &QuickPanel,

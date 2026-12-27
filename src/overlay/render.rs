@@ -1669,16 +1669,12 @@ impl Renderer {
                 && !layout.muted
                 && layout.notice.is_none()
                 && let Some(view) = foreground
-                && (view.reply.is_some() || view.notice != StatusReady)
+                && view.notice != StatusReady
             {
-                let detail = view
-                    .reply
-                    .as_ref()
-                    .map_or_else(|| c.text(view.notice), AssistantReply::preview);
                 self.wrapped(
                     &mut p,
                     status,
-                    detail,
+                    c.text(view.notice),
                     s * PILL_FONT_SCALE,
                     Weight::SEMIBOLD,
                     Align::Left,

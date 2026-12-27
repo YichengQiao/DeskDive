@@ -26,12 +26,15 @@ pub(in crate::overlay) struct Chrome {
     pub compact: bool,
     pub sharing: bool,
     visible: bool,
+    panel_allowed: bool,
     pub tray: TrayAvailability,
     pub open: bool,
     pub model: QuickPanel,
     pub view: Option<panel::PanelView>,
     pub panel_gen: u64,
     panel: panel::Popover,
+    last_reply: Option<AssistantReply>,
+    reply_dismissed: Option<AssistantReply>,
     hover_changed: bool,
     pub motion: Motion,
     helmet: Helmet,
@@ -97,6 +100,14 @@ impl Chrome {
     }
 
     pub(in crate::overlay) fn set_foreground(&mut self, view: Option<Foreground>) {
+        let next_reply = view.as_ref().and_then(|v| v.reply.clone());
+        if next_reply != self.last_reply {
+            self.reply_dismissed = None;
+            if next_reply.is_some() {
+                self.panel.reset_scroll();
+            }
+            self.last_reply = next_reply;
+        }
         if self.panel.foreground.is_some() && view.is_none() {
             self.panel.reset();
         }
@@ -108,8 +119,28 @@ impl Chrome {
         self.panel.foreground.as_ref()
     }
 
+    pub(in crate::overlay) fn active_reply(&self) -> Option<&AssistantReply> {
+        self.panel
+            .foreground
+            .as_ref()
+            .and_then(|v| v.reply.as_ref())
+            .filter(|reply| self.reply_dismissed.as_ref() != Some(*reply))
+    }
+
+    pub fn showing_reply(&self) -> bool {
+        !self.open && self.panel_allowed && self.active_reply().is_some()
+    }
+
+    pub fn dismiss_reply(&mut self) {
+        if let Some(reply) = self.panel.foreground.as_ref().and_then(|v| v.reply.clone()) {
+            self.reply_dismissed = Some(reply);
+            self.panel.reset_scroll();
+            self.invalidate();
+        }
+    }
+
     pub fn invalidate(&mut self) {
-        if self.view.is_some() || self.open {
+        if self.view.is_some() || self.open || self.active_reply().is_some() {
             self.panel_gen = self.panel_gen.wrapping_add(1);
         }
         self.view = None;
@@ -133,7 +164,7 @@ impl Chrome {
     }
 
     pub fn close(&mut self) {
-        if self.open || self.view.is_some() {
+        if self.open {
             self.invalidate();
             self.open = false;
             self.panel.reset();
@@ -146,6 +177,9 @@ impl Chrome {
             self.close();
             return;
         }
+        // Opening Settings replaces any passive reply bubble so closing
+        // Settings later does not unexpectedly re-pop an already-read reply.
+        self.dismiss_reply();
         self.open = true;
         if self.visible
             && self.skin.is_none()
@@ -157,6 +191,16 @@ impl Chrome {
     }
 
     pub fn panel_click(&mut self, x: i32, y: i32) -> Option<PanelAction> {
+        if !self.open {
+            let (changed, dismissed) = self.panel.click_reply(self.view.as_ref()?, x, y);
+            self.drag = None;
+            if dismissed {
+                self.dismiss_reply();
+            } else if changed {
+                self.invalidate();
+            }
+            return None;
+        }
         let (changed, action) = self.panel.click(self.view.as_ref()?, x, y);
         self.drag = None;
         if matches!(
@@ -288,9 +332,13 @@ impl Chrome {
         }
         self.compact = compact;
         self.visible = visible;
-        if !Self::allows_panel(state, presentation) {
+        self.panel_allowed = Self::allows_panel(state, presentation);
+        if !self.panel_allowed {
             self.cancel_drag();
             self.close();
+            if self.view.is_some() {
+                self.invalidate();
+            }
         }
         if !self.visible {
             self.motion = Motion::default();
@@ -400,7 +448,38 @@ impl Chrome {
         pill: &PillState,
         fonts: &mut cosmic_text::FontSystem,
     ) -> ResultOf<()> {
-        if !self.open || (self.view.is_some() && !self.hover_changed) {
+        if !self.open {
+            let reply = self
+                .panel_allowed
+                .then(|| self.active_reply().cloned())
+                .flatten();
+            let Some(reply) = reply else {
+                if self.view.is_some() {
+                    self.invalidate();
+                }
+                return Ok(());
+            };
+            if self.view.is_some() && !self.hover_changed {
+                return Ok(());
+            }
+            self.hover_changed = false;
+            let anchor = if self.compact {
+                companion::CompanionGeometry::docked(layout.host, options.anchor, layout.scale, 0.)
+                    .sprite_bounds
+            } else {
+                layout.bounds
+            };
+            self.view = Some(self.panel.render_reply(
+                reply.text(),
+                self.resolved_style(options.style),
+                anchor,
+                layout.host,
+                layout.scale,
+                fonts,
+            )?);
+            return Ok(());
+        }
+        if self.view.is_some() && !self.hover_changed {
             return Ok(());
         }
         self.hover_changed = false;

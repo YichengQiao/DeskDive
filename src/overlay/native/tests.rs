@@ -4428,3 +4428,86 @@ fn focused_escape_closes_panel_then_collapses_hud_without_affecting_edit_or_revi
     assert_eq!(hud.options.style, HudStyle::Pill);
     assert!(actions.next().now_or_never().is_none());
 }
+
+#[test]
+fn floating_reply_card_opens_automatically_survives_focus_loss_and_dismisses() {
+    use crate::control::CommandOutcome;
+    use crate::daemon::{IpcResponse, ShellStatus};
+    use crate::overlay::{AssistantReply, Foreground, panel::PanelTarget};
+
+    let mut hud = live_on(960, 600);
+    hud.chrome.tray = TrayAvailability::Available;
+    let (tx, _rx_target) = tokio::sync::mpsc::channel(4);
+    let make_fg = |phase: &str, text: Option<&str>| {
+        let status = ShellStatus {
+            selected: Some("agy".into()),
+            phase: phase.into(),
+            attachment: "retired".into(),
+            error: None,
+        };
+        let reply = text.and_then(|t| {
+            AssistantReply::from_response(&IpcResponse::Shell {
+                outcome: Some(CommandOutcome::Completed),
+                text: Some(t.into()),
+                error: None,
+            })
+        });
+        Foreground::new(&status, tx.clone(), reply)
+    };
+
+    let present_fg = |hud: &mut Hud<TestSurfaces>, pill: PillState, fg: Foreground| {
+        let ctx = HudContext {
+            foreground: Some(fg),
+            ..Default::default()
+        };
+        hud.request(Command::Present(scene(pill), Some(ctx)))
+            .unwrap();
+    };
+
+    // 1. New reply opens standalone floating reply card while chrome.open stays false.
+    present_fg(
+        &mut hud,
+        PillState::Listening,
+        make_fg("idle", Some("今天是星期六。")),
+    );
+    assert!(!hud.chrome.open);
+    assert!(hud.chrome.showing_reply());
+    assert!(hud.chrome.view.is_some());
+
+    // 2. FocusLost keeps the passive reply card visible.
+    hud.windows.inputs.push(UiInput::FocusLost);
+    hud.poll().unwrap();
+    assert!(hud.chrome.showing_reply());
+    assert!(hud.chrome.view.is_some());
+
+    // 3. Escape dismisses the reply card without hiding the HUD pill.
+    hud.windows.inputs.push(UiInput::Escape);
+    hud.poll().unwrap();
+    assert!(!hud.chrome.showing_reply());
+    assert!(hud.chrome.view.is_none());
+    assert_eq!(hud.options.style, HudStyle::Pill);
+
+    // 4. Next turn clears and re-shows even if the new answer text is identical.
+    present_fg(&mut hud, PillState::Running, make_fg("prompting", None));
+    assert!(!hud.chrome.showing_reply());
+    present_fg(
+        &mut hud,
+        PillState::Listening,
+        make_fg("idle", Some("今天是星期六。")),
+    );
+    assert!(hud.chrome.showing_reply());
+    let close = hud
+        .chrome
+        .view
+        .as_ref()
+        .unwrap()
+        .targets()
+        .find_map(|(r, t)| (*t == PanelTarget::DismissReply).then_some(r))
+        .unwrap();
+    hud.windows
+        .inputs
+        .push(UiInput::PanelClick(close.x + 2, close.y + 2));
+    hud.poll().unwrap();
+    assert!(!hud.chrome.showing_reply());
+    assert!(hud.chrome.view.is_none());
+}

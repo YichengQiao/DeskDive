@@ -115,6 +115,7 @@ pub enum PanelTarget {
     Destination,
     SelectTarget(PromptTarget),
     Assistant,
+    DismissReply,
     Mode,
     Pacing,
     Language,
@@ -187,6 +188,10 @@ pub(super) struct Popover {
 impl Popover {
     pub fn reset(&mut self) {
         self.picker = None;
+        self.reset_scroll();
+    }
+
+    pub fn reset_scroll(&mut self) {
         self.offset = 0;
         self.hovered = None;
         self.cancel_drag();
@@ -194,6 +199,29 @@ impl Popover {
 
     pub fn cancel_drag(&mut self) {
         self.dragging = None;
+    }
+
+    /// Click handler for the standalone floating reply card. Returns `(changed, dismissed)`.
+    pub fn click_reply(&mut self, view: &PanelView, x: i32, y: i32) -> (bool, bool) {
+        if let Some(bar) = view.scroll.filter(|b| b.track.contains(x, y)) {
+            let grab = if bar.thumb.contains(x, y) {
+                y - bar.thumb.y
+            } else {
+                bar.thumb.height as i32 / 2
+            };
+            self.dragging = Some((bar, grab));
+            return (self.drag(y, false), false);
+        }
+        let Some(target) = view.target_at(x, y) else {
+            return (false, false);
+        };
+        self.hovered = None;
+        self.dragging = None;
+        if *target == PanelTarget::DismissReply {
+            (true, true)
+        } else {
+            (false, false)
+        }
     }
 
     /// Return whether the view changed and, on commit, the single host command.
@@ -648,5 +676,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn floating_reply_card_scales_with_text_scrolls_on_overflow_and_dismisses() {
+        let mut fonts = font_system();
+        let mut popover = Popover::default();
+        let short = popover
+            .render_reply(
+                "今天是星期六。",
+                HudStyle::Pill,
+                PILL,
+                SCREEN,
+                1.,
+                &mut fonts,
+            )
+            .unwrap();
+        let medium = popover
+            .render_reply(
+                "已帮你查到 codex 路径：/opt/homebrew/bin/codex，目前可以直接在终端运行。",
+                HudStyle::Pill,
+                PILL,
+                SCREEN,
+                1.,
+                &mut fonts,
+            )
+            .unwrap();
+        let long_text = (1..=30)
+            .map(|i| format!("第 {i} 行回复内容，用于验证长文本自动增高并出现垂直滚动条。"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let long = popover
+            .render_reply(&long_text, HudStyle::Pill, PILL, SCREEN, 1., &mut fonts)
+            .unwrap();
+
+        assert!(short.bounds.width < medium.bounds.width);
+        assert!(short.bounds.height <= medium.bounds.height);
+        assert!(medium.bounds.height < long.bounds.height);
+        assert!(short.scroll.is_none());
+        assert!(long.scroll.is_some());
+        assert!(SCREEN.contains(long.bounds.x, long.bounds.y));
+        assert!(SCREEN.contains(
+            long.bounds.x + long.bounds.width as i32 - 1,
+            long.bounds.y + long.bounds.height as i32 - 1
+        ));
+
+        // Clicking the top-right close button dismisses the reply card.
+        let close = target(&short, PanelTarget::DismissReply);
+        assert_eq!(
+            popover.click_reply(&short, close.x + 2, close.y + 2),
+            (true, true)
+        );
+        // Clicking the body text does not dismiss.
+        assert_eq!(popover.click_reply(&short, 20, 20), (false, false));
     }
 }

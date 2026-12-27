@@ -61,7 +61,7 @@ fn writes(events: &[ShellEffect]) -> Vec<Value> {
 }
 
 fn acp_run(kind: ShellKind, timing: AttachmentTiming, resume: bool) -> Driver {
-    acp_run_configured(kind, timing, resume, false)
+    acp_run_configured(kind, timing, resume, false, None)
 }
 
 fn acp_run_configured(
@@ -69,13 +69,24 @@ fn acp_run_configured(
     timing: AttachmentTiming,
     resume: bool,
     auto_approve: bool,
+    model: Option<&str>,
 ) -> Driver {
     let cwd = std::env::current_dir().unwrap();
     let mut run = invocation(&cwd, timing != AttachmentTiming::None);
     if resume {
         run.resume = Some(ResumeHandle("session-X".into()));
     }
-    let mut driver = Driver::Acp(acp::Acp::new(kind, timing, auto_approve, &run, &cwd).unwrap());
+    let mut driver = Driver::Acp(
+        acp::Acp::new(
+            kind,
+            timing,
+            auto_approve,
+            model.map(str::to_owned),
+            &run,
+            &cwd,
+        )
+        .unwrap(),
+    );
     let init = writes(&tick(&mut driver, WireInput::Started).unwrap());
     assert_eq!(
         init[0],
@@ -201,7 +212,7 @@ fn permission_request_latches_and_preserves_exact_id_in_setup_prompt_and_cancel(
 
 #[test]
 fn permission_request_auto_approves_narrowest_allow_option_when_enabled() {
-    let mut driver = acp_run_configured(ShellKind::Agy, AttachmentTiming::None, false, true);
+    let mut driver = acp_run_configured(ShellKind::Agy, AttachmentTiming::None, false, true, None);
     feed(
         &mut driver,
         json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}),
@@ -251,7 +262,8 @@ fn permission_request_auto_approves_narrowest_allow_option_when_enabled() {
     assert!(end.iter().any(|e| matches!(e, ShellEffect::CloseStdin)));
 
     // Fail closed if the agent offers no allow option.
-    let mut no_allow = acp_run_configured(ShellKind::Agy, AttachmentTiming::None, false, true);
+    let mut no_allow =
+        acp_run_configured(ShellKind::Agy, AttachmentTiming::None, false, true, None);
     let refused = feed(
         &mut no_allow,
         json!({
@@ -269,6 +281,47 @@ fn permission_request_auto_approves_narrowest_allow_option_when_enabled() {
         refused[0],
         ShellEffect::Fail(ShellFailure::ShellApprovalRequired)
     ));
+}
+
+#[test]
+fn acp_sets_configured_model_before_prompt_with_unsupported_fallback() {
+    for reply in [
+        json!({"jsonrpc":"2.0","id":4,"result":{}}),
+        json!({"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"Method not found"}}),
+    ] {
+        let mut driver = acp_run_configured(
+            ShellKind::Agy,
+            AttachmentTiming::None,
+            false,
+            false,
+            Some("gemini-4-neon-low"),
+        );
+        feed(
+            &mut driver,
+            json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}),
+        )
+        .unwrap();
+        let set_model = writes(
+            &feed(
+                &mut driver,
+                json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"session-X"}}),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            set_model,
+            vec![json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/set_model",
+                "params": {"sessionId": "session-X", "modelId": "gemini-4-neon-low"}
+            })]
+        );
+        let prompt = writes(&feed(&mut driver, reply).unwrap());
+        assert_eq!(prompt.len(), 1);
+        assert_eq!(prompt[0]["method"], "session/prompt");
+        assert_eq!(prompt[0]["id"], 3);
+    }
 }
 
 #[test]

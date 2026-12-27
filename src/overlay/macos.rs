@@ -131,6 +131,7 @@ struct Frame {
     candidate: Option<Rect>,
     panel: Option<(Pixmap, Rect)>,
     panel_dirty: bool,
+    panel_focus: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -315,6 +316,7 @@ impl Surfaces for Panels {
             candidate: render::CANDIDATE.take(),
             panel: u.panel.map(|(p, b)| (p.clone(), b)),
             panel_dirty: u.panel_dirty,
+            panel_focus: u.panel_focus,
         };
         self.call(move |w| w.draw(frame))?;
         if uploaded {
@@ -377,6 +379,7 @@ impl Surfaces for Panels {
             face: super::FaceKind::Pill,
             pill_input: None,
             panel_input: None,
+            panel_focus: false,
         })
     }
 

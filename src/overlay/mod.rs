@@ -423,6 +423,8 @@ struct DrawUpdate<'a> {
     pub face: FaceKind,
     pub pill_input: Option<InputShape>,
     pub panel_input: Option<InputShape>,
+    #[cfg(target_os = "macos")]
+    pub panel_focus: bool,
 }
 
 trait Surfaces {

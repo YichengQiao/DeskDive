@@ -2019,6 +2019,8 @@ impl<S: Surfaces> Hud<S> {
                     face,
                     pill_input,
                     panel_input,
+                    #[cfg(target_os = "macos")]
+                    panel_focus: self.chrome.open,
                 },
                 passive,
             ) {
@@ -2271,9 +2273,10 @@ impl<S: Surfaces> Hud<S> {
         {
             return Ok((false, false));
         }
-        let was_open = self.chrome.open || self.chrome.dragging();
+        let was_open = self.chrome.open || self.chrome.showing_reply() || self.chrome.dragging();
         let cleared_voice = self.context.voice_line.take().is_some();
         self.chrome.cancel_drag();
+        self.chrome.dismiss_reply();
         self.chrome.close();
         self.shared.actions.send(PanelAction::Quit);
         Ok((false, was_open || cleared_voice))
@@ -2540,6 +2543,10 @@ impl<S: Surfaces> Hud<S> {
                 UiInput::Escape if self.chrome.open || self.chrome.dragging() => {
                     self.chrome.cancel_drag();
                     self.chrome.close();
+                    repaint = true;
+                }
+                UiInput::Escape if self.chrome.showing_reply() => {
+                    self.chrome.dismiss_reply();
                     repaint = true;
                 }
                 _ if self.desired_editing && !self.focused_editing => {}
