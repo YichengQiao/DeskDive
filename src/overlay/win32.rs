@@ -955,6 +955,9 @@ impl Windows {
             self.revoke_exclusion()?;
             return Ok(ExclusionStatus::Inactive);
         }
+        if status == ExclusionStatus::Current && self.passive.is_none() {
+            self.capture_guard = None;
+        }
         Ok(status)
     }
 
@@ -1207,6 +1210,16 @@ impl Surfaces for Windows {
 
     fn capture_excluded(&self) -> Result<bool, OverlayError> {
         Ok(self.exclusion_status() == ExclusionStatus::Current)
+    }
+
+    fn capture_strategy(&self) -> ResultOf<CaptureStrategy> {
+        Ok(
+            if self.capture_guard.is_none() && self.capture_excluded()? {
+                CaptureStrategy::Native
+            } else {
+                CaptureStrategy::Hide
+            },
+        )
     }
 
     fn workspace(&self) -> Result<Rect, OverlayError> {
@@ -1681,6 +1694,96 @@ mod tests {
         }
         assert_ne!(unsafe { IsWindowVisible(windows.pill.hwnd) }, 0);
         assert_ne!(unsafe { IsWindowVisible(windows.panel.hwnd) }, 0);
+
+        // Restoring while stale acquires capture_guard; if the original topology
+        // returns before a redraw, stay on Hide until Hide releases the mutex,
+        // then return cleanly to Native on Restore without holding the guard.
+        windows.set_visible(false).unwrap();
+        windows.proof_revision = Some(stale);
+        for hwnd in windows.layer_hwnds() {
+            unsafe {
+                assert_ne!(SetPropW(hwnd, PIXEL_PROOF, stale as usize as _), 0);
+            }
+        }
+        windows.set_visible(true).unwrap();
+        assert!(windows.capture_guard.is_some());
+        windows.proof_revision = Some(live_rev);
+        for hwnd in windows.layer_hwnds() {
+            unsafe {
+                assert_ne!(SetPropW(hwnd, PIXEL_PROOF, live_rev as usize as _), 0);
+            }
+        }
+        assert_eq!(windows.capture_strategy().unwrap(), CaptureStrategy::Hide);
+        windows.set_visible(false).unwrap();
+        assert!(windows.capture_guard.is_none());
+        assert!(
+            std::thread::spawn(|| reserve_clean_capture().is_ok())
+                .join()
+                .unwrap()
+        );
+        windows.set_visible(true).unwrap();
+        assert!(windows.capture_guard.is_none());
+        assert_eq!(windows.capture_strategy().unwrap(), CaptureStrategy::Native);
+        assert!(
+            std::thread::spawn(|| reserve_clean_capture().is_ok())
+                .join()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn capture_strategy_stays_hide_while_hud_holds_capture_guard() {
+        let mut windows = Windows::new().unwrap();
+        let (_, live_rev) = enumerate_topology().unwrap();
+        let stale = if live_rev == 1 { 2 } else { 1 };
+        let hwnds = windows.layer_hwnds();
+
+        // Simulate a stale-topology restore that acquires capture_guard.
+        windows.exclusion = Exclusion::All;
+        windows.proof_revision = Some(stale);
+        for hwnd in hwnds {
+            unsafe {
+                assert_ne!(SetPropW(hwnd, PIXEL_PROOF, stale as usize as _), 0);
+            }
+        }
+        windows.set_visible(true).unwrap();
+        assert!(windows.capture_guard.is_some());
+
+        // Simulate original topology returning before a redraw.
+        windows.proof_revision = Some(live_rev);
+        for hwnd in hwnds {
+            unsafe {
+                assert_ne!(SetPropW(hwnd, PIXEL_PROOF, live_rev as usize as _), 0);
+            }
+        }
+        assert_eq!(windows.capture_strategy().unwrap(), CaptureStrategy::Hide);
+
+        // Hide releases capture_guard so a capture thread can acquire the mutex immediately.
+        windows.set_visible(false).unwrap();
+        assert!(windows.capture_guard.is_none());
+        assert!(
+            std::thread::spawn(|| reserve_clean_capture().is_ok())
+                .join()
+                .unwrap()
+        );
+
+        windows.set_visible(true).unwrap();
+        if windows.layers_excluded() {
+            assert!(windows.capture_guard.is_none());
+            assert_eq!(windows.capture_strategy().unwrap(), CaptureStrategy::Native);
+            assert!(
+                std::thread::spawn(|| reserve_clean_capture().is_ok())
+                    .join()
+                    .unwrap()
+            );
+        }
+
+        // Redraw path: refresh_exclusion releases any lingering guard once Current.
+        windows.capture_guard = Some(reserve_clean_capture().unwrap());
+        windows.refresh_exclusion().unwrap();
+        if windows.layers_excluded() {
+            assert!(windows.capture_guard.is_none());
+        }
     }
 
     #[tokio::test]
