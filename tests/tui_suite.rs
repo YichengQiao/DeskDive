@@ -2157,6 +2157,47 @@ fn new_provider_form_requires_explicit_model_for_generic_protocols() {
 }
 
 #[test]
+fn visiting_model_id_does_not_pin_a_preset_when_changing_protocol() {
+    let (_root, path, mut app) =
+        fixture("brain='studio'\n[providers.studio]\nkind='deepseek-chat'\n");
+    keys(&mut app, &[Char('2'), Char('e'), Down, Down, Down]);
+    let form = draw(&app, 120, 32);
+    assert!(
+        form.lines()
+            .any(|line| line.contains("Model ID") && line.contains("deepseek-chat")),
+        "{form}"
+    );
+    // Accept the field without typing, then switch DeepSeek to Gemini Live.
+    keys(
+        &mut app,
+        &[Enter, Enter, Up, Up, Enter, Down, Enter, End, Enter],
+    );
+    assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+    let cfg = AppConfig::from_file(&path).unwrap();
+    let provider = &cfg.providers["studio"];
+    assert_eq!(provider.kind, "gemini-live");
+    assert_eq!(provider.model, None);
+}
+
+#[test]
+fn an_explicit_model_equal_to_the_preset_remains_editable() {
+    for (model, typed) in [("", "deepseek-chat"), ("model='deepseek-chat'", "")] {
+        let (_root, path, mut app) = fixture(&format!(
+            "brain='studio'\n[providers.studio]\nkind='deepseek-chat'\n{model}\n"
+        ));
+        keys(&mut app, &[Char('2'), Char('e'), Down, Down, Down, Enter]);
+        type_text(&mut app, typed);
+        keys(&mut app, &[Enter, End, Enter]);
+        assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+        let cfg = AppConfig::from_file(&path).unwrap();
+        assert_eq!(
+            cfg.providers["studio"].model.as_deref(),
+            Some("deepseek-chat")
+        );
+    }
+}
+
+#[test]
 fn shared_provider_details_show_override_without_fabricating_default_model() {
     let (_root, _path, mut a) = fixture(
         r#"

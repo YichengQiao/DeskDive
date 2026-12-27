@@ -655,6 +655,10 @@ impl ProviderForm {
                         TIMEOUT if self.provider.timeout_secs.is_none() => {
                             Input::Edit(Editor::default())
                         }
+                        // Show the preset when browsing, but edit only the stored override.
+                        K::ModelsModelId if self.provider.model.is_none() => {
+                            Input::Edit(Editor::default())
+                        }
                         K::TuiSave => {
                             self.validate(cfg)?;
                             return Ok(Save);
