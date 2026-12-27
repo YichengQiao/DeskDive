@@ -172,7 +172,7 @@ fn copilot_config_path(
 }
 
 /// Precedence: explicit host config, then an absolute `GEMINI_CLI_HOME`
-/// (blank counts as unset, targeting `$GEMINI_CLI_HOME/.gemini/settings.json`),
+/// (an empty value counts as unset, targeting `$GEMINI_CLI_HOME/.gemini/settings.json`),
 /// then `~/.gemini/settings.json`.
 fn gemini_config_path(
     host_config: Option<&Path>,
@@ -182,7 +182,7 @@ fn gemini_config_path(
     if let Some(p) = host_config {
         return Ok(p.to_owned());
     }
-    if let Some(h) = gemini_cli_home.filter(|h| h.to_str().is_none_or(|s| !s.trim().is_empty())) {
+    if let Some(h) = gemini_cli_home.filter(|h| !h.is_empty()) {
         let h = Path::new(h);
         return if h.is_absolute() {
             Ok(h.join(".gemini/settings.json"))

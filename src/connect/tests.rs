@@ -295,9 +295,8 @@ fn copilot_path_precedence_and_defaults() {
     );
     assert_eq!(p(Some(&cfg), Some(ch.as_os_str())).unwrap(), cfg);
     assert_eq!(p(Some(&cfg), Some(OsStr::new("rel"))).unwrap(), cfg);
-    for blank in ["", "  \t"] {
-        assert_eq!(p(None, Some(OsStr::new(blank))).unwrap(), default);
-    }
+    assert_eq!(p(Some(&cfg), Some(OsStr::new(" "))).unwrap(), cfg);
+    assert_eq!(p(None, Some(OsStr::new(""))).unwrap(), default);
 }
 
 #[test]
@@ -578,9 +577,8 @@ fn gemini_path_precedence_and_defaults() {
     );
     assert_eq!(p(Some(&cfg), Some(gh.as_os_str())).unwrap(), cfg);
     assert_eq!(p(Some(&cfg), Some(OsStr::new("rel"))).unwrap(), cfg);
-    for blank in ["", "  \t"] {
-        assert_eq!(p(None, Some(OsStr::new(blank))).unwrap(), default);
-    }
+    assert_eq!(p(Some(&cfg), Some(OsStr::new(" "))).unwrap(), cfg);
+    assert_eq!(p(None, Some(OsStr::new(""))).unwrap(), default);
 }
 
 #[test]
@@ -615,8 +613,10 @@ fn gemini_path_rejects_relative_home_and_missing_home() {
     use std::ffi::OsStr;
 
     let home = std::env::temp_dir().join("h");
-    let err = gemini_config_path(None, Some(OsStr::new("rel/dir")), Some(&home)).unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    for invalid in ["rel/dir", " ", "  \t"] {
+        let err = gemini_config_path(None, Some(OsStr::new(invalid)), Some(&home)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{invalid:?}");
+    }
     assert!(gemini_config_path(None, None, None).is_err());
 }
 
