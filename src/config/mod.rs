@@ -1339,14 +1339,7 @@ impl AppConfig {
         route: &RoleRoute,
     ) -> Result<Option<ProviderConfig>, ModelError> {
         let name = route.provider();
-        if matches!(
-            (role, name),
-            (_, "disabled")
-                | ("speech", "passthrough")
-                | ("decide", "local")
-                | ("motor", "direct")
-                | ("verify", "os")
-        ) {
+        if RoleRoute::is_builtin(role, name) {
             return match route {
                 RoleRoute::Named(_) => Ok(None),
                 _ => Err(invalid("Built-in routes do not accept model overrides")),
@@ -1361,16 +1354,7 @@ impl AppConfig {
             provider.model = Some(model.clone());
         }
         provider.validate()?;
-        if provider.protocol.is_none()
-            && matches!(
-                (role, provider.kind.as_str()),
-                (_, "disabled")
-                    | ("speech", "passthrough")
-                    | ("decide", "local")
-                    | ("motor", "direct")
-                    | ("verify", "os")
-            )
-        {
+        if provider.protocol.is_none() && RoleRoute::is_builtin(role, &provider.kind) {
             return match route {
                 RoleRoute::Named(_) => Ok(Some(provider)),
                 _ => Err(invalid("Built-in routes do not accept model overrides")),

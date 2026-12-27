@@ -836,6 +836,43 @@ grounding_space = "normalized"
 }
 
 #[test]
+fn a_motor_provider_named_disabled_resolves_like_the_runtime_plan() {
+    use deskdive::models::{Catalog, MotorPlan, RoutePlan};
+
+    for (binding, expected) in [
+        ("'disabled'", "base"),
+        ("{provider='disabled', model='special'}", "special"),
+    ] {
+        let app = AppConfig::from_toml_str(&format!(
+            "version=1\n[routing]\nmotor={binding}\n[providers.disabled]\nkind='sglang-omni'\nmodel='base'\n"
+        ))
+        .unwrap();
+        let MotorPlan::Remote(route) = RoutePlan::resolve(&app, &Catalog::builtin()).unwrap().motor
+        else {
+            panic!("expected a configured motor");
+        };
+        assert_eq!(route.model.as_deref(), Some(expected));
+        let active = app
+            .active_provider("motor", &app.routing.motor)
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.model, route.model);
+        assert!(
+            app.active_provider("brain", &app.routing.brain)
+                .unwrap()
+                .is_none()
+        );
+        let projected = to_routing_config(&app, None).unwrap();
+        assert_eq!(
+            projected.profiles[&projected.routing.motor]
+                .model
+                .as_deref(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
 fn shared_motor_grounding_survives_verify_projection() {
     let app = AppConfig::from_toml_str(
         r#"version = 1
