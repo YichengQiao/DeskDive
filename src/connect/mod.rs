@@ -71,7 +71,14 @@ fn update(host: HostKind, binary: Option<&str>, path: Option<&Path>) -> io::Resu
     let path = host.config_path(path)?;
     let original = match fs::read_to_string(&path) {
         Ok(s) => Some(s),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Windows can report NotFound for a WSL link whose target is still registered.
+            #[cfg(windows)]
+            if binary.is_none() {
+                crate::private_fs::reject_link(&path)?;
+            }
+            None
+        }
         Err(e) => return Err(e),
     };
     let next = descriptor::edit(host, original.as_deref(), binary)?;

@@ -78,7 +78,7 @@ The report separates reachability, HTTP or realtime authentication, catalog avai
 
 ### Linked host config files
 
-If a host config file is a symbolic link, pass its target file with `--host-config` to `connect` or `disconnect`. Both commands return exit code 3 when an edit would replace a symbolic link or, on Windows, a reparse point. Operations that need no change still report their usual result.
+If a host config file is a symbolic link, pass its target file with `--host-config` to `connect` or `disconnect`. Both commands return exit code 3 when an edit would replace a symbolic link or, on Windows, a reparse point. Readable configs that need no change still report their usual result. On Windows, an unresolved link (for example, a WSL symlink) can look like a missing file. In that case disconnect returns exit code 3 because it cannot verify the registration.
 
 ### Host config BOM handling (`deskdive connect`)
 
