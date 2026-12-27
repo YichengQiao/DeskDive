@@ -72,7 +72,18 @@ impl Home {
     }
 
     pub async fn prompt(&self) -> Report {
-        run(self.logged(RUN)).await
+        let out = run(self.logged(RUN)).await;
+        if out.stderr.contains("Action blocked by session state") {
+            // The temporary home disappears on panic. Report only known labels,
+            // never raw log fields, and keep the original failure intact.
+            let log = self.logs();
+            let hint = log.iter().find_map(takeover_hint);
+            eprintln!(
+                "fault fixture: {}",
+                hint.unwrap_or("no takeover_settled record found")
+            );
+        }
+        out
     }
 
     pub async fn bootstrap_error(&self, code: i32) -> Value {
@@ -145,6 +156,44 @@ impl Home {
     pub fn assert_rotation(&self) {
         assert!(self.logs.join("resident.log.1").metadata().unwrap().len() > 0);
     }
+}
+
+fn takeover_hint(record: &Value) -> Option<&'static str> {
+    if record["target"] != "deskdive::control" || record["name"] != "takeover_settled" {
+        return None;
+    }
+    let fields = &record["fields"];
+    Some(
+        match (fields["source"].as_str(), fields["input_class"].as_str()) {
+            (Some("physical"), Some("keyboard")) => "takeover_settled (physical keyboard)",
+            (Some("physical"), Some("button")) => "takeover_settled (physical button)",
+            (Some("physical"), Some("motion")) => "takeover_settled (physical motion)",
+            (Some("physical"), Some("scroll")) => "takeover_settled (physical scroll)",
+            (Some("external_injected"), _) => "takeover_settled (external input)",
+            _ => "takeover_settled",
+        },
+    )
+}
+
+#[test]
+fn takeover_hint_only_reports_known_labels() {
+    let mut record = serde_json::json!({
+        "target": "deskdive::control", "name": "takeover_settled",
+        "fields": {"source": "physical", "input_class": "keyboard", "session_tag": "PRIVATE"}
+    });
+    assert_eq!(
+        takeover_hint(&record),
+        Some("takeover_settled (physical keyboard)")
+    );
+    record["fields"]["input_class"] = "PRIVATE".into();
+    assert_eq!(takeover_hint(&record), Some("takeover_settled"));
+    record["fields"]["source"] = "PRIVATE".into();
+    assert_eq!(takeover_hint(&record), Some("takeover_settled"));
+    record["target"] = "other".into();
+    assert_eq!(takeover_hint(&record), None);
+    record["target"] = "deskdive::control".into();
+    record["name"] = "command_failed".into();
+    assert_eq!(takeover_hint(&record), None);
 }
 
 pub struct Report {
