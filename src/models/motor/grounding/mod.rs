@@ -81,6 +81,14 @@ fn intersection(a: Rect, b: Rect) -> Option<Rect> {
     })
 }
 
+/// Visible region sent for an unscoped grounding query.
+pub(crate) fn default_roi(obs: &Observation) -> Option<Rect> {
+    match obs.active_window.as_ref().and_then(|w| w.bounds) {
+        Some(window) => intersection(window, obs.bounds),
+        None => Some(obs.bounds),
+    }
+}
+
 fn crop(obs: &Observation, roi: Rect) -> Result<Arc<RgbaImage>, ModelError> {
     let (x, y, w, h) = crate::frame::frame_roi(obs, roi)
         .ok_or_else(|| ModelError::Config("Invalid grounding region".into()))?;
@@ -162,15 +170,8 @@ pub(super) async fn locate(
     if query.is_empty() {
         return Err(ModelError::Config("Empty grounding query".into()));
     }
-    let roi = if let Some(scope) = &scoped {
-        scope.roi
-    } else if let Some(window) = obs.active_window.as_ref().and_then(|w| w.bounds) {
-        let Some(visible) = intersection(window, obs.bounds) else {
-            return Ok(None);
-        };
-        visible
-    } else {
-        obs.bounds
+    let Some(roi) = scoped.as_ref().map(|s| s.roi).or_else(|| default_roi(obs)) else {
+        return Ok(None);
     };
     let viewport = crop(obs, roi)?;
     let key = GroundingCacheKey::for_view(obs, roi, &viewport, query);

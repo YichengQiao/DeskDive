@@ -26,7 +26,7 @@ use crate::host::{Assessment, Host, HostError, IpcHost, LocalHost, SubmissionOut
 use crate::models::{
     Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, ModelError, Motor, MotorEvent,
     MotorGoal, MotorStatus, OsPredicate, PlaybackPrecision, Target, Verdict, Verify,
-    motor::{cancellable, telemetry},
+    motor::{cancellable, grounding, telemetry},
     verify,
 };
 
@@ -540,12 +540,19 @@ fn pixel_error(bounds: Rect, actual: NormPoint, expected: NormPoint) -> f64 {
 }
 
 // Paint only a private copy. The model gets a visual target, never its label coordinates.
-fn calibration(mut obs: Observation, x: f64, y: f64) -> (Observation, GroundingCase) {
+fn calibration(mut obs: Observation, x: f64, y: f64) -> Option<(Observation, GroundingCase)> {
+    // Paint inside the same visible crop that the grounder will receive.
+    // Keep expected coordinates relative to the entire observation.
+    let roi = grounding::default_roi(&obs)?;
+    let (left, top, width, height) = crate::frame::frame_roi(&obs, roi)?;
+    if width.min(height) < 4 {
+        return None;
+    }
     let frame = std::sync::Arc::make_mut(&mut obs.frame);
     let (w, h) = frame.dimensions();
-    let cx = (x * f64::from(w - 1)).round() as u32;
-    let cy = (y * f64::from(h - 1)).round() as u32;
-    let r = (w.min(h) / 24).clamp(1, 16);
+    let cx = left + (x * f64::from(width - 1)).round() as u32;
+    let cy = top + (y * f64::from(height - 1)).round() as u32;
+    let r = (width.min(height) / 24).clamp(1, 16);
     for yy in cy.saturating_sub(r)..=(cy + r).min(h - 1) {
         for xx in cx.saturating_sub(r)..=(cx + r).min(w - 1) {
             let border = xx.abs_diff(cx) == r || yy.abs_diff(cy) == r;
@@ -565,7 +572,7 @@ fn calibration(mut obs: Observation, x: f64, y: f64) -> (Observation, GroundingC
         },
         tolerance_px: f64::from(r) * f64::from(obs.bounds.width - 1) / f64::from(w - 1),
     };
-    (obs, case)
+    Some((obs, case))
 }
 
 async fn ground(name: &str, motor: &dyn Motor, obs: Observation, target: &GroundingCase) -> Sample {
@@ -647,7 +654,13 @@ async fn measure_grounder(
     };
     for i in 0..count {
         let mut sample = if cases.is_empty() {
-            let (frame, case) = calibration(obs.clone(), markers[i].0, markers[i].1);
+            let Some((frame, case)) = calibration(obs.clone(), markers[i].0, markers[i].1) else {
+                let mut skipped =
+                    Sample::skipped("grounding", "No visible region large enough for a marker");
+                skipped.profile = name.into();
+                samples.push(skipped);
+                break;
+            };
             ground(name, motor, frame, &case).await
         } else {
             ground(name, motor, obs.clone(), &cases[i]).await

@@ -8,7 +8,7 @@ use deskdive::{
     bench,
     desktop::{
         Capabilities, CaptureRequest, DesktopBackend, DesktopError, InputEvent, Observation,
-        Primitive, Receipt, WindowInfo,
+        Primitive, Receipt, Rect, WindowInfo,
     },
     models::{
         Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, ModelCapabilities,
@@ -965,14 +965,17 @@ async fn cancelled_or_expired_checks_never_publish_even_a_local_confirmation() {
 }
 
 #[derive(Default)]
-struct TestDesktop(AtomicU64);
+struct TestDesktop(AtomicU64, Option<Rect>);
 
 impl DesktopBackend for TestDesktop {
     fn observe(&self, _: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
         async move {
             let id = self.0.fetch_add(1, Ordering::SeqCst) + 1;
             let mut obs = observation(id);
-            obs.active_window = Some(window("editor", "Docs"));
+            obs.active_window = Some(WindowInfo {
+                bounds: self.1,
+                ..window("editor", "Docs")
+            });
             Ok(obs)
         }
         .boxed()
@@ -1095,6 +1098,83 @@ impl Brain for StreamingBrain {
         ])
         .chain(stream::pending())
         .boxed()
+    }
+}
+
+#[tokio::test]
+async fn bench_markers_survive_a_clipped_window_on_a_reduced_capture() {
+    // The 201x101 desktop at (-200, 50) is captured at 101x51. Only the
+    // rightmost 81x81 of the window is visible, at (0, 10) in the frame.
+    let desktop = TestDesktop(
+        AtomicU64::new(0),
+        Some(Rect {
+            x: -220,
+            y: 70,
+            width: 101,
+            height: 81,
+        }),
+    );
+    let (url, peer) = fixture::http(vec![
+        json!({"point":[250,200]}),
+        json!({"point":[500,500]}),
+        json!({"point":[750,800]}),
+    ])
+    .await;
+    let mut bundle = offline();
+    bundle.motor = motor::build(&profile("openai-grounding", Some(url)), None).unwrap();
+    let output = tempfile::tempdir().unwrap();
+    bench::run_benchmarks(output.path(), &desktop, &bundle, None)
+        .await
+        .unwrap();
+
+    let samples = read_samples(output.path());
+    let rows: Vec<_> = samples
+        .iter()
+        .filter(|s| s["metric"] == "grounding")
+        .collect();
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        assert_eq!(row["status"], "passed");
+        assert!(row["error_px"].as_f64().unwrap() < 1e-6);
+    }
+    let requests = tokio::time::timeout(std::time::Duration::from_secs(3), peer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(requests.len(), 3);
+    for (req, (x, y)) in requests.iter().zip([(10, 8), (20, 20), (30, 32)]) {
+        let url = req.body["messages"][0]["content"][1]["image_url"]["url"]
+            .as_str()
+            .unwrap();
+        let png = STANDARD
+            .decode(url.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        let frame = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(frame.dimensions(), (41, 41));
+        assert_eq!(frame.get_pixel(x, y).0, [255, 0, 255, 255]);
+    }
+}
+
+#[tokio::test]
+async fn bench_markers_skip_windows_without_room_for_a_target() {
+    for x in [10, -4] {
+        let desktop = TestDesktop(
+            AtomicU64::new(0),
+            Some(Rect {
+                x,
+                y: 70,
+                width: 81,
+                height: 81,
+            }),
+        );
+        let output = tempfile::tempdir().unwrap();
+        bench::run_benchmarks(output.path(), &desktop, &offline(), None)
+            .await
+            .unwrap();
+        let samples = read_samples(output.path());
+        let row = samples.iter().find(|s| s["metric"] == "grounding").unwrap();
+        assert_eq!(row["status"], "skipped");
+        assert_eq!(row["reason"], "No visible region large enough for a marker");
     }
 }
 
