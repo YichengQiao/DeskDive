@@ -2005,6 +2005,31 @@ async fn gemini_live_reports_http_401_without_retry_or_private_details() {
 
 #[tokio::test]
 async fn gemini_live_reports_dns_failure_without_private_details() {
+    // A proxy can resolve the destination remotely, bypassing the local DNS
+    // failure this test checks. Isolate proxy settings from parallel tests.
+    const CHILD: &str = "DESKDIVE_TEST_DIRECT_DNS";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "gemini_live_reports_dns_failure_without_private_details",
+            ])
+            .env(CHILD, "1")
+            .env("NO_PROXY", "*");
+        // Explicit proxies are validated before exclusions are applied.
+        for key in ["HTTPS_PROXY", "ALL_PROXY"] {
+            child.env_remove(key).env_remove(key.to_ascii_lowercase());
+        }
+        let output = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let profile = ProfileConfig {
         adapter: "gemini-live".into(),
         model: None,
