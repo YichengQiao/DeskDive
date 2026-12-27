@@ -568,6 +568,14 @@ fn clear_proof_props(layers: &[HWND; 3]) {
     }
 }
 
+fn reset_probe_layers(layers: [&mut Layer; 3]) {
+    for layer in layers {
+        unsafe { ShowWindow(layer.hwnd, SW_HIDE) };
+        layer.dib = None;
+        layer.bounds = None;
+    }
+}
+
 // A non-black backing distinguishes actual exclusion from black masking.
 // Test the three real layered HWNDs before they contain any trusted pixels.
 // A GDI read alone is not proof for a WGC monitor.
@@ -576,19 +584,16 @@ fn verify_exclusion(mut layers: [&mut Layer; 3]) -> ResultOf<Option<u64>> {
     let (monitors, revision) =
         enumerate_topology().map_err(|e| OverlayError::Unavailable(e.to_string()))?;
     let hwnds = [layers[0].hwnd, layers[1].hwnd, layers[2].hwnd];
+    if revision as usize == 0 {
+        reset_probe_layers(layers);
+        clear_proof_props(&hwnds);
+        flush()?;
+        return Ok(None);
+    }
     // Re-verification can run after a topology change while layers are visible.
     // Hide all three first so none can occlude the 3x1 calibration backing.
     for layer in &layers {
         unsafe { ShowWindow(layer.hwnd, SW_HIDE) };
-    }
-    if revision as usize == 0 {
-        for layer in &mut layers {
-            layer.dib = None;
-            layer.bounds = None;
-        }
-        clear_proof_props(&hwnds);
-        flush()?;
-        return Ok(None);
     }
     let mut verified = 0usize;
     let mut backing = Layer::new(WS_DISABLED)?;
@@ -666,11 +671,7 @@ fn verify_exclusion(mut layers: [&mut Layer; 3]) -> ResultOf<Option<u64>> {
     })();
     // On every exit, withdraw even a partially painted calibration. Never
     // remap a probe pixel when the first real draw omits the canvas.
-    for layer in &mut layers {
-        unsafe { ShowWindow(layer.hwnd, SW_HIDE) };
-        layer.dib = None;
-        layer.bounds = None;
-    }
+    reset_probe_layers(layers);
     drop(backing);
     if !matches!(result, Ok(true)) {
         clear_proof_props(&hwnds);
@@ -863,7 +864,11 @@ impl Windows {
             flush()?;
         }
         let result = probe([&mut self.canvas, &mut self.pill, &mut self.panel]);
-        // The probe hides all three protected layers and clears their DIBs.
+        // Setup can fail before the probe hides the old panel or clears
+        // cached bounds. The next draw must rebuild every visible layer.
+        if result.is_err() {
+            reset_probe_layers([&mut self.canvas, &mut self.pill, &mut self.panel]);
+        }
         self.panel_visible = false;
         match result {
             Ok(Some(revision)) => {
@@ -993,7 +998,7 @@ impl Windows {
                 ShowWindow(layer.hwnd, command);
             }
             ShowWindow(self.pill.hwnd, command);
-            if self.panel_visible {
+            if command == SW_HIDE || self.panel_visible {
                 ShowWindow(self.panel.hwnd, command);
             }
         }
@@ -1729,6 +1734,22 @@ mod tests {
                 .join()
                 .unwrap()
         );
+
+        // A setup error can leave the previous panel mapped. Even a clean
+        // pill must be re-uploaded if the probe hid it before failing.
+        assert!(
+            !windows
+                .reprove_exclusion_with(|_| Err(OverlayError::Unavailable("setup".into())))
+                .unwrap()
+        );
+        assert_eq!(unsafe { IsWindowVisible(windows.panel.hwnd) }, 0);
+        assert!(windows.pill.bounds.is_none() && windows.pill.dib.is_none());
+        let mut update = make_update(FaceKind::Pill);
+        update.panel = None;
+        update.pill_dirty = false;
+        windows.draw_update(update).unwrap();
+        assert_ne!(unsafe { IsWindowVisible(windows.pill.hwnd) }, 0);
+        assert_eq!(windows.capture_strategy().unwrap(), CaptureStrategy::Hide);
     }
 
     #[test]
