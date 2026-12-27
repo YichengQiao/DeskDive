@@ -1,4 +1,4 @@
-use super::{ConnectOutcome::*, HostKind, connect, disconnect};
+use super::{ConnectOutcome::*, HostKind, connect, disconnect, host_config_path};
 use serde_json::{Value, json};
 use std::{env, fs, io};
 
@@ -277,9 +277,47 @@ fn customized_codex_env_vars_are_never_changed_or_removed() {
     }
 }
 
+fn copilot_config_path(
+    host_config: Option<&std::path::Path>,
+    dir: Option<&std::ffi::OsStr>,
+    home: Option<&std::path::Path>,
+) -> io::Result<std::path::PathBuf> {
+    host_config_path(HostKind::GithubCopilot, host_config, dir, home)
+}
+
+#[test]
+fn claude_and_codex_path_precedence_and_defaults() {
+    use std::ffi::OsStr;
+
+    let home = env::temp_dir().join("h");
+    let explicit = env::temp_dir().join("x.json");
+    let dir = env::temp_dir().join("dir");
+    for (host, default, file) in [
+        (HostKind::ClaudeCode, ".claude.json", ".claude.json"),
+        (HostKind::Codex, ".codex/config.toml", "config.toml"),
+    ] {
+        let path = |dir| host_config_path(host, None, dir, Some(&home));
+        for unset in [None, Some(OsStr::new(""))] {
+            assert_eq!(path(unset).unwrap(), home.join(default));
+        }
+        assert_eq!(path(Some(dir.as_os_str())).unwrap(), dir.join(file));
+        for relative in ["rel/dir", " "] {
+            let relative = Some(OsStr::new(relative));
+            assert_eq!(
+                path(relative).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                host_config_path(host, Some(&explicit), relative, None).unwrap(),
+                explicit
+            );
+        }
+        assert!(host_config_path(host, None, None, None).is_err());
+    }
+}
+
 #[test]
 fn copilot_path_precedence_and_defaults() {
-    use super::copilot_config_path;
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
 
@@ -311,7 +349,6 @@ fn copilot_host_clap_names() {
 #[cfg(unix)]
 #[test]
 fn copilot_non_utf8_home_is_not_unset() {
-    use super::copilot_config_path;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
@@ -328,7 +365,6 @@ fn copilot_non_utf8_home_is_not_unset() {
 
 #[test]
 fn copilot_path_rejects_relative_home_and_missing_home() {
-    use super::copilot_config_path;
     use std::ffi::OsStr;
 
     let home = std::env::temp_dir().join("h");

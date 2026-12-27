@@ -143,30 +143,41 @@ fn is_managed_copilot(entry: &Value) -> bool {
     })
 }
 
-/// Precedence: explicit host config, then an absolute `COPILOT_HOME`
-/// (blank counts as unset), then `~/.copilot`.
-fn copilot_config_path(
+/// Precedence: explicit host config, then an absolute directory from the
+/// host's own variable (empty counts as unset), then the default under home.
+fn host_config_path(
+    host: HostKind,
     host_config: Option<&Path>,
-    copilot_home: Option<&std::ffi::OsStr>,
+    dir: Option<&std::ffi::OsStr>,
     home: Option<&Path>,
 ) -> io::Result<std::path::PathBuf> {
     if let Some(p) = host_config {
         return Ok(p.to_owned());
     }
-    if let Some(h) = copilot_home.filter(|h| h.to_str().is_none_or(|s| !s.trim().is_empty())) {
-        let h = Path::new(h);
-        return if h.is_absolute() {
-            Ok(h.join("mcp-config.json"))
+    let descriptor = descriptor::host_descriptor(host);
+    let default = Path::new(descriptor.relative_path);
+    // Claude Code and Codex read a blank value as a path, so it is not unset.
+    let unset = |value: &std::ffi::OsStr| {
+        value.is_empty()
+            || host == HostKind::GithubCopilot
+                && value.to_str().is_some_and(|s| s.trim().is_empty())
+    };
+    if let Some(dir) = dir.filter(|value| !unset(value)).map(Path::new) {
+        return if dir.is_absolute() {
+            Ok(dir.join(default.file_name().unwrap_or_default()))
         } else {
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "COPILOT_HOME must be an absolute path",
+                format!(
+                    "{} must be an absolute path",
+                    descriptor.dir_env.unwrap_or_default()
+                ),
             ))
         };
     }
     Ok(home
         .ok_or_else(|| io::Error::other("home directory unavailable"))?
-        .join(".copilot/mcp-config.json"))
+        .join(default))
 }
 
 fn opencode_pool_cwd(command: &str) -> Option<&str> {

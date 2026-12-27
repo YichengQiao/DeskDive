@@ -22,6 +22,8 @@ pub struct HostDescriptor {
     pub host: HostKind,
     pub format: HostFormat,
     pub relative_path: &'static str,
+    /// Variable that moves the config file into another directory.
+    pub dir_env: Option<&'static str>,
 }
 
 pub(crate) static HOST_DESCRIPTORS: &[HostDescriptor] = &[
@@ -29,31 +31,37 @@ pub(crate) static HOST_DESCRIPTORS: &[HostDescriptor] = &[
         host: HostKind::ClaudeCode,
         format: HostFormat::StandardJson,
         relative_path: ".claude.json",
+        dir_env: Some("CLAUDE_CONFIG_DIR"),
     },
     HostDescriptor {
         host: HostKind::Codex,
         format: HostFormat::CodexToml,
         relative_path: ".codex/config.toml",
+        dir_env: Some("CODEX_HOME"),
     },
     HostDescriptor {
         host: HostKind::OpenCode,
         format: HostFormat::OpenCodeJson,
         relative_path: ".config/opencode/opencode.json",
+        dir_env: None,
     },
     HostDescriptor {
         host: HostKind::Cursor,
         format: HostFormat::StandardJson,
         relative_path: ".cursor/mcp.json",
+        dir_env: None,
     },
     HostDescriptor {
         host: HostKind::Antigravity,
         format: HostFormat::StandardJson,
         relative_path: ".gemini/config/mcp_config.json",
+        dir_env: None,
     },
     HostDescriptor {
         host: HostKind::GithubCopilot,
         format: HostFormat::CopilotJson,
         relative_path: ".copilot/mcp-config.json",
+        dir_env: Some("COPILOT_HOME"),
     },
 ];
 
@@ -83,20 +91,15 @@ pub(crate) fn codex_registration(raw: &str) -> io::Result<bool> {
 impl HostKind {
     /// An explicit config file takes precedence over the host default.
     pub(super) fn config_path(self, host_config: Option<&Path>) -> io::Result<PathBuf> {
-        let home = std::env::home_dir();
-        if self == HostKind::GithubCopilot {
-            return super::copilot_config_path(
-                host_config,
-                std::env::var_os("COPILOT_HOME").as_deref(),
-                home.as_deref(),
-            );
-        }
-        match host_config {
-            Some(path) => Ok(path.to_owned()),
-            None => Ok(home
-                .ok_or_else(|| io::Error::other("home directory unavailable"))?
-                .join(host_descriptor(self).relative_path)),
-        }
+        super::host_config_path(
+            self,
+            host_config,
+            host_descriptor(self)
+                .dir_env
+                .and_then(std::env::var_os)
+                .as_deref(),
+            std::env::home_dir().as_deref(),
+        )
     }
 
     pub fn default_path(self) -> io::Result<PathBuf> {
@@ -132,15 +135,24 @@ fn every_cli_host_has_one_descriptor_with_its_original_format_and_path() {
     assert_eq!(HOST_DESCRIPTORS.len(), hosts.len());
     for &host in hosts {
         let expected = match host {
-            HostKind::ClaudeCode => (StandardJson, ".claude.json"),
-            HostKind::Codex => (CodexToml, ".codex/config.toml"),
-            HostKind::OpenCode => (OpenCodeJson, ".config/opencode/opencode.json"),
-            HostKind::Cursor => (StandardJson, ".cursor/mcp.json"),
-            HostKind::Antigravity => (StandardJson, ".gemini/config/mcp_config.json"),
-            HostKind::GithubCopilot => (CopilotJson, ".copilot/mcp-config.json"),
+            HostKind::ClaudeCode => (StandardJson, ".claude.json", Some("CLAUDE_CONFIG_DIR")),
+            HostKind::Codex => (CodexToml, ".codex/config.toml", Some("CODEX_HOME")),
+            HostKind::OpenCode => (OpenCodeJson, ".config/opencode/opencode.json", None),
+            HostKind::Cursor => (StandardJson, ".cursor/mcp.json", None),
+            HostKind::Antigravity => (StandardJson, ".gemini/config/mcp_config.json", None),
+            HostKind::GithubCopilot => (
+                CopilotJson,
+                ".copilot/mcp-config.json",
+                Some("COPILOT_HOME"),
+            ),
         };
-        let descriptor = host_descriptor(host);
-        assert_eq!((descriptor.format, descriptor.relative_path), expected);
+        let HostDescriptor {
+            format,
+            relative_path,
+            dir_env,
+            ..
+        } = *host_descriptor(host);
+        assert_eq!((format, relative_path, dir_env), expected);
     }
 }
 

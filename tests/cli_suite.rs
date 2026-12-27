@@ -5250,3 +5250,60 @@ fn retired_uplink_command_is_absent_from_the_cli() {
     assert!(cli.find_subcommand("uplink").is_none());
     assert!(!cli.render_long_help().to_string().contains("uplink"));
 }
+
+#[test]
+fn claude_and_codex_config_homes_select_the_config_for_connect_repeat_and_disconnect() {
+    for (host, variable, file, default, other) in [
+        (
+            "claude-code",
+            "CLAUDE_CONFIG_DIR",
+            ".claude.json",
+            ".claude.json",
+            r#"{"theme":"dark"}"#,
+        ),
+        (
+            "codex",
+            "CODEX_HOME",
+            "config.toml",
+            ".codex",
+            r#"theme = "dark""#,
+        ),
+    ] {
+        let (home, cwd, dir) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let file = dir.path().join(file);
+        std::fs::write(&file, other).unwrap();
+        let read = || {
+            let raw = std::fs::read_to_string(&file).unwrap();
+            assert!(raw.contains("theme"), "{host}: {raw}");
+            raw
+        };
+        let run = |verb: &str, value: &std::path::Path, code: i32| {
+            let out = management(home.path(), &[verb, host])
+                .current_dir(cwd.path())
+                .env(variable, value)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(code), "{host} {verb} {out:?}");
+        };
+
+        run("connect", dir.path(), 0);
+        let written = read();
+        assert!(written.contains("deskdive"), "{host}: {written}");
+        run("connect", dir.path(), 0);
+        assert_eq!(read(), written, "{host}");
+        for verb in ["connect", "disconnect"] {
+            run(verb, std::path::Path::new("relative/dir"), 3);
+        }
+        assert_eq!(read(), written, "{host}");
+        run("disconnect", dir.path(), 0);
+        assert!(!read().contains("deskdive"), "{host}: {}", read());
+        assert!(
+            !home.path().join(default).exists() && is_empty_dir(cwd.path()),
+            "{host}"
+        );
+    }
+}
