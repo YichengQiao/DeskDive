@@ -511,3 +511,33 @@ async fn only_owner_authorized_clean_client_replies_can_reach_vision() {
     assert_eq!(host.jpeg_encodes(), 0);
     host.control().stop().await.unwrap();
 }
+
+// A JSON round trip must preserve valid edge sums without admitting oversized boxes.
+#[test]
+fn vision_rows_on_the_raster_edge_survive_decimal_decoding() {
+    let decode = |bounds: &str| {
+        let reply = format!(
+            r#"{{"width":1170,"height":1170,"truncated":false,"rows":[
+                {{"text":"Save","bounds":[0.25,0.5,0.25,0.25]}},
+                {{"text":"Edge","bounds":{bounds}}}
+            ]}}"#
+        );
+        ocr::Ocr::decode(reply.as_bytes(), (1170, 1170))
+    };
+    // 1059 / 1170 and its complement add to exactly 1.0 as f64.
+    let edge =
+        decode("[0.9051282051282051,0.9051282051282051,0.09487179487179487,0.09487179487179487]")
+            .expect("an edge row must not discard the preceding valid row");
+    let rows = json!(edge);
+    assert_eq!(rows["rows"][0]["text"], "Save");
+    assert_eq!(
+        rows["rows"][1]["bounds"],
+        json!({"x":1059,"y":0,"width":111,"height":111})
+    );
+    for invalid in [
+        "[0.5,0,0.5000000000000002,1]",
+        "[0,0.5,1,0.5000000000000002]",
+    ] {
+        assert!(decode(invalid).is_none());
+    }
+}
