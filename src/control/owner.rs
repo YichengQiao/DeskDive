@@ -37,6 +37,17 @@ use review::Pending;
 const MAX_AUDIO_CHUNKS: usize = 512;
 const MAX_AUDIO_SAMPLES: usize = 24_000 * 60;
 
+fn stopping_verdict_frame(result: &ResultMsg) -> Option<u64> {
+    match result {
+        ResultMsg::Verified(Evidence {
+            observation_id,
+            verdict: Verdict::Uncertain { .. } | Verdict::Contradicted { .. },
+            ..
+        }) => Some(*observation_id),
+        _ => None,
+    }
+}
+
 impl block::WorkflowScope {
     fn check_frame(
         &self,
@@ -2384,6 +2395,18 @@ impl Owner {
             if incomplete && let Ok(ResultMsg::AppliedUnverified { reason, .. }) = result {
                 result = Ok(ResultMsg::Failed(reason));
             }
+            // Only the frame that produced a stopping verdict can end a workflow early.
+            let stopped_here = run.workflow.is_some()
+                && result
+                    .as_ref()
+                    .ok()
+                    .and_then(stopping_verdict_frame)
+                    .is_some_and(|id| {
+                        reply
+                            .inline
+                            .as_ref()
+                            .is_some_and(|frame| frame.observation_id == id)
+                    });
             match run.advance(result, self.status.state) {
                 std::ops::ControlFlow::Continue(next) => {
                     // Never reuse a previous step's pixels as a terminal frame.
@@ -2398,7 +2421,7 @@ impl Owner {
                     return;
                 }
                 std::ops::ControlFlow::Break(message) => {
-                    if !run.last_step() || !reply.options.return_observation {
+                    if !reply.options.return_observation || (!run.last_step() && !stopped_here) {
                         reply.inline = None;
                         reply.post_frame = None;
                     }
@@ -2767,7 +2790,11 @@ impl Owner {
                     ) && let Some(after) = &work.last
                         && before.observation_id != after.observation_id
                     {
-                        if wants_image && reply.local() {
+                        let stopped_here = scope.is_some()
+                            && approval.is_none()
+                            && reply.options.return_observation
+                            && stopping_verdict_frame(&result) == Some(after.observation_id);
+                        if (wants_image || stopped_here) && reply.local() {
                             reply.post_frame = Some(Box::new(after.clone()));
                         }
                         if progress.is_none() {
