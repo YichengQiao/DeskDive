@@ -945,6 +945,17 @@ fn existing_quoted_provider_name_allows_role_overrides_without_allowing_new_name
     assert_eq!(updated.routing.brain, route);
     let before = fs::read(&path).unwrap();
     let provider = updated.providers["模型.本地"].clone();
+    for name in ["missing", "disabled"] {
+        let edit = ModelEdit::Bind {
+            role: "brain".into(),
+            route: RoleRoute::WithModel {
+                provider: name.into(),
+                model: "override".into(),
+            },
+        };
+        assert!(save_model_edit(&path, edit).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
     for edit in [
         ModelEdit::Add {
             name: "新的".into(),

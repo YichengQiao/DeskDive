@@ -102,15 +102,11 @@ fn save_document(path: &Path, mut doc: DocumentMut, kind: io::ErrorKind) -> io::
     Ok(updated)
 }
 
-fn valid_provider_reference(name: &str) -> bool {
+// A configured TOML key may be quoted. Only new names need the editor's ASCII syntax.
+pub(crate) fn valid_provider_name(name: &str, original: Option<&str>) -> bool {
     !name.trim().is_empty()
         && !matches!(name, "disabled" | "passthrough" | "local" | "direct" | "os")
         && !looks_secret(name)
-}
-
-// A configured TOML key may be quoted. Only new names need the editor's ASCII syntax.
-pub(crate) fn valid_provider_name(name: &str, original: Option<&str>) -> bool {
-    valid_provider_reference(name)
         && (original == Some(name)
             || name
                 .bytes()
@@ -121,7 +117,9 @@ fn set_route(routing: &mut dyn TableLike, role: &str, route: &RoleRoute) -> io::
     let mut next = match route {
         RoleRoute::Named(name) => Value::from(name.as_str()),
         RoleRoute::WithModel { provider, model } => {
-            if !valid_provider_reference(provider) || model.trim().is_empty() {
+            // This is a reference, not a new key. save_document validates the
+            // provider and any override for this role before replacing the file.
+            if model.trim().is_empty() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
             if let Some(table) = routing.get_mut(role).and_then(Item::as_table_like_mut) {
