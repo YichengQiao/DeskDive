@@ -327,3 +327,132 @@ mod unix {
         );
     }
 }
+
+// Run in isolation with --ignored --exact subprocess::tests::timing_379::sibling_timing.
+// The extra process never writes to the helper pipe. Gate it before exec to
+// distinguish an overlapping fork from an already-running sibling.
+#[cfg(target_os = "linux")]
+mod timing_379 {
+    use super::*;
+    use std::{
+        os::{
+            fd::AsRawFd,
+            unix::{net::UnixStream, process::CommandExt},
+        },
+        process::{Child, Stdio},
+    };
+
+    struct Sibling {
+        gate: UnixStream,
+        task: thread::JoinHandle<Child>,
+    }
+
+    impl Sibling {
+        fn hold() -> Self {
+            let (mut gate, child_gate) = UnixStream::pair().unwrap();
+            gate.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let task = thread::spawn(move || {
+                let mut cmd = Command::new("/bin/cat");
+                cmd.env_clear()
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                let fd = child_gate.as_raw_fd();
+                // SAFETY: child_gate stays live until spawn returns. Only write, poll and _exit
+                // run between fork and exec. The poll is bounded even on test failure.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        let mut p = libc::pollfd {
+                            fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        if libc::write(fd, b"R".as_ptr().cast(), 1) != 1
+                            || libc::poll(&mut p, 1, 3000) != 1
+                            || p.revents & libc::POLLIN == 0
+                        {
+                            libc::_exit(91);
+                        }
+                        Ok(())
+                    });
+                }
+                let child = cmd.spawn().unwrap();
+                drop(child_gate);
+                child
+            });
+            let mut b = [0];
+            gate.read_exact(&mut b).unwrap();
+            assert_eq!(b, *b"R");
+            Self { gate, task }
+        }
+        fn exec(mut self) -> Child {
+            self.gate.write_all(b"G").unwrap();
+            let mut child = self.task.join().unwrap();
+            // An echo proves exec completed, while the child is still alive.
+            child.stdin.as_mut().unwrap().write_all(b"Y").unwrap();
+            let mut b = [0];
+            child.stdout.as_mut().unwrap().read_exact(&mut b).unwrap();
+            assert_eq!(b, *b"Y");
+            child
+        }
+    }
+
+    fn finish(mut child: Child) {
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[tokio::test]
+    #[ignore = "controlled Linux timing experiment for #379"]
+    async fn sibling_timing() {
+        for round in 1..=25 {
+            for stage in ["alone", "before_pipe", "during_pipe", "after_exec"] {
+                for (kind, script, max) in [
+                    ("line", "printf 'closed\\n'", 64),
+                    ("limit", "printf 'excess'", 5),
+                    ("empty", "exit 0", 64),
+                ] {
+                    let before = (stage == "before_pipe").then(Sibling::hold);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let mut config =
+                        HelperConfig::new(HelperKind::PolicyEvaluator, "/bin/sh".into(), 64, max);
+                    config.args = vec!["-c".into(), script.into()];
+                    let helper = OsSupervisor::launch(
+                        config,
+                        CancellationToken::new(),
+                        move |cmd, stdin, stdout| {
+                            // The supervisor has created stdout but has not started the helper yet.
+                            let held = (stage == "during_pipe").then(Sibling::hold);
+                            let live = (stage == "after_exec").then(|| Sibling::hold().exec());
+                            tx.send((held, live)).unwrap();
+                            platform::spawn(cmd, stdin, stdout)
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let (held, mut live) = rx.recv().unwrap();
+                    let result = helper.receive().await;
+                    if let Some(s) = held.or(before) {
+                        finish(s.exec());
+                    }
+                    if let Some(mut c) = live.take() {
+                        assert!(c.try_wait().unwrap().is_none());
+                        finish(c);
+                    }
+                    let value = match result {
+                        Ok(line) if line == b"closed" => "line",
+                        Err(HelperError::LimitExceeded) => "limit",
+                        Err(HelperError::Exited) => "exit",
+                        other => panic!("unexpected {other:?}"),
+                    };
+                    println!("CAUSE379 {round} {stage} {kind} {value}");
+                    if kind == "empty" || (kind == "line" && stage == "during_pipe") {
+                        assert_eq!(value, "exit");
+                    } else if stage != "during_pipe" {
+                        assert_eq!(value, kind);
+                    }
+                }
+            }
+        }
+    }
+}
