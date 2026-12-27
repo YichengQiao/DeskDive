@@ -464,7 +464,12 @@ pub(super) async fn type_text(
         (None, 0, caps)
     };
     let mut previous = None;
-    for ch in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        // CR and LF both map to Return. A CRLF pair is one line break.
+        if ch == '\r' {
+            chars.next_if_eq(&'\n');
+        }
         let stroke = match &keys {
             Some(keys) => lookup_group(keys, map.first, active, ch),
             None => map

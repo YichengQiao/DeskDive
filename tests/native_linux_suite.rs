@@ -594,6 +594,44 @@ mod x11 {
     }
 
     #[tokio::test]
+    async fn text_sends_one_return_per_logical_line_break() -> TestResult {
+        let test = "x11::text_sends_one_return_per_logical_line_break";
+        if std::env::var(XVFB_CHILD).as_deref() != Ok(test) {
+            run_xvfb(test, &[]);
+            return Ok(());
+        }
+        let display = Display::new()?;
+        let (obs, target) = display.target().await?;
+        display.watch_releases(&target)?;
+        let initial = display.keymap();
+        let a = display.keycode(u32::from(b'a'))?;
+        let b = display.keycode(u32::from(b'b'))?;
+        let enter = display.keycode(0xff0d)?;
+        for (breaks, count) in [
+            ("\n", 1),
+            ("\r", 1),
+            ("\r\n", 1),
+            ("\r\n\r\n", 2),
+            ("\n\r", 2),
+        ] {
+            display
+                .desktop
+                .apply(
+                    obs.observation_id,
+                    Primitive::Text(format!("a{breaks}b")),
+                    CancellationToken::new(),
+                )
+                .await?;
+            assert_eq!(display.keymap(), initial);
+            let mut expected = vec![a];
+            expected.extend(std::iter::repeat_n(enter, count));
+            expected.push(b);
+            assert_eq!(display.releases()?, expected, "{breaks:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn text_requires_keyboard_focus_even_when_the_client_remains_active() -> TestResult {
         let test = "x11::text_requires_keyboard_focus_even_when_the_client_remains_active";
         if std::env::var(XVFB_CHILD).as_deref() != Ok(test) {
