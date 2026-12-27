@@ -839,6 +839,29 @@ async fn c6_78_resume_requires_same_cwd_and_a_fresh_binding_even_for_a_reused_id
 }
 
 #[tokio::test]
+async fn callback_close_after_end_turn_still_requires_a_successful_agent_exit() {
+    for (prompt, failure) in [
+        ("detach-early", Some("shell_interrupted")),
+        ("detach-fail", Some("shell_exited")),
+        ("detach-ok", None),
+    ] {
+        let f = Fixture::new("required", 10).await;
+        let id = f.start(prompt).await;
+        let (outcome, text, error) = f.read(id).await;
+        assert_eq!(error.as_deref(), failure, "{prompt}: {outcome:?}, {text:?}");
+        if failure.is_none() {
+            assert_eq!(outcome, CommandOutcome::Completed);
+            assert_eq!(text.as_deref(), Some("final reply"));
+        } else {
+            assert!(text.is_none());
+        }
+        assert!(f.io.applied.lock().unwrap().is_empty());
+        assert_eq!(f.owner().status().await.unwrap().grant_owner, None);
+        f.close().await;
+    }
+}
+
+#[tokio::test]
 async fn failed_turn_keeps_landed_receipt_and_no_replay() {
     for (prompt, code) in [
         ("fail", "shell_exited"),

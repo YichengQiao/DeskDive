@@ -146,6 +146,24 @@ def run():
     prompt = req["params"]["prompt"][0]["text"]
     with (root / "submitted").open("a") as log:
         print(prompt, file=log)
+    if prompt in ("detach-early", "detach-fail", "detach-ok"):
+        # Register the callback, but do not open a desktop turn or call finish.
+        send(method="session/update", params={"sessionId": session, "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "final reply"}}})
+        if prompt != "detach-early":
+            send(id=req["id"], result={"stopReason": "end_turn"})
+            # DeskDive closes ACP stdin after draining end_turn. Use EOF as
+            # the ordering barrier instead of sleeping to guess when it settled.
+            assert sys.stdin.readline() == ""
+        callback.stdin.close()
+        assert callback.wait(timeout=4) == 0
+        if prompt == "detach-early":
+            # Keep the parent alive until the Owner cancels the unfinished prompt.
+            sys.stdin.read()
+        elif prompt == "detach-fail":
+            sys.exit(9)
+        return
     if prompt in ("retained", "blocked"):
         # The descendant keeps both output pipes open after leader exit.
         descendant = subprocess.Popen(["/bin/sleep", "30"])
