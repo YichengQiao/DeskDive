@@ -9,9 +9,18 @@ use crate::connect::descriptor::{AttachmentTiming, ShellKind};
 use serde_json::{Value, json};
 use std::path::Path;
 
+const AGY_DESKTOP_PROMPT: &str = "\
+You are driving the user's live desktop through the attached DeskDive MCP server (`desktop_observe` and `desktop_act`).\n\
+- Use `desktop_observe` (fast HUD-free screenshot) and `desktop_act` (visual normalized point click, key chords, text/clipboard_paste, launch_app, focus_window) FIRST for all desktop GUI tasks.\n\
+- Do NOT waste turns reading external GUI driver skills (such as `cua-driver`) or dumping large Accessibility trees when `desktop_observe` shows the screen directly.\n\
+- Handle UI steps and native shortcuts autonomously without asking the user to know shortcuts: after observing the screen, either press standard OS shortcuts (e.g. on macOS `[\"Meta\",\"n\"]` for new chat/window/doc, `[\"Meta\",\"t\"]` new tab, `[\"Meta\",\"k\"]`/`[\"Meta\",\"f\"]` search, `[\"Meta\",\"l\"]` address bar, `[\"Return\"]` send) or click the visible button/input directly from the screenshot using normalized `(x, y)` coordinates with `return_observation: true`.\n\
+- Interpret minor voice-recognition homophones naturally from context (e.g. Chinese \"新绘画\" means \"新会话\" in a chat app).\n\
+- Keep replies concise (1-3 sentences) because they render in a compact floating HUD card.";
+
 pub(super) struct Acp {
     kind: ShellKind,
     auto_approve: bool,
+    has_mcp: bool,
     model: Option<String>,
     configuring: bool,
     phase: ShellPhase,
@@ -43,6 +52,7 @@ impl Acp {
         Ok(Self {
             kind,
             auto_approve,
+            has_mcp: !servers.is_empty(),
             model: model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()),
             configuring: false,
             phase: ShellPhase::Starting,
@@ -99,6 +109,18 @@ impl Acp {
                 return Err(ShellResumeUnavailable.into());
             }
         } else {
+            if self.kind == ShellKind::Agy
+                && self.has_mcp
+                && caps["_meta"]["antigravity"]["systemPrompt"]["append"] == true
+            {
+                setup["_meta"] = json!({
+                    "antigravity": {
+                        "systemPrompt": {
+                            "append": AGY_DESKTOP_PROMPT
+                        }
+                    }
+                });
+            }
             (ShellPhase::Opening, "session/new")
         };
         self.request(phase, 2, method, setup, emit);

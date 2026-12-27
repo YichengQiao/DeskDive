@@ -325,6 +325,63 @@ fn acp_sets_configured_model_before_prompt_with_unsupported_fallback() {
 }
 
 #[test]
+fn agy_desktop_session_appends_visual_first_prompt_only_when_supported() {
+    let mut driver = acp_run_configured(
+        ShellKind::Agy,
+        AttachmentTiming::LateAfterPrompt,
+        false,
+        false,
+        None,
+    );
+    let open = writes(
+        &feed(
+            &mut driver,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {
+                        "_meta": {
+                            "antigravity": {
+                                "systemPrompt": {"append": true}
+                            }
+                        }
+                    }
+                }
+            }),
+        )
+        .unwrap(),
+    );
+    assert_eq!(open[0]["method"], "session/new");
+    let appended = open[0]["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+        .as_str()
+        .expect("appended desktop prompt");
+    assert!(appended.contains("desktop_observe"));
+    assert!(appended.contains("desktop_act"));
+
+    // Without desktop MCP, no desktop prompt is injected.
+    let mut no_mcp = acp_run_configured(ShellKind::Agy, AttachmentTiming::None, false, false, None);
+    let open_plain = writes(
+        &feed(
+            &mut no_mcp,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {
+                        "_meta": {"antigravity": {"systemPrompt": {"append": true}}}
+                    }
+                }
+            }),
+        )
+        .unwrap(),
+    );
+    assert!(open_plain[0]["params"].get("_meta").is_none());
+}
+
+#[test]
 fn negotiated_resume_has_priority_and_only_safe_load_versions_can_replay() {
     use ShellFailure::*;
     for (kind, version, caps, expected) in [
