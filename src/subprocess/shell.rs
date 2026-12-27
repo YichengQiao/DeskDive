@@ -8,7 +8,10 @@ pub(crate) struct ShellLimits;
 impl ShellLimits {
     pub(crate) const SETUP: Duration = Duration::from_secs(30);
     pub(crate) const RECORD: usize = 256 * 1024;
-    pub(crate) const STDOUT: usize = 8 * 1024 * 1024;
+    // Agents echo tool results, so a record can carry a base64 screenshot and a
+    // turn can carry many of them.
+    const STDOUT_RECORD: usize = 8 * 1024 * 1024;
+    pub(crate) const STDOUT: usize = 128 * 1024 * 1024;
     pub(crate) const REPLY: usize = 32 * 1024;
     const DIAGNOSTIC: usize = 4096;
     const QUEUE: usize = 16;
@@ -184,7 +187,7 @@ impl ShellPipes {
         let bytes = &self.block[self.unread.clone()];
         let end = bytes.iter().position(|b| *b == b'\n');
         let n = end.unwrap_or(bytes.len());
-        if self.record.len() + n > ShellLimits::RECORD {
+        if self.record.len() + n > ShellLimits::STDOUT_RECORD {
             return Err(HelperError::LimitExceeded);
         }
         // Preserve line endings for text. JSON permits trailing whitespace.

@@ -61,6 +61,43 @@ async fn cancelled_and_expired_launch_skip_the_program() {
     ));
 }
 
+// Claude Code echoes every tool result, so one stdout record carries a whole
+// base64 screenshot.
+#[test]
+fn shell_output_accepts_a_record_carrying_a_screenshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut line = vec![b'x'; 1024 * 1024];
+    line.push(b'\n');
+    let path = dir.path().join("frame");
+    std::fs::write(&path, &line).unwrap();
+    #[cfg(windows)]
+    let (program, args) = (
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe"),
+        ["/d", "/c", "type"].as_slice(),
+    );
+    #[cfg(unix)]
+    let (program, args) = ("/bin/cat".into(), [].as_slice());
+    let mut args: Vec<std::ffi::OsString> = args.iter().map(|arg: &&str| arg.into()).collect();
+    args.push(path.into());
+    let mut pipes =
+        ShellPipes::spawn(program, args, vec![], dir.path(), CancellationToken::new()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < deadline);
+        match pipes.read().unwrap() {
+            ShellEvent::Record(record) => {
+                assert!(record == line);
+                break;
+            }
+            ShellEvent::Idle { .. } => thread::sleep(Duration::from_millis(1)),
+            ShellEvent::Progress => {}
+            ShellEvent::Exited(status) => panic!("{status}: {}", pipes.diagnostic()),
+        }
+    }
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
