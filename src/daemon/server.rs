@@ -30,17 +30,10 @@ mod persistent;
 #[derive(Clone)]
 pub struct DaemonServer(Arc<Resident>);
 
-struct ShellModelState {
-    selected: Option<String>,
-    model: Option<String>,
-    models: Vec<(String, String)>,
-}
-
 struct Resident {
     host: LocalHost,
     root: PathBuf,
-    active_route: std::sync::Mutex<Option<String>>,
-    shell_model: std::sync::Mutex<ShellModelState>,
+    brain_route: Option<String>,
     overlay: Arc<dyn Overlay>,
     ledger: Arc<JsonlLedger>,
     config: PathBuf,
@@ -206,38 +199,11 @@ impl DaemonServer {
         }
         app.validate().map_err(|_| io::ErrorKind::InvalidData)?;
         let root = default_config_dir().ok_or(io::ErrorKind::NotFound)?;
-        let (shell_selected, shell_current_model, shell_models) = if app.routing.prompt_target
-            == crate::config::PromptTarget::AgentShell
-            && let Some(selected) = app.shell.selected.as_deref()
-            && let Some(profile) = app.shells.get(selected)
-        {
-            let model = profile
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|m| !m.is_empty())
-                .map(str::to_owned);
-            let choices = if profile.kind == crate::connect::descriptor::ShellKind::Agy {
-                crate::config::shell::agy_model_choices(model.as_deref())
-            } else {
-                Vec::new()
-            };
-            (Some(selected.to_owned()), model, choices)
-        } else {
-            (None, None, Vec::new())
-        };
-        let active_route = match RoutePlan::resolve(app, &Catalog::builtin())
+        let brain_route = match RoutePlan::resolve(app, &Catalog::builtin())
             .map_err(io::Error::other)?
             .brain
         {
-            BrainPlan::Disabled => {
-                shell_selected
-                    .as_deref()
-                    .map(|selected| match shell_current_model.as_deref() {
-                        Some(model) => format!("{selected}/{model}"),
-                        None => selected.to_owned(),
-                    })
-            }
+            BrainPlan::Disabled => None,
             BrainPlan::Remote(route) => Some(match route.model {
                 Some(model) => format!("{}/{model}", route.provider_name),
                 None => route.provider_name,
@@ -265,12 +231,7 @@ impl DaemonServer {
             capture: crate::control::ControlConfig::from(app).capture,
             host: LocalHost::new(control).with_monitor(app.control.monitor_id.clone()),
             root,
-            active_route: std::sync::Mutex::new(active_route),
-            shell_model: std::sync::Mutex::new(ShellModelState {
-                selected: shell_selected,
-                model: shell_current_model,
-                models: shell_models,
-            }),
+            brain_route,
             overlay,
             config,
             config_explicit: false,
@@ -518,11 +479,13 @@ impl DaemonServer {
         }
     }
 
-    async fn status(&self) -> Result<DaemonStatus, Failure> {
+    async fn status_with_route(
+        &self,
+    ) -> Result<(DaemonStatus, Option<crate::control::ShellRoute>), Failure> {
         self.sync_recording_settings().await;
-        let (session, still_export, shell) = self.control().client_status().await?;
+        let (session, still_export, shell, route) = self.control().client_status().await?;
         let grant_owner = session.grant_owner;
-        Ok(DaemonStatus {
+        let status = DaemonStatus {
             jpeg_bin_v1: true,
             prompt_report: true,
             controller_v1: true,
@@ -532,7 +495,10 @@ impl DaemonServer {
             still_export,
             grant_owner,
             settings: self.0.settings.borrow().clone(),
-            active_route: self.0.active_route.lock().unwrap().clone(),
+            active_route: route
+                .as_ref()
+                .map(|r| r.label())
+                .or_else(|| self.0.brain_route.clone()),
             active_jobs: 0,
             permission_pending: false,
             instance: Some(self.instance().clone()),
@@ -547,48 +513,48 @@ impl DaemonServer {
                 .voice_device
                 .as_ref()
                 .map_or_else(Default::default, |a| a.voice_device_state()),
-        })
+        };
+        Ok((status, route))
     }
     async fn refresh_panel(&self) {
-        if let Ok(s) = self.status().await {
-            let ledger = self.0.ledger.clone();
-            let root = self.0.root.clone();
-            let (last_trace, available_skins) = tokio::task::spawn_blocking(move || {
-                let last = ledger.latest_spatial_trace(7).unwrap_or_else(|e| {
-                    tracing::warn!(kind = ?e.kind(), "history_read_failed");
-                    None
-                });
-                let skins = SkinCatalog::new(&root)
-                    .and_then(|cat| cat.list_skins())
-                    .unwrap_or_else(|e| {
-                        tracing::warn!(kind = ?e.kind(), "skin_list_failed");
-                        Vec::new()
-                    });
-                (last, skins)
-            })
-            .await
-            .unwrap_or_else(|e| {
-                tracing::error!(panic = e.is_panic(), "panel_refresh_aborted");
-                Default::default()
+        let ledger = self.0.ledger.clone();
+        let root = self.0.root.clone();
+        let (last_trace, available_skins) = tokio::task::spawn_blocking(move || {
+            let last = ledger.latest_spatial_trace(7).unwrap_or_else(|e| {
+                tracing::warn!(kind = ?e.kind(), "history_read_failed");
+                None
             });
-            let (shell_model, shell_models) = {
-                let state = self.0.shell_model.lock().unwrap();
-                (state.model.clone(), state.models.clone())
-            };
-            self.publish_panel(Some(QuickPanel {
-                active_route: s.active_route,
-                shell_model,
-                shell_models,
-                session_state: Some(s.session.state),
-                review: s.session.supervision.as_ref().and_then(|s| s.review),
-                handoff_stop_failed: false,
-                available_skins,
-                last_trace,
-                settings: s.settings,
-                recording: s.recording,
-                watch: s.watch,
-            }));
-        }
+            let skins = SkinCatalog::new(&root)
+                .and_then(|cat| cat.list_skins())
+                .unwrap_or_else(|e| {
+                    tracing::warn!(kind = ?e.kind(), "skin_list_failed");
+                    Vec::new()
+                });
+            (last, skins)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(panic = e.is_panic(), "panel_refresh_aborted");
+            Default::default()
+        });
+        // Read the destination after the ledger lookup. A selection can change while it runs.
+        let Ok((s, route)) = self.status_with_route().await else {
+            return;
+        };
+        self.publish_panel(Some(QuickPanel {
+            active_route: s.active_route,
+            shell_profile: route.as_ref().map(|r| r.profile.clone()),
+            shell_models: route.as_ref().map(|r| r.choices()).unwrap_or_default(),
+            shell_model: route.and_then(|r| r.model),
+            session_state: Some(s.session.state),
+            review: s.session.supervision.as_ref().and_then(|s| s.review),
+            handoff_stop_failed: false,
+            available_skins,
+            last_trace,
+            settings: s.settings,
+            recording: s.recording,
+            watch: s.watch,
+        }));
     }
 
     fn publish_panel(&self, refreshed: Option<QuickPanel>) {
@@ -693,7 +659,7 @@ impl DaemonServer {
                 return Ok(IpcResponse::SessionEvents(events));
             }
             Status | StatusCurrent => {
-                let mut status = self.status().await?;
+                let (mut status, _) = self.status_with_route().await?;
                 if matches!(request, Status) {
                     status.jpeg_bin_v1 = false;
                     status.shell_v1 = false;
@@ -701,6 +667,17 @@ impl DaemonServer {
                     status.shell = None;
                 }
                 return Ok(IpcResponse::Status(status));
+            }
+            Shell(request @ ShellRequest::Select { .. }) => {
+                let response = {
+                    // Serialize destination switches with profile-specific saves.
+                    let _claim = self.0.updates.lock().await;
+                    control.shell(request).await?
+                };
+                if matches!(response, IpcResponse::Accepted) {
+                    self.refresh_panel().await;
+                }
+                return Ok(response);
             }
             Shell(request) => return Ok(control.shell(request).await?),
             StopBound { nonce, client } => {
@@ -955,9 +932,9 @@ impl DaemonServer {
             }
             SetMode(v) => patch.mode = Some(v),
             SetPacing(v) => patch.pacing = Some(v),
-            SetShellModel(model) => {
+            SetShellModel { profile, model } => {
                 return self
-                    .update_shell_model(model)
+                    .update_shell_model(profile, model)
                     .await
                     .unwrap_or_else(Into::into);
             }
@@ -979,20 +956,17 @@ impl DaemonServer {
             .unwrap_or_else(Into::into)
     }
 
-    async fn update_shell_model(&self, model: String) -> Response {
+    async fn update_shell_model(&self, selected: String, model: String) -> Response {
         let _claim = self.0.updates.lock().await;
         let model = model.trim().to_owned();
         if !crate::config::shell::valid_model_id(&model) {
             return Err(Failure::Invalid("invalid_model"));
         }
-        let selected = self
-            .0
-            .shell_model
-            .lock()
-            .unwrap()
-            .selected
-            .clone()
-            .ok_or(Failure::Invalid("shell_unavailable"))?;
+        // A click may have been queued while the panel still showed the old agent.
+        let (_, _, _, route) = self.control().client_status().await?;
+        if route.is_none_or(|r| !r.agy || r.profile != selected) {
+            return Err(Failure::Invalid("shell_unavailable"));
+        }
         let path = self.0.config.clone();
         let save_profile = selected.clone();
         let save_model = model.clone();
@@ -1002,17 +976,8 @@ impl DaemonServer {
         .await
         .map_err(|_| Failure::Invalid("config_save_aborted"))?
         .map_err(Failure::from)?;
-        self.control()
-            .set_shell_model(selected.clone(), model.clone())
-            .await?;
-        {
-            let mut state = self.0.shell_model.lock().unwrap();
-            state.model = Some(model.clone());
-            if !state.models.iter().any(|(id, _)| id == &model) {
-                state.models.insert(0, (model.clone(), model.clone()));
-            }
-        }
-        *self.0.active_route.lock().unwrap() = Some(format!("{selected}/{model}"));
+        self.control().set_shell_model(selected, model).await?;
+        drop(_claim);
         self.refresh_panel().await;
         Ok(IpcResponse::Accepted)
     }

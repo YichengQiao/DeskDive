@@ -1202,7 +1202,12 @@ impl Owner {
                     ) || since.elapsed() < Duration::from_secs(3))
                     .then_some(notice)
                 });
-                let _ = reply.send(Ok((status, notice, self.shell_status())));
+                let _ = reply.send(Ok((
+                    status,
+                    notice,
+                    self.shell_status(),
+                    self.shell_route(),
+                )));
             }
             Control::Shell(request, reply) => {
                 let _ = reply.send(Ok(self.shell_request(request).await));
@@ -1444,29 +1449,12 @@ impl Owner {
             hud_style: self.local_style,
             muted: self.muted,
         };
-        let (active_route, shell_model, shell_models) = if self.config.prompt_target
-            == crate::config::PromptTarget::AgentShell
-            && let Some(selected) = self.config.shell.selected.as_deref()
-            && let Some(profile) = self.config.shells.get(selected)
-        {
-            let model = profile.model.clone();
-            let route = match model.as_deref() {
-                Some(m) => format!("{selected}/{m}"),
-                None => selected.to_owned(),
-            };
-            let choices = if profile.kind == crate::connect::descriptor::ShellKind::Agy {
-                crate::config::shell::agy_model_choices(model.as_deref())
-            } else {
-                Vec::new()
-            };
-            (Some(route), model, choices)
-        } else {
-            (None, None, Vec::new())
-        };
+        let route = self.shell_route();
         let panel = crate::overlay::panel::QuickPanel {
-            active_route,
-            shell_model,
-            shell_models,
+            active_route: route.as_ref().map(ShellRoute::label),
+            shell_profile: route.as_ref().map(|r| r.profile.clone()),
+            shell_models: route.as_ref().map(ShellRoute::choices).unwrap_or_default(),
+            shell_model: route.and_then(|r| r.model),
             session_state: Some(self.status.state),
             review: Some(self.review_status()),
             handoff_stop_failed: self.handoff_stop_failed,
@@ -1507,10 +1495,8 @@ impl Owner {
             SetPacing(pacing) => {
                 self.config.pacing = pacing;
             }
-            SetShellModel(model) => {
-                if let Some(selected) = self.config.shell.selected.clone() {
-                    let _ = self.apply_shell_model(&selected, model);
-                }
+            SetShellModel { profile, model } => {
+                let _ = self.apply_shell_model(&profile, model);
             }
             SetLocale(locale) => {
                 self.local_locale = locale;
@@ -1536,10 +1522,29 @@ impl Owner {
         self.refresh_local_panel();
     }
 
+    fn shell_route(&self) -> Option<ShellRoute> {
+        if self.binding.kind != SurfaceKind::Native || !self.shell_selected() {
+            return None;
+        }
+        let selected = self.config.shell.selected.as_ref()?;
+        let profile = self.config.shells.get(selected)?;
+        Some(ShellRoute {
+            profile: selected.clone(),
+            model: profile.model.as_deref().map(|id| id.trim().to_owned()),
+            agy: profile.kind == crate::connect::descriptor::ShellKind::Agy,
+        })
+    }
+
     fn apply_shell_model(&mut self, profile_name: &str, model: String) -> Result<(), ControlError> {
         let model = model.trim().to_owned();
         if !crate::config::shell::valid_model_id(&model) {
             return Err(ControlError::InvalidRequest("invalid_model".into()));
+        }
+        if self
+            .shell_route()
+            .is_none_or(|r| r.profile != profile_name || !r.agy)
+        {
+            return Err(ControlError::InvalidRequest("shell_unavailable".into()));
         }
         let Some(profile) = self.config.shells.get_mut(profile_name) else {
             return Err(ControlError::InvalidRequest("shell_unavailable".into()));

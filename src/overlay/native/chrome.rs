@@ -208,7 +208,7 @@ impl Chrome {
             Some(
                 PanelAction::SetMode(_)
                     | PanelAction::SetPacing(_)
-                    | PanelAction::SetShellModel(_)
+                    | PanelAction::SetShellModel { .. }
                     | PanelAction::SetLocale(_)
                     | PanelAction::SelectSkin(_)
             ) | None

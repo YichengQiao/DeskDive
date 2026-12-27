@@ -25,7 +25,10 @@ pub enum PanelAction {
     SetHudAnchor(HudAnchor),
     SetMode(ExecutionMode),
     SetPacing(ActionPacing),
-    SetShellModel(String),
+    SetShellModel {
+        profile: String,
+        model: String,
+    },
     StartRecording,
     StopRecording,
     ReplayHistory {
@@ -40,6 +43,7 @@ pub enum PanelAction {
 pub struct QuickPanel {
     pub settings: RuntimeSettings,
     pub active_route: Option<String>,
+    pub shell_profile: Option<String>,
     pub shell_model: Option<String>,
     pub shell_models: Vec<(String, String)>,
     pub available_skins: Vec<SkinId>,
@@ -747,6 +751,7 @@ mod tests {
         let mut fonts = font_system();
         let model = QuickPanel {
             active_route: Some("agy/gemini-4-neon-low".into()),
+            shell_profile: Some("agy".into()),
             shell_model: Some("gemini-4-neon-low".into()),
             shell_models: vec![
                 ("gemini-4-neon-low".into(), "Gemini Neon (Low)".into()),
@@ -765,13 +770,19 @@ mod tests {
             .unwrap();
         let carbon = target(
             &choices,
-            PanelTarget::Action(PanelAction::SetShellModel("gemini-4-carbon-low".into())),
+            PanelTarget::Action(PanelAction::SetShellModel {
+                profile: "agy".into(),
+                model: "gemini-4-carbon-low".into(),
+            }),
         );
         assert_eq!(
             popover.click(&choices, carbon.x + 2, carbon.y + 2),
             (
                 true,
-                Some(PanelAction::SetShellModel("gemini-4-carbon-low".into()))
+                Some(PanelAction::SetShellModel {
+                    profile: "agy".into(),
+                    model: "gemini-4-carbon-low".into()
+                })
             )
         );
     }

@@ -3503,3 +3503,98 @@ async fn obsolete_status_owner_cannot_be_used_as_execution_authority() {
         matches!(server.request(request).await, IpcResponse::Error { code, .. } if code == "shell_unavailable")
     );
 }
+
+#[tokio::test]
+async fn panel_model_follows_the_current_shell_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let source = r#"version = 1
+[routing]
+prompt_target = 'agent_shell'
+[shell]
+selected = 'work'
+[shells.work]
+kind = 'agy'
+desktop = 'off'
+model = 'work-default'
+[shells.lab]
+kind = 'agy'
+desktop = 'off'
+model = 'lab-default'
+[shells.other]
+kind = 'claude'
+desktop = 'off'
+"#;
+    std::fs::write(&path, source).unwrap();
+    let app = AppConfig::from_file(&path).unwrap();
+    let control = Arc::new(support::Harness::default())
+        .start_with_config(deskdive::control::ControlConfig::from(&app))
+        .await;
+    let server = DaemonServer::new(
+        control,
+        Arc::new(FakeOverlay::new()),
+        path.clone(),
+        &app,
+        JsonlLedger::new(dir.path().join("ledger")).unwrap(),
+    )
+    .unwrap();
+
+    let select = |name: &str| {
+        server.request(IpcRequest::Shell(ShellRequest::Select {
+            profile: name.into(),
+        }))
+    };
+    let pick = |profile: &str, model: &str| {
+        server.panel_action(PanelAction::SetShellModel {
+            profile: profile.into(),
+            model: model.into(),
+        })
+    };
+    let check = async |selected: &str, route: Option<&str>| {
+        let IpcResponse::Status(s) = server.request(IpcRequest::StatusCurrent).await else {
+            panic!()
+        };
+        assert_eq!(
+            s.shell.unwrap().selected.as_deref().unwrap_or_default(),
+            selected
+        );
+        assert_eq!(s.active_route.as_deref(), route);
+    };
+    check("work", Some("work/work-default")).await;
+    assert_eq!(select("lab").await, IpcResponse::Accepted);
+    check("lab", Some("lab/lab-default")).await;
+    // A click queued on the previous panel must not write to either profile.
+    assert!(matches!(
+        pick("work", "gemini-4-neon-low").await,
+        IpcResponse::Error { .. }
+    ));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    assert_eq!(
+        pick("lab", "gemini-4-carbon-low").await,
+        IpcResponse::Accepted
+    );
+    check("lab", Some("lab/gemini-4-carbon-low")).await;
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let doc = saved.parse::<toml::Table>().unwrap();
+    assert_eq!(
+        doc["shells"]["work"]["model"].as_str(),
+        Some("work-default")
+    );
+    assert_eq!(
+        doc["shells"]["lab"]["model"].as_str(),
+        Some("gemini-4-carbon-low")
+    );
+    for (target, route, click) in [("", None, "lab"), ("other", Some("other"), "other")] {
+        assert_eq!(select(target).await, IpcResponse::Accepted);
+        check(target, route).await;
+        assert!(matches!(
+            pick(click, "gemini-4-neon-low").await,
+            IpcResponse::Error { .. }
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    }
+    assert_eq!(select("work").await, IpcResponse::Accepted);
+    check("work", Some("work/work-default")).await;
+    assert_eq!(select("lab").await, IpcResponse::Accepted);
+    check("lab", Some("lab/gemini-4-carbon-low")).await;
+}

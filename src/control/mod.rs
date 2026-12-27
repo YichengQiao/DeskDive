@@ -1165,10 +1165,35 @@ impl CommandReply {
 }
 
 // Session controls stay available while a serialized desktop operation is pending.
+/// Read-only selection taken in the same Owner turn as ShellStatus.
+pub(crate) struct ShellRoute {
+    pub(crate) profile: String,
+    pub(crate) model: Option<String>,
+    pub(crate) agy: bool,
+}
+
+impl ShellRoute {
+    pub(crate) fn label(&self) -> String {
+        match &self.model {
+            Some(model) => format!("{}/{model}", self.profile),
+            None => self.profile.clone(),
+        }
+    }
+
+    pub(crate) fn choices(&self) -> Vec<(String, String)> {
+        if self.agy {
+            crate::config::shell::agy_model_choices(self.model.as_deref())
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 type ClientStatus = (
     ControlStatus,
     Option<StillExportNotice>,
     Option<crate::daemon::ShellStatus>,
+    Option<ShellRoute>,
 );
 
 enum Control {

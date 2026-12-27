@@ -629,7 +629,12 @@ impl Sheet<'_> {
                     self.row(
                         name,
                         None,
-                        Some(Action(SetShellModel(id.clone()))),
+                        model.shell_profile.as_ref().map(|profile| {
+                            Action(SetShellModel {
+                                profile: profile.clone(),
+                                model: id.clone(),
+                            })
+                        }),
                         model.shell_model.as_deref() == Some(id.as_str()),
                         None,
                     );
