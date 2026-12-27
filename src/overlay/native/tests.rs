@@ -1410,12 +1410,12 @@ fn audit_live_stop_is_fixed_in_display_pixels() {
                 let left = l.bounds.x - host.x;
                 let right = (host.x + host.width as i32) - (l.bounds.x + l.bounds.width as i32);
                 assert!((left - right).abs() <= 1);
-                let mut stop = l.stop.unwrap();
-                assert!(stop.width.abs_diff((32. * l.scale).round() as u32) <= 1);
-                assert!(stop.height.abs_diff((32. * l.scale).round() as u32) <= 1);
-                stop.x += l.bounds.x;
-                stop.y += l.bounds.y;
-                assert_eq!(*reference.get_or_insert(stop), stop);
+                let mut ctl = l.stop.or(l.resume).unwrap();
+                assert!(ctl.width.abs_diff((32. * l.scale).round() as u32) <= 1);
+                assert!(ctl.height.abs_diff((32. * l.scale).round() as u32) <= 1);
+                ctl.x += l.bounds.x;
+                ctl.y += l.bounds.y;
+                assert_eq!(*reference.get_or_insert(ctl), ctl);
             }
         }
     }
@@ -2502,11 +2502,7 @@ fn paused_sheet_replaces_the_reason_without_displacing_narrow_controls() {
     show(&mut hud, PillState::Paused);
     hud.request(Command::TogglePanel).unwrap();
     let original = hud.layout.as_ref().unwrap();
-    let controls = (
-        original.bounds,
-        original.resume.unwrap(),
-        original.stop.unwrap(),
-    );
+    let controls = (original.bounds, original.editor, original.resume.unwrap());
     let sheet = |hud: &Hud<TestSurfaces>| hud.chrome.view.as_ref().unwrap().pixels.clone();
     let plain = sheet(&hud);
     let mut previous = plain.clone();
@@ -2529,7 +2525,7 @@ fn paused_sheet_replaces_the_reason_without_displacing_narrow_controls() {
         assert!(current.data() != previous.data(), "{cause:?}");
         let layout = hud.layout.as_ref().unwrap();
         assert_eq!(
-            (layout.bounds, layout.resume.unwrap(), layout.stop.unwrap()),
+            (layout.bounds, layout.editor, layout.resume.unwrap()),
             controls
         );
         previous = current;
@@ -2661,8 +2657,8 @@ fn reverse_root_down_keeps_provenance_and_never_duplicates_stop() {
     hud.windows.inputs.extend(down(stop, 202));
     hud.poll().unwrap();
     assert_eq!(
-        events.next().now_or_never().unwrap().unwrap().unwrap(),
-        OverlayEvent::StopClicked
+        actions.next().now_or_never(),
+        Some(Some(PanelAction::Pause))
     );
     assert!(events.next().now_or_never().is_none());
 }
@@ -2764,7 +2760,7 @@ fn posture_and_handoff_survive_transient_notices_and_preserve_stop() {
                 && message.contains(ui.text(MsgKey::ReviewLocalResumeRequired))
         );
         assert!(!message.contains(ui.text(MsgKey::ReviewStrictEntry)));
-        assert!(layout.resume.is_some() && layout.stop.is_some());
+        assert!(layout.resume.is_some() && layout.editor.is_some());
     }
 }
 
@@ -3110,22 +3106,20 @@ async fn delayed_local_cancel_cannot_dismiss_a_replacement_review() {
 
 #[tokio::test(start_paused = true)]
 async fn delayed_local_stop_survives_dpi_redraw_in_running_and_paused() {
-    for pill in [PillState::Running, PillState::Paused] {
-        let mut hud = live_on(1920, 96);
-        let mut events = hud.events.stream();
-        show(&mut hud, pill);
-        let stop = click(hud.layout.as_ref().unwrap().stop);
-        tokio::time::advance(Duration::from_millis(1)).await;
-        redraw(&mut hud, 120);
-        tokio::time::advance(LAYOUT_SETTLE + Duration::from_millis(1)).await;
-        hud.windows.inputs.push(stop);
-        hud.poll().unwrap();
-        assert_eq!(
-            events.next().now_or_never().unwrap().unwrap().unwrap(),
-            OverlayEvent::StopClicked
-        );
-        assert!(events.next().now_or_never().is_none());
-    }
+    let mut hud = live_on(1920, 96);
+    let mut events = hud.events.stream();
+    show(&mut hud, PillState::Running);
+    let stop = click(hud.layout.as_ref().unwrap().stop);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    redraw(&mut hud, 120);
+    tokio::time::advance(LAYOUT_SETTLE + Duration::from_millis(1)).await;
+    hud.windows.inputs.push(stop);
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+    assert!(events.next().now_or_never().is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -4162,7 +4156,23 @@ fn double_click_quits_deskdive_from_pill_and_companion_while_preserving_buttons(
     show(&mut hud, PillState::Ready);
     assert_eq!(hud.options.style, HudStyle::Pill);
 
-    // Double-clicking Stop triggers StopClicked and never quits DeskDive.
+    // Double-clicking Pause in Ready triggers Pause and never quits DeskDive.
+    let pause_btn = center(hud.layout.as_ref().unwrap().stop.unwrap());
+    hud.windows.inputs.push(UiInput::PillDoubleClick(
+        pause_btn.0,
+        pause_btn.1,
+        InputSource::Physical,
+        Instant::now(),
+    ));
+    hud.poll().unwrap();
+    assert_eq!(
+        actions.next().now_or_never(),
+        Some(Some(PanelAction::Pause))
+    );
+    assert!(events.next().now_or_never().is_none());
+
+    // Double-clicking Stop in Running triggers StopClicked and never quits DeskDive.
+    show(&mut hud, PillState::Running);
     let stop = center(hud.layout.as_ref().unwrap().stop.unwrap());
     hud.windows.inputs.push(UiInput::PillDoubleClick(
         stop.0,
@@ -4176,6 +4186,7 @@ fn double_click_quits_deskdive_from_pill_and_companion_while_preserving_buttons(
         OverlayEvent::StopClicked
     );
     assert!(actions.next().now_or_never().is_none());
+    show(&mut hud, PillState::Ready);
 
     // Double-clicking Voice/Mic button toggles mute and never quits DeskDive.
     let voice = center(hud.layout.as_ref().unwrap().editor.unwrap());

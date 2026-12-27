@@ -269,6 +269,7 @@ pub(super) struct InteractiveLayout {
     resume: Option<Rect>,
     orb: Rect,
     pub stop: Option<(Rect, Rect)>,
+    pub stop_pauses: bool,
     pub confirm: Option<(Rect, Rect)>,
     cancel: Option<Rect>,
     pub review: Option<(u64, u64)>,
@@ -407,6 +408,7 @@ impl PillLayout {
                 StatusMicMuted,
                 StatusRunning,
                 StatusPausedShort,
+                StatusStopped,
                 PhaseThinking,
                 PhaseLocating,
                 PhaseMoving,
@@ -418,8 +420,6 @@ impl PillLayout {
             ];
             if let Some(key) = notice {
                 labels.fill(key);
-            } else if stopped {
-                labels.fill(StatusStopped);
             }
             let longest = labels
                 .iter()
@@ -428,14 +428,8 @@ impl PillLayout {
                 .unwrap()
                 .max(56);
             let available = (host.width as f32 / s).floor() as u32;
-            let secondary = !stopped && (can_edit || paused) && 92 + longest + stop_w <= available;
-            let reserved = if stopped {
-                54
-            } else if secondary {
-                92 + stop_w
-            } else {
-                54 + stop_w
-            };
+            let secondary = (can_edit || paused || stopped) && 92 + longest + stop_w <= available;
+            let reserved = if secondary { 92 + stop_w } else { 54 + stop_w };
             let live_w = (reserved + longest).min(available);
             let w = if editing { 448.min(available) } else { live_w };
             let h = if !editing && live_w < reserved + longest && host.height >= px(64) {
@@ -455,19 +449,16 @@ impl PillLayout {
             };
             l.orb = control(5, 32);
             l.status = rect(px(38), 0, px(w - reserved + 38) - px(38), px(h));
-            if !stopped {
-                let x = w - 6 - stop_w;
+            let x = w - 6 - stop_w;
+            if paused || stopped {
+                l.resume = Some(control(x, stop_w));
+            } else {
                 l.stop = Some(control(x, stop_w));
-                if editing {
-                    l.editor = Some(control(38, x - 46));
-                } else if secondary {
-                    let action = control(x - 38, 32);
-                    if paused {
-                        l.resume = Some(action);
-                    } else {
-                        l.editor = Some(action);
-                    }
-                }
+            }
+            if editing {
+                l.editor = Some(control(38, x - 46));
+            } else if secondary {
+                l.editor = Some(control(x - 38, 32));
             }
             l.place_pill(options.top_offset, None, None);
             return l;
@@ -548,7 +539,12 @@ impl PillLayout {
         self.bounds.x -= delta;
         self.bounds.width = width;
         self.status.width = self.status.width.saturating_add_signed(delta);
-        for control in self.editor.iter_mut().chain(&mut self.stop) {
+        for control in self
+            .editor
+            .iter_mut()
+            .chain(&mut self.stop)
+            .chain(&mut self.resume)
+        {
             control.x += delta;
         }
         width < cap
@@ -840,6 +836,8 @@ impl PillLayout {
             resume: self.resume,
             orb: self.orb,
             stop: self.stop.map(local_and_screen),
+            stop_pauses: self.card.is_none()
+                && matches!(state, PillState::Listening | PillState::Ready),
             confirm: self.confirm.map(local_and_screen),
             cancel: self.cancel,
             review: match state {
@@ -882,7 +880,9 @@ impl PillLayout {
         }
         // The compact surface routes its only hit through the Quick Panel.
         // It has no editor, resume control or standalone Stop button.
-        self.stop?;
+        if self.stop.is_none() && self.resume.is_none() && self.editor.is_none() {
+            return None;
+        }
         if hit(self.resume) {
             return Some(ResumeClicked {
                 verified_origin: source == crate::desktop::InputSource::Physical,
@@ -1026,8 +1026,15 @@ mod tests {
                         );
                         regions.push(r);
                     }
-                    let r = l.stop.unwrap();
+                    let r = l.stop.or(l.resume).unwrap();
                     let edge = r.x + r.width as i32;
+                    let expected = if l.stop.is_some() {
+                        Some(OverlayEvent::StopClicked)
+                    } else {
+                        Some(OverlayEvent::ResumeClicked {
+                            verified_origin: true,
+                        })
+                    };
                     assert_eq!(
                         l.hit_test(
                             &s.pill,
@@ -1036,7 +1043,7 @@ mod tests {
                             now,
                             crate::desktop::InputSource::Physical
                         ),
-                        Some(OverlayEvent::StopClicked)
+                        expected
                     );
                     assert_eq!(
                         l.hit_test(
@@ -1061,21 +1068,22 @@ mod tests {
             PillState::Listening,
             PillState::Running,
             PillState::Paused,
+            PillState::Terminated,
             PillState::Editing,
         ] {
             let scene = Scene { pill, ..scene() };
             let l = PillLayout::new(&scene, scene.bounds);
-            let stop = l.stop.unwrap();
+            let right_ctl = l.stop.or(l.resume).unwrap();
             assert_eq!(l.bounds.height, 44);
             assert_eq!(
-                *edge.get_or_insert(l.bounds.x + stop.x),
-                l.bounds.x + stop.x
+                *edge.get_or_insert(l.bounds.x + right_ctl.x),
+                l.bounds.x + right_ctl.x
             );
             if scene.pill == PillState::Editing {
                 assert_eq!(l.bounds.width, 448);
             } else {
                 assert!((180..320).contains(&l.bounds.width));
-                assert!(l.editor.or(l.resume).is_some());
+                assert!(l.editor.is_some());
             }
         }
     }

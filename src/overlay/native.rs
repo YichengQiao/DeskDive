@@ -1272,7 +1272,11 @@ impl<S: Surfaces> Hud<S> {
             let now = Instant::now();
             self.pill_presented_instant = Some(now);
             let until = now + LAYOUT_SETTLE;
-            if let Some((local, screen)) = self.displayed.and_then(|old| old.stop) {
+            if let Some((local, screen)) = self
+                .displayed
+                .filter(|old| !old.stop_pauses)
+                .and_then(|old| old.stop)
+            {
                 if self.prior_stops.len() == 8 {
                     self.prior_stops.remove(0);
                 }
@@ -1545,11 +1549,14 @@ impl<S: Surfaces> Hud<S> {
             )
         };
         let face = layout(notice);
-        // A long explanation must not cost the operator the Resume target.
-        if scene.pill == PillState::Paused && notice.is_some() && face.resume.is_none() {
+        // A long explanation must not cost the operator the Resume or Mic targets.
+        if scene.pill == PillState::Paused
+            && notice.is_some()
+            && (face.resume.is_none() || face.editor.is_none())
+        {
             if self.context.error_pause && self.context.pause_cause.is_none() {
                 let compact = layout(Some(crate::i18n::MsgKey::StatusPausedErrorShort));
-                if compact.resume.is_some() {
+                if compact.resume.is_some() && compact.editor.is_some() {
                     return Ok(compact);
                 }
             }
@@ -2170,6 +2177,21 @@ impl<S: Surfaces> Hud<S> {
             && point == local
             && event == Some(OverlayEvent::StopClicked)
             && (!predates || stationary_stop_screen);
+        let pause_pill = current_stop
+            && !old_stop
+            && !displayed_stop
+            && layout.card.is_none()
+            && matches!(state, PillState::Listening | PillState::Ready);
+        if pause_pill {
+            if !active || predates || point != local || !current {
+                return Ok(());
+            }
+            self.chrome.cancel_drag();
+            self.chrome.close();
+            self.context.voice_line = None;
+            self.shared.actions.send(PanelAction::Pause);
+            return Ok(());
+        }
         if old_stop || displayed_stop || current_stop {
             return self.emit(OverlayEvent::StopClicked);
         }

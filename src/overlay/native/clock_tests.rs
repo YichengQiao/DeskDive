@@ -573,7 +573,7 @@ async fn trusted_scroll_expires_with_the_displayed_review_and_never_moves_decisi
 
 #[tokio::test(start_paused = true)]
 async fn identical_replacement_rejects_the_previous_down_without_losing_stop() {
-    let mut h = hud(PillState::Ready);
+    let mut h = hud(PillState::Running);
     h.request(Command::Style(HudStyle::Pill)).unwrap();
     let mut actions = h.shared.actions.stream();
     let mut events = h.events.stream();

@@ -13,9 +13,8 @@ use crate::{
         OverlayError,
         foreground::target_key,
         render::{
-            AMBER as PAUSE, INK, MUTED as SECONDARY, OBSIDIAN, OrbTone, PURE_WHITE, VIOLET_ACCENT,
-            VIOLET_DEEP, draw_buffer, draw_cloud_medallion, draw_ready_emblem, face, fill,
-            fill_stop_pill, rounded, stroke,
+            AMBER as PAUSE, INK, MUTED as SECONDARY, OBSIDIAN, PURE_WHITE, VIOLET_ACCENT,
+            draw_app_cloud_logo, draw_buffer, face, fill, fill_stop_pill, rounded, stroke,
         },
     },
     recording::{RecordingErrorCode, RecordingState, RecordingStatus},
@@ -161,7 +160,7 @@ impl Label {
 
 #[derive(Clone, Copy)]
 enum Symbol {
-    Status(SessionState),
+    Status,
     Pause,
     Resume,
     Mic(bool),
@@ -255,7 +254,7 @@ impl Sheet<'_> {
         let status = self.label(panel.status_label(), Type::Value, right - 38.);
         let height = status.height;
         let center = 14. + height / 2.;
-        self.icon(Symbol::Status(panel.state()), 16., center);
+        self.icon(Symbol::Status, 16., center);
         self.text(status, 38., 14., INK);
         self.y = 18. + height;
         let mut room = right - 38.;
@@ -1019,52 +1018,14 @@ impl Symbol {
         };
         let cx = x + 8. * s;
         let cy = y + 8. * s;
-        let cloud_cy = 8.65;
-        let circle = |r| PathBuilder::from_circle(cx, cy + 0.65 * s, r * s).unwrap();
         match self {
-            Self::Status(SessionState::Paused) => {
-                draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Paused);
-                for dx in [-1.2_f32, 1.2] {
-                    line(
-                        dst,
-                        &[(8. + dx, cloud_cy - 1.6), (8. + dx, cloud_cy + 1.6)],
-                        OBSIDIAN,
-                        1.3,
-                    );
-                }
+            Self::Status => {
+                draw_app_cloud_logo(dst, cx, cy, 8.2 * s, s);
             }
             Self::Pause => {
                 for x in [5., 11.] {
                     line(dst, &[(x, 3.), (x, 13.)], OBSIDIAN, 2.6);
                 }
-            }
-            Self::Status(SessionState::Listening) => {
-                draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Violet);
-                for (dx, h, col) in [
-                    (-1.7_f32, 0.95_f32, VIOLET_ACCENT),
-                    (0., 1.75, VIOLET_DEEP),
-                    (1.7, 0.95, VIOLET_ACCENT),
-                ] {
-                    line(
-                        dst,
-                        &[(8. + dx, cloud_cy - h), (8. + dx, cloud_cy + h)],
-                        col,
-                        1.1,
-                    );
-                }
-            }
-            Self::Status(SessionState::Running) => {
-                draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Running);
-                fill(dst, &circle(2.1), VIOLET_ACCENT);
-                fill(dst, &circle(0.85), PURE_WHITE);
-            }
-            Self::Status(SessionState::Terminated) => {
-                draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Stopped);
-                fill(dst, &circle(1.6), SECONDARY);
-            }
-            Self::Status(_) => {
-                draw_cloud_medallion(dst, cx, cy, 8.2 * s, s, OrbTone::Violet);
-                draw_ready_emblem(dst, cx, cy, 8.2 * s, s);
             }
             Self::Stop => {
                 let inset = (3. * s).round() as i32;

@@ -33,7 +33,6 @@ pub(super) const VIOLET_ACCENT: Color = Color::rgb(124, 58, 237);
 pub(super) const VIOLET_DEEP: Color = Color::rgb(109, 40, 217);
 pub(super) const PILL_TEXT_PT: f32 = 12.0;
 pub(super) const PILL_FONT_SCALE: f32 = PILL_TEXT_PT / 14.0;
-const VOICE_ACTIVE_BAR: Color = Color::rgb(232, 121, 249);
 const EDITOR_MARK: Color = Color::rgb(147, 88, 252);
 const EDITOR_CARET: Color = Color::rgb(124, 58, 237);
 const CARD_BODY: Color = Color::rgb(252, 251, 255);
@@ -78,29 +77,13 @@ fn line_path(a: (f32, f32), b: (f32, f32)) -> Option<Path> {
     p.finish()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum OrbTone {
-    Violet,
-    Running,
-    Paused,
-    Muted,
-    Stopped,
-}
-
 fn sk_color(r: u8, g: u8, b: u8, a: u8) -> SkColor {
     SkColor::from_rgba8(r, g, b, a)
 }
 
-/// Paint a rounded-squircle badge matching the DeskDive App icon:
-/// deep indigo -> electric violet gradient tile with a snow-white cloud silhouette.
-pub(super) fn draw_cloud_medallion(
-    pixels: &mut Pixmap,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    s: f32,
-    tone: OrbTone,
-) {
+/// Paint the static DeskDive App cloud logo badge centered at `(cx, cy)`:
+/// deep indigo -> electric violet squircle with snow-white cloud and three violet soundwave bars.
+pub(super) fn draw_app_cloud_logo(pixels: &mut Pixmap, cx: f32, cy: f32, radius: f32, s: f32) {
     let tile_rect = Rect {
         x: (cx - radius).round() as i32,
         y: (cy - radius).round() as i32,
@@ -110,43 +93,12 @@ pub(super) fn draw_cloud_medallion(
     let Some(tile_path) = rounded(tile_rect, radius * 0.46) else {
         return;
     };
-    let (tile_stops, glow_color, rim_color, cloud_top, cloud_bot) = match tone {
-        OrbTone::Violet | OrbTone::Running => (
-            [
-                GradientStop::new(0.0, sk_color(20, 15, 38, 255)),
-                GradientStop::new(0.55, sk_color(54, 24, 118, 255)),
-                GradientStop::new(1.0, sk_color(109, 40, 217, 255)),
-            ],
-            sk_color(167, 139, 250, 92),
-            Color::rgba(237, 233, 254, 118),
-            sk_color(255, 255, 255, 255),
-            sk_color(238, 230, 255, 255),
-        ),
-        OrbTone::Paused => (
-            [
-                GradientStop::new(0.0, sk_color(17, 15, 28, 255)),
-                GradientStop::new(0.58, sk_color(38, 32, 62, 255)),
-                GradientStop::new(1.0, sk_color(68, 58, 102, 255)),
-            ],
-            sk_color(148, 134, 198, 62),
-            Color::rgba(237, 233, 254, 96),
-            sk_color(255, 255, 255, 255),
-            sk_color(236, 233, 246, 255),
-        ),
-        OrbTone::Muted | OrbTone::Stopped => (
-            [
-                GradientStop::new(0.0, sk_color(236, 234, 246, 255)),
-                GradientStop::new(0.6, sk_color(219, 214, 236, 255)),
-                GradientStop::new(1.0, sk_color(202, 196, 224, 255)),
-            ],
-            sk_color(255, 255, 255, 50),
-            Color::rgba(94, 88, 118, 108),
-            sk_color(255, 255, 255, 255),
-            sk_color(246, 244, 252, 255),
-        ),
-    };
+    let tile_stops = [
+        GradientStop::new(0.0, sk_color(20, 15, 38, 255)),
+        GradientStop::new(0.55, sk_color(54, 24, 118, 255)),
+        GradientStop::new(1.0, sk_color(109, 40, 217, 255)),
+    ];
 
-    // Diagonal obsidian-indigo -> electric-violet squircle background.
     if let Some(shader) = LinearGradient::new(
         Point::from_xy(cx - radius, cy - radius),
         Point::from_xy(cx + radius, cy + radius),
@@ -170,14 +122,13 @@ pub(super) fn draw_cloud_medallion(
         fill(pixels, &tile_path, VIOLET_DEEP);
     }
 
-    // Soft ambient radial violet aura behind the cloud.
     if let Some(shader) = RadialGradient::new(
         Point::from_xy(cx, cy - radius * 0.04),
         0.0,
         Point::from_xy(cx, cy),
         radius * 0.92,
         vec![
-            GradientStop::new(0.0, glow_color),
+            GradientStop::new(0.0, sk_color(167, 139, 250, 92)),
             GradientStop::new(1.0, sk_color(109, 40, 217, 0)),
         ],
         SpreadMode::Pad,
@@ -198,7 +149,6 @@ pub(super) fn draw_cloud_medallion(
         );
     }
 
-    // Sculpted cloud silhouette matching DeskDive.app's AppIcon.
     let draw_cloud = |pixels: &mut Pixmap, ox: f32, oy: f32, paint: &Paint<'_>| {
         let circles = [
             (0.0_f32, -0.15_f32, 0.36_f32),
@@ -225,17 +175,15 @@ pub(super) fn draw_cloud_medallion(
         }
     };
 
-    // Subtle grounding shadow beneath the snow-white cloud.
     let shadow_paint = paint(Color::rgba(20, 12, 48, 72));
     draw_cloud(pixels, 0.0, 0.06 * radius, &shadow_paint);
 
-    // Luminous snow-white -> pale-orchid cloud fill.
     if let Some(shader) = LinearGradient::new(
         Point::from_xy(cx, cy - 0.50 * radius),
         Point::from_xy(cx, cy + 0.42 * radius),
         vec![
-            GradientStop::new(0.0, cloud_top),
-            GradientStop::new(1.0, cloud_bot),
+            GradientStop::new(0.0, sk_color(255, 255, 255, 255)),
+            GradientStop::new(1.0, sk_color(238, 230, 255, 255)),
         ],
         SpreadMode::Pad,
         Transform::identity(),
@@ -251,8 +199,27 @@ pub(super) fn draw_cloud_medallion(
         draw_cloud(pixels, 0.0, 0.0, &cloud_paint);
     }
 
-    // Crisp glass rim border around the squircle tile.
-    stroke(pixels, &tile_path, rim_color, (0.85 * s).max(0.85));
+    let cloud_y = cy + radius * 0.08;
+    let k = radius / (11.8 * s);
+    for (dx, h, w, color) in [
+        (-2.6_f32, 1.45_f32, 1.5_f32, VIOLET_ACCENT),
+        (0.0, 2.55, 2.0, VIOLET_DEEP),
+        (2.6, 1.45, 1.5, VIOLET_ACCENT),
+    ] {
+        if let Some(path) = line_path(
+            (cx + dx * s * k, cloud_y - h * s * k),
+            (cx + dx * s * k, cloud_y + h * s * k),
+        ) {
+            stroke(pixels, &path, color, w * k * s);
+        }
+    }
+
+    stroke(
+        pixels,
+        &tile_path,
+        Color::rgba(237, 233, 254, 118),
+        (0.85 * s).max(0.85),
+    );
 }
 
 /// Paint a sleek satin obsidian-black capsule for Stop controls.
@@ -315,21 +282,6 @@ pub(super) fn fill_violet_cta(pixels: &mut Pixmap, rect: Rect, path: &Path, s: f
         Color::rgba(255, 255, 255, 86),
         (1. * s).max(0.9),
     );
-}
-
-/// Draw the crisp electric-violet dive emblem inside the snow-white cloud icon.
-pub(super) fn draw_ready_emblem(pixels: &mut Pixmap, cx: f32, cy: f32, r: f32, s: f32) {
-    let wy = cy + r * 0.08;
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx - r * 0.17, wy - r * 0.18);
-    pb.line_to(cx + r * 0.23, wy - r * 0.01);
-    pb.line_to(cx + r * 0.02, wy + r * 0.06);
-    pb.line_to(cx - r * 0.06, wy + r * 0.24);
-    pb.close();
-    if let Some(path) = pb.finish() {
-        fill(pixels, &path, VIOLET_DEEP);
-        stroke(pixels, &path, VIOLET_ACCENT, (0.8 * s).max(0.7));
-    }
 }
 
 fn fill_shell_interior(
@@ -1619,27 +1571,10 @@ impl Renderer {
                     );
                 }
             };
-            let pencil = |p: &mut Pixmap, px_x: f32, px_y: f32, scale_k: f32, color: Color| {
-                let k = s * scale_k;
-                segment(
-                    p,
-                    (px_x - 4.4 * k, px_y + 4.4 * k),
-                    (px_x + 3.4 * k, px_y - 3.4 * k),
-                    color,
-                    2.4 * scale_k,
-                );
-                segment(
-                    p,
-                    (px_x + 5.2 * k, px_y - 5.2 * k),
-                    (px_x + 5.4 * k, px_y - 5.4 * k),
-                    color,
-                    2.4 * scale_k,
-                );
-            };
+            // Keep the DeskDive App cloud logo fixed across every floating pill state.
+            draw_app_cloud_logo(&mut p, x, y, orb_r, s);
             if let Some(r) = layout.editor {
                 if *state == PillState::Editing {
-                    draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Violet);
-                    pencil(&mut p, x, y + orb_r * 0.08, 0.56, VIOLET_DEEP);
                     if let Some(well) = rounded(r, (r.height as f32 * 0.42).min(12. * s)) {
                         fill(&mut p, &well, Color::rgba(255, 255, 255, 240));
                         stroke(
@@ -1659,6 +1594,17 @@ impl Renderer {
                     );
                 } else {
                     action_chip(&mut p, r, !layout.muted);
+                    if !layout.muted
+                        && voice.is_some()
+                        && let Some(ring) = rounded(r, r.height as f32 * 0.5)
+                    {
+                        stroke(
+                            &mut p,
+                            &ring,
+                            Color::rgba(232, 121, 249, 255),
+                            (1.6 * s).max(1.4),
+                        );
+                    }
                     mic_button(
                         &mut p,
                         r.x as f32 + r.width as f32 / 2.,
@@ -1667,125 +1613,23 @@ impl Renderer {
                     );
                 }
             }
-            let cloud_y = y + orb_r * 0.08;
             let key = match state {
-                PillState::Listening | PillState::Ready if layout.muted => {
-                    draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Muted);
-                    let k = orb_r / (11.8 * s);
-                    for (dx, h) in [(-2.4_f32, 1.4), (0., 2.3), (2.4, 1.4)] {
-                        segment(
-                            &mut p,
-                            (x + dx * s * k, cloud_y - h * s * k),
-                            (x + dx * s * k, cloud_y + h * s * k),
-                            MUTED,
-                            1.35 * k,
-                        );
-                    }
-                    segment(
-                        &mut p,
-                        (x - 4.0 * s * k, cloud_y - 3.6 * s * k),
-                        (x + 4.0 * s * k, cloud_y + 3.6 * s * k),
-                        PURE_WHITE,
-                        2.8 * k,
-                    );
-                    segment(
-                        &mut p,
-                        (x - 4.0 * s * k, cloud_y - 3.6 * s * k),
-                        (x + 4.0 * s * k, cloud_y + 3.6 * s * k),
-                        OBSIDIAN,
-                        1.4 * k,
-                    );
-                    StatusMicMuted
-                }
-                PillState::Listening => {
-                    draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Violet);
-                    let k = orb_r / (11.8 * s);
-                    for (dx, h, w, color) in [
-                        (-2.6_f32, 1.45_f32, 1.5_f32, VIOLET_ACCENT),
-                        (
-                            0.0,
-                            2.55,
-                            2.0,
-                            if voice.is_some() {
-                                VOICE_ACTIVE_BAR
-                            } else {
-                                VIOLET_DEEP
-                            },
-                        ),
-                        (2.6, 1.45, 1.5, VIOLET_ACCENT),
-                    ] {
-                        segment(
-                            &mut p,
-                            (x + dx * s * k, cloud_y - h * s * k),
-                            (x + dx * s * k, cloud_y + h * s * k),
-                            color,
-                            w * k,
-                        );
-                    }
-                    StatusListening
-                }
-                PillState::Paused => {
-                    draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Paused);
-                    let k = orb_r / (11.8 * s);
-                    for dx in [-1.6_f32, 1.6] {
-                        segment(
-                            &mut p,
-                            (x + dx * s * k, cloud_y - 2.2 * s * k),
-                            (x + dx * s * k, cloud_y + 2.2 * s * k),
-                            OBSIDIAN,
-                            1.65 * k,
-                        );
-                    }
-                    if let Some(r) = layout.resume {
-                        action_chip(&mut p, r, true);
-                        let cx = r.x as f32 + r.width as f32 / 2.;
-                        let y = center;
-                        let mut triangle = PathBuilder::new();
-                        triangle.move_to(cx - 3.2 * s, y - 5.2 * s);
-                        triangle.line_to(cx + 5.4 * s, y);
-                        triangle.line_to(cx - 3.2 * s, y + 5.2 * s);
-                        triangle.close();
-                        if let Some(tri) = triangle.finish() {
-                            fill(&mut p, &tri, PURE_WHITE);
-                            stroke(&mut p, &tri, PURE_WHITE, (1. * s).max(0.8));
-                        }
-                    }
-                    StatusPausedShort
-                }
-                PillState::Running => {
-                    draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Running);
-                    let k = orb_r / (11.8 * s);
-                    if let Some(core) = PathBuilder::from_circle(x, cloud_y, 2.75 * s * k) {
-                        fill(&mut p, &core, VIOLET_ACCENT);
-                    }
-                    if let Some(spark) = PathBuilder::from_circle(x, cloud_y, 1.15 * s * k) {
-                        fill(&mut p, &spark, PURE_WHITE);
-                    }
-                    match phase {
-                        Some(HudPhase::Thinking) => PhaseThinking,
-                        Some(HudPhase::Locating) => PhaseLocating,
-                        Some(HudPhase::Moving) => PhaseMoving,
-                        Some(HudPhase::Clicking) => PhaseClicking,
-                        Some(HudPhase::Dragging) => PhaseDragging,
-                        Some(HudPhase::Scrolling) => PhaseScrolling,
-                        Some(HudPhase::Typing) => PhaseTyping,
-                        Some(HudPhase::Checking) => PhaseChecking,
-                        None => StatusRunning,
-                    }
-                }
-                PillState::Ready | PillState::Terminated => {
-                    if *state == PillState::Terminated {
-                        draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Stopped);
-                        if let Some(dot) = PathBuilder::from_circle(x, cloud_y, 2.1 * s) {
-                            fill(&mut p, &dot, MUTED);
-                        }
-                        StatusStopped
-                    } else {
-                        draw_cloud_medallion(&mut p, x, y, orb_r, s, OrbTone::Violet);
-                        draw_ready_emblem(&mut p, x, y, orb_r, s);
-                        StatusReady
-                    }
-                }
+                PillState::Listening | PillState::Ready if layout.muted => StatusMicMuted,
+                PillState::Listening => StatusListening,
+                PillState::Paused => StatusPausedShort,
+                PillState::Running => match phase {
+                    Some(HudPhase::Thinking) => PhaseThinking,
+                    Some(HudPhase::Locating) => PhaseLocating,
+                    Some(HudPhase::Moving) => PhaseMoving,
+                    Some(HudPhase::Clicking) => PhaseClicking,
+                    Some(HudPhase::Dragging) => PhaseDragging,
+                    Some(HudPhase::Scrolling) => PhaseScrolling,
+                    Some(HudPhase::Typing) => PhaseTyping,
+                    Some(HudPhase::Checking) => PhaseChecking,
+                    None => StatusRunning,
+                },
+                PillState::Ready => StatusReady,
+                PillState::Terminated => StatusStopped,
                 PillState::Editing | PillState::Reviewing(_) => StatusEditing,
             };
             let mut status = layout.status;
@@ -1894,22 +1738,52 @@ impl Renderer {
                 return Err(OverlayError::sharing_unavailable());
             }
         }
+        if let Some(b) = layout.resume {
+            let pill_btn = inset(b, px(1.), px(1.));
+            if let Some(path) = rounded(pill_btn, pill_btn.height as f32 * 0.5) {
+                fill_stop_pill(&mut p, pill_btn, &path, s);
+            }
+            let cx = b.x as f32 + b.width as f32 / 2.;
+            let cy = b.y as f32 + b.height as f32 / 2.;
+            let mut triangle = PathBuilder::new();
+            triangle.move_to(cx - 3.1 * s, cy - 5.1 * s);
+            triangle.line_to(cx + 5.3 * s, cy);
+            triangle.line_to(cx - 3.1 * s, cy + 5.1 * s);
+            triangle.close();
+            if let Some(tri) = triangle.finish() {
+                fill(&mut p, &tri, PURE_WHITE);
+                stroke(&mut p, &tri, PURE_WHITE, (1. * s).max(0.8));
+            }
+        }
         if let Some(b) = layout.stop {
             if layout.card.is_none() {
-                // Sleek icon-only circular stop chip on the floating pill.
+                // Sleek icon-only circular lifecycle chip on the floating pill:
+                // Pause (||) when idle/listening, Stop (■) when actively running/editing.
                 let pill_stop = inset(b, px(1.), px(1.));
                 if let Some(path) = rounded(pill_stop, pill_stop.height as f32 * 0.5) {
                     fill_stop_pill(&mut p, pill_stop, &path, s);
                 }
-                let sq_w = px(9.5);
-                let square = Rect {
-                    x: b.x + (b.width.saturating_sub(sq_w) / 2) as i32,
-                    y: b.y + (b.height.saturating_sub(sq_w) / 2) as i32,
-                    width: sq_w,
-                    height: sq_w,
-                };
-                if let Some(path) = rounded(square, 2.3 * s) {
-                    fill(&mut p, &path, PURE_WHITE);
+                if matches!(state, PillState::Listening | PillState::Ready) {
+                    let cx = b.x as f32 + b.width as f32 / 2.;
+                    let cy = b.y as f32 + b.height as f32 / 2.;
+                    for dx in [-2.8_f32, 2.8] {
+                        if let Some(bar) =
+                            line_path((cx + dx * s, cy - 4.4 * s), (cx + dx * s, cy + 4.4 * s))
+                        {
+                            stroke(&mut p, &bar, PURE_WHITE, 2.5 * s);
+                        }
+                    }
+                } else {
+                    let sq_w = px(9.5);
+                    let square = Rect {
+                        x: b.x + (b.width.saturating_sub(sq_w) / 2) as i32,
+                        y: b.y + (b.height.saturating_sub(sq_w) / 2) as i32,
+                        width: sq_w,
+                        height: sq_w,
+                    };
+                    if let Some(path) = rounded(square, 2.3 * s) {
+                        fill(&mut p, &path, PURE_WHITE);
+                    }
                 }
             } else {
                 let pill_stop = inset(b, px(0.5), px(1.));
@@ -2335,8 +2209,12 @@ mod tests {
                         .unwrap()
                 };
                 let short = paint("last");
-                let mic = short.pixel(21, 22).unwrap();
-                assert_eq!([mic.red(), mic.green(), mic.blue()], [232, 121, 249]);
+                // The leftmost DeskDive App cloud logo stays fixed even during active speech.
+                let logo_bar = short.pixel(21, 22).unwrap();
+                assert_eq!(
+                    [logo_bar.red(), logo_bar.green(), logo_bar.blue()],
+                    [109, 40, 217]
+                );
                 let text = layout.status;
                 let right = (text.x as u32) + text.width;
                 let has_ink = |x| (3..41).any(|y| short.pixel(x, y).unwrap().red() < 140);

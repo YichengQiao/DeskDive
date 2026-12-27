@@ -1344,7 +1344,7 @@ impl Owner {
                     self.set_monitor(MonitorState::AwaitingPhysicalInput);
                     return;
                 }
-                if matches!(self.status.state, Paused | Editing) {
+                if matches!(self.status.state, Terminated | Paused | Editing) {
                     let origin = if verified_origin {
                         ResumeOrigin::LocalTrusted
                     } else {
