@@ -223,7 +223,7 @@ pub(super) fn discovery() -> Value {
     json!({
         "supportedVersions": VERSIONS,
         "capabilities":{"tools":{}},
-        "instructions":"Call desktop_observe first. Pass the returned state_handle to subsequent tools for this client."
+        "instructions":"Call desktop_observe first. Pass the returned state_handle to subsequent tools for this client. Group predictable form steps in one desktop_act workflow with request_id; steps are move, click (with optional modifiers, transition and option), drag, scroll, type_text (with optional target, mode and mechanism), press_key and wait (with optional until predicate). Targets accept exact visible {\"label\":\"...\"} with optional {\"within\":\"...\"} row text or structured selectors (role, name, value, nth, state, row, column, anchor+relation). wait.until requires a prior full image and semantic-only observation on this client."
     })
 }
 

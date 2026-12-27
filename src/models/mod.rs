@@ -392,14 +392,403 @@ impl std::fmt::Debug for BrainEvent {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickModifier {
+    Ctrl,
+    Shift,
+    Alt,
+    Meta,
+}
+
+impl ClickModifier {
+    pub fn key_name(self) -> &'static str {
+        match self {
+            Self::Ctrl => "ctrl",
+            Self::Shift => "shift",
+            Self::Alt => "alt",
+            Self::Meta => "meta",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextMode {
+    #[default]
+    Append,
+    Replace,
+    Clear,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextMechanism {
+    #[default]
+    Keyboard,
+    SetValue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateFilter {
+    Enabled,
+    Disabled,
+    Checked,
+    Unchecked,
+    Selected,
+    Unselected,
+    Expanded,
+    Collapsed,
+    Focused,
+    Unfocused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelativeRelation {
+    Above,
+    Below,
+    Left,
+    Right,
+    SameRow,
+    SameColumn,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NodeSelector {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub within: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nth: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<StateFilter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<Box<Target>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relation: Option<RelativeRelation>,
+}
+
+impl NodeSelector {
+    pub(crate) fn has_fields(&self) -> bool {
+        self.label.is_some()
+            || self.within.is_some()
+            || self.role.is_some()
+            || self.name.is_some()
+            || self.value.is_some()
+            || self.nth.is_some()
+            || self.state.is_some()
+            || self.row.is_some()
+            || self.column.is_some()
+            || self.anchor.is_some()
+            || self.relation.is_some()
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(role) = &self.role {
+            parts.push(format!("role={role}"));
+        }
+        if let Some(name) = &self.name {
+            parts.push(format!("name={name}"));
+        }
+        if let Some(label) = &self.label {
+            parts.push(format!("label={label}"));
+        }
+        if let Some(within) = &self.within {
+            parts.push(format!("within={within}"));
+        }
+        if let Some(value) = &self.value {
+            parts.push(format!("value={value}"));
+        }
+        if let Some(state) = self.state {
+            parts.push(format!("state={state:?}"));
+        }
+        if let Some(nth) = self.nth {
+            parts.push(format!("nth={nth}"));
+        }
+        if let Some(row) = self.row {
+            parts.push(format!("row={row}"));
+        }
+        if let Some(column) = self.column {
+            parts.push(format!("column={column}"));
+        }
+        if let Some(relation) = self.relation {
+            parts.push(format!("relation={relation:?}"));
+        }
+        if parts.is_empty() {
+            "semantic target".into()
+        } else {
+            parts.join(" ")
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PredicateCondition {
+    #[default]
+    Exists,
+    Absent,
+    Enabled,
+    Disabled,
+    Checked,
+    Unchecked,
+    Selected,
+    Unselected,
+    Expanded,
+    Collapsed,
+    Focused,
+    Unfocused,
+    Value,
+    Stable,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Predicate {
+    pub target: Target,
+    #[serde(default)]
+    pub condition: PredicateCondition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
 /// A point is already grounded in the source observation.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Target {
     Point(NormPoint),
     Query(String),
     /// Identifier in the most recent compatible semantic snapshot.
     Node(u64),
+}
+
+/// Portable semantic target parsed from the reserved query form. Labels
+/// resolve against the active window's semantic provider; `within` scopes it
+/// to the row containing that visible anchor. Structured selectors add role,
+/// name/value, state, index, table row/column and relative-anchor filters.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum LabelQuery {
+    Label(String),
+    Scoped { label: String, within: String },
+    Node(NodeSelector),
+}
+
+impl LabelQuery {
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::Label(label) => label.clone(),
+            Self::Scoped { label, within } => format!("{label} within {within}"),
+            Self::Node(selector) => selector.describe(),
+        }
+    }
+}
+
+pub(crate) fn parse_label_query(query: &str) -> Option<LabelQuery> {
+    if let Some(label) = query.strip_prefix("label:") {
+        let label = label.trim();
+        return (!label.is_empty()).then(|| LabelQuery::Label(label.to_owned()));
+    }
+    if let Some(label) = query.strip_prefix("label_in:") {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Scoped {
+            label: String,
+            within: String,
+        }
+        let scoped: Scoped = serde_json::from_str(label).ok()?;
+        let label = scoped.label.trim();
+        let within = scoped.within.trim();
+        return (!label.is_empty() && !within.is_empty()).then(|| LabelQuery::Scoped {
+            label: label.to_owned(),
+            within: within.to_owned(),
+        });
+    }
+    let raw = query.strip_prefix("node:")?;
+    let selector: NodeSelector = serde_json::from_str(raw).ok()?;
+    selector.has_fields().then_some(LabelQuery::Node(selector))
+}
+
+impl Target {
+    pub(crate) fn label(label: &str, within: Option<&str>) -> Option<Self> {
+        let label = label.trim();
+        if label.is_empty() {
+            return None;
+        }
+        match within {
+            None => Some(Self::Query(format!("label: {label}"))),
+            Some(within) => {
+                let within = within.trim();
+                if within.is_empty() {
+                    return None;
+                }
+                Some(Self::Query(format!(
+                    "label_in:{}",
+                    serde_json::json!({"label": label, "within": within})
+                )))
+            }
+        }
+    }
+
+    pub(crate) fn selector(selector: NodeSelector) -> Option<Self> {
+        if !selector.has_fields() {
+            return None;
+        }
+        let encoded = serde_json::to_string(&selector).ok()?;
+        Some(Self::Query(format!("node:{encoded}")))
+    }
+
+    pub(crate) fn is_label(&self) -> bool {
+        matches!(self, Self::Query(query) if parse_label_query(query).is_some())
+    }
+}
+
+impl<'de> Deserialize<'de> for Target {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+            deserializer: D,
+        ) -> Result<Option<T>, D::Error> {
+            T::deserialize(deserializer).map(Some)
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WireTarget {
+            #[serde(default, deserialize_with = "present")]
+            point: Option<NormPoint>,
+            #[serde(default, deserialize_with = "present")]
+            query: Option<String>,
+            #[serde(default, deserialize_with = "present")]
+            node: Option<u64>,
+            #[serde(default, deserialize_with = "present")]
+            x: Option<f64>,
+            #[serde(default, deserialize_with = "present")]
+            y: Option<f64>,
+            #[serde(default, deserialize_with = "present")]
+            label: Option<String>,
+            #[serde(default, deserialize_with = "present")]
+            within: Option<String>,
+            #[serde(default, deserialize_with = "present")]
+            role: Option<String>,
+            #[serde(default, deserialize_with = "present")]
+            name: Option<String>,
+            #[serde(default, deserialize_with = "present")]
+            value: Option<String>,
+            #[serde(default, deserialize_with = "present")]
+            nth: Option<u32>,
+            #[serde(default, deserialize_with = "present")]
+            state: Option<StateFilter>,
+            #[serde(default, deserialize_with = "present")]
+            row: Option<u32>,
+            #[serde(default, deserialize_with = "present")]
+            column: Option<u32>,
+            #[serde(default, deserialize_with = "present")]
+            anchor: Option<Box<Target>>,
+            #[serde(default, deserialize_with = "present")]
+            relation: Option<RelativeRelation>,
+        }
+        let wire = WireTarget::deserialize(deserializer)?;
+        match (
+            wire.point,
+            wire.query,
+            wire.node,
+            wire.x,
+            wire.y,
+            wire.label,
+            wire.within,
+        ) {
+            (Some(point), None, None, None, None, None, None) => Ok(Self::Point(point)),
+            (None, Some(query), None, None, None, None, None) => Ok(Self::Query(query)),
+            (None, None, Some(node), None, None, None, None) => Ok(Self::Node(node)),
+            (None, None, None, Some(x), Some(y), None, None) => Ok(Self::Point(NormPoint { x, y })),
+            (None, None, None, None, None, Some(label), within)
+                if wire.role.is_none()
+                    && wire.name.is_none()
+                    && wire.value.is_none()
+                    && wire.nth.is_none()
+                    && wire.state.is_none()
+                    && wire.row.is_none()
+                    && wire.column.is_none()
+                    && wire.anchor.is_none()
+                    && wire.relation.is_none() =>
+            {
+                Self::label(&label, within.as_deref())
+                    .ok_or_else(|| serde::de::Error::custom("Label target cannot be empty"))
+            }
+            (None, None, None, None, None, label, within) => {
+                let selector = NodeSelector {
+                    label,
+                    within,
+                    role: wire.role,
+                    name: wire.name,
+                    value: wire.value,
+                    nth: wire.nth,
+                    state: wire.state,
+                    row: wire.row,
+                    column: wire.column,
+                    anchor: wire.anchor,
+                    relation: wire.relation,
+                };
+                if let Some(text) = &selector.label
+                    && text.trim().is_empty()
+                {
+                    return Err(serde::de::Error::custom("Label target cannot be empty"));
+                }
+                if let Some(text) = &selector.within
+                    && text.trim().is_empty()
+                {
+                    return Err(serde::de::Error::custom("Within target cannot be empty"));
+                }
+                if let Some(text) = &selector.role
+                    && text.trim().is_empty()
+                {
+                    return Err(serde::de::Error::custom("Role target cannot be empty"));
+                }
+                if let Some(text) = &selector.name
+                    && text.trim().is_empty()
+                {
+                    return Err(serde::de::Error::custom("Name target cannot be empty"));
+                }
+                if let Some(text) = &selector.value
+                    && text.trim().is_empty()
+                {
+                    return Err(serde::de::Error::custom("Value target cannot be empty"));
+                }
+                if selector.relation.is_some() != selector.anchor.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "Relative target requires both anchor and relation",
+                    ));
+                }
+                if selector.within.is_some()
+                    && selector.label.is_none()
+                    && selector.name.is_none()
+                    && selector.role.is_none()
+                {
+                    return Err(serde::de::Error::custom(
+                        "Within target requires a label, name or role",
+                    ));
+                }
+                Self::selector(selector)
+                    .ok_or_else(|| serde::de::Error::custom("Expected a nonempty target"))
+            }
+            _ => Err(serde::de::Error::custom(
+                "Expected one target: point, query, node, x and y, or a visible semantic selector",
+            )),
+        }
+    }
 }
 
 impl std::fmt::Debug for Target {
@@ -422,6 +811,8 @@ pub enum MotorGoal {
         query: Target,
         button: MouseButton,
         count: u8,
+        #[serde(default)]
+        modifiers: Vec<ClickModifier>,
     },
     Drag {
         from: Target,
@@ -804,6 +1195,43 @@ mod tests {
         assert_eq!(profile.adapter, "aggregate");
         assert_eq!(profile.api_key_env.as_deref(), Some("DESKDIVE_ROUTER_KEY"));
         assert_eq!(config.routing.motor, "direct");
+    }
+
+    #[test]
+    fn label_targets_deserialize_to_the_reserved_query_form() {
+        let target: Target = serde_json::from_str(r#"{"label":"Save changes"}"#).unwrap();
+        assert_eq!(target, Target::Query("label: Save changes".into()));
+        assert!(target.is_label());
+        assert_eq!(
+            parse_label_query("label: Save changes"),
+            Some(LabelQuery::Label("Save changes".into()))
+        );
+        assert_eq!(parse_label_query("label:   "), None);
+        assert_eq!(parse_label_query("Save changes"), None);
+        let scoped: Target = serde_json::from_str(r#"{"label":"Edit","within":"T-205"}"#).unwrap();
+        assert!(scoped.is_label());
+        assert_eq!(
+            parse_label_query(match &scoped {
+                Target::Query(query) => query,
+                _ => unreachable!(),
+            }),
+            Some(LabelQuery::Scoped {
+                label: "Edit".into(),
+                within: "T-205".into()
+            })
+        );
+        assert!(serde_json::from_str::<Target>(r#"{"label":"Edit","within":""}"#).is_err());
+        assert!(serde_json::from_str::<Target>(r#"{"within":"T-205"}"#).is_err());
+        assert!(matches!(
+            serde_json::from_str::<Target>(r#"{"point":{"x":0.5,"y":0.5}}"#),
+            Ok(Target::Point(_))
+        ));
+        assert!(serde_json::from_str::<Target>(r#"{"label":""}"#).is_err());
+        assert!(serde_json::from_str::<Target>(r#"{"label":"Save","query":"Save"}"#).is_err());
+        assert!(
+            serde_json::from_str::<Target>(r#"{"label":"Save","point":{"x":0.5,"y":0.5}}"#)
+                .is_err()
+        );
     }
 
     #[test]

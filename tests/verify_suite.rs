@@ -2159,6 +2159,7 @@ mod w34_native_settlement {
                                 protected: false,
                                 name: Some(if change == 3 { "Archive" } else { "Draft" }.into()),
                                 bounds: None,
+                                ..Default::default()
                             },
                             SemanticNode {
                                 id: 7,
@@ -2172,6 +2173,7 @@ mod w34_native_settlement {
                                     width: 21,
                                     height: 11,
                                 }),
+                                ..Default::default()
                             },
                         ],
                         truncated: false,
@@ -2271,6 +2273,9 @@ mod w34_native_settlement {
                         target: serde_json::from_value(json!({"node":7})).unwrap(),
                         button: MouseButton::Left,
                         count: 1,
+                        modifiers: Vec::new(),
+                        transition: false,
+                        option: None,
                     }),
                 )
                 .await
@@ -2312,6 +2317,7 @@ mod w34_native_settlement {
                 point: expected,
                 button: MouseButton::Left,
                 count: 1
+                modifiers: Vec::new(),
             }
         );
         assert!(io.probes.lock().unwrap().contains(&Some((110, 55))));
@@ -2617,6 +2623,7 @@ mod w34_native_settlement {
                     point: NormPoint::from_pixel(bounds, 140, 369).unwrap(),
                     button: MouseButton::Left,
                     count: 1,
+                    modifiers: Vec::new(),
                 }
             );
             let facts = c.session_events().await.unwrap().read_after(0);
@@ -2943,6 +2950,9 @@ mod w34_adapter_settlement {
                         target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
                         button: MouseButton::Left,
                         count: 1,
+                        modifiers: Vec::new(),
+                        transition: false,
+                        option: None,
                     })),
                     observation,
                     coordinates: Default::default(),

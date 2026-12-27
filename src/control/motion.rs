@@ -22,10 +22,13 @@ pub(super) fn goal(action: Action) -> Result<MotorGoal, ControlError> {
             target,
             button,
             count,
+            modifiers,
+            ..
         } if count != 0 => MotorGoal::Click {
             query: target,
             button,
             count,
+            modifiers,
         },
         Action::Drag { from, to } => MotorGoal::Drag { from, to },
         Action::Scroll { target, delta } => MotorGoal::Scroll { target, delta },
@@ -74,8 +77,10 @@ pub(super) fn needs_continuous_samples(goal: &MotorGoal) -> bool {
             query,
             button,
             count,
+            modifiers,
         } => {
-            *button != MouseButton::Middle
+            modifiers.is_empty()
+                && *button != MouseButton::Middle
                 && (*count == 1 || crate::desktop::SUPPORTS_SAMPLED_MULTI_CLICK)
                 && !motor::is_explicit(query)
         }
@@ -216,10 +221,16 @@ impl Work {
                 return Ok((receipt, None));
             }
             MotorGoal::Move { .. } => Primitive::Move { point },
-            MotorGoal::Click { button, count, .. } => Primitive::Click {
+            MotorGoal::Click {
+                button,
+                count,
+                modifiers,
+                ..
+            } => Primitive::Click {
                 point,
                 button,
                 count,
+                modifiers: modifiers.clone(),
             },
             MotorGoal::Scroll { delta, .. } => Primitive::Scroll {
                 target: point,

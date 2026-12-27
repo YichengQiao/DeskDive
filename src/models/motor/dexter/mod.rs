@@ -335,6 +335,7 @@ fn instruction(goal: &MotorGoal) -> Result<String, ModelError> {
             query,
             button,
             count,
+            ..
         } => format!(
             "Click {} with the {button:?} button {count} time(s)",
             target(query)?

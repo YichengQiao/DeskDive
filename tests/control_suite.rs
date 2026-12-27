@@ -375,6 +375,9 @@ async fn a_capture_only_desktop_can_be_watched_but_never_driven() {
             target: query(),
             button: MouseButton::Left,
             count: 1,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         }),
         Update::Ready(Action::Drag {
             from: query(),
@@ -1415,6 +1418,9 @@ async fn reviewed_click(
             target: Target::Query("button".into()),
             button: MouseButton::Left,
             count: 1,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         },
         &[target],
         frames,
@@ -1743,6 +1749,9 @@ async fn destructive_intents_labels_shell_commands_and_chords_only_allow_locate_
             target: Target::Query("Send email".into()),
             button: MouseButton::Left,
             count: 1,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         }),
     ] {
         let id = review(&control, update).await;
@@ -1869,6 +1878,7 @@ async fn confirmed_semantic_send_is_grounded_once_then_verified_against_the_fres
                 point,
                 button: MouseButton::Left,
                 count: 1,
+                ..
             },
         ),
     ] = applied.as_slice()
@@ -2516,6 +2526,9 @@ async fn fourth_brain_click_or_text_is_blocked_and_a_different_action_can_execut
             target: Target::Point(NormPoint { x, y: 0.5 }),
             button: MouseButton::Left,
             count: 1,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         })
     });
     let texts = ["repeat"; 4].map(|text| Update::Ready(Action::Text(text.into())));
@@ -3475,17 +3488,12 @@ async fn receipt_includes_the_time_spent_behind_another_request() {
 }
 
 #[tokio::test]
-async fn locate_is_read_only_and_scene_deltas_append_until_a_clear() {
+async fn inspect_is_read_only_and_scene_deltas_append_until_a_clear() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
-    submit(
-        &control,
-        Update::Ready(Action::Inspect {
-            target: Some(Target::Query("icon".into())),
-        }),
-    )
-    .await
-    .unwrap();
+    submit(&control, Update::Ready(Action::Inspect { target: None }))
+        .await
+        .unwrap();
     let first = control.status().await.unwrap();
     let arrow = OverlayShape::Arrow {
         from: NormPoint { x: 0., y: 0. },
@@ -3503,7 +3511,7 @@ async fn locate_is_read_only_and_scene_deltas_append_until_a_clear() {
     assert_eq!(second.scene_revision, first.scene_revision + 1);
     let scene = io.scenes.lock().unwrap().last().unwrap().clone();
     assert_eq!(scene.bounds.x, -20);
-    assert!(matches!(&scene.shapes[..], [OverlayShape::Circle {..}, shape] if *shape == arrow));
+    assert_eq!(&scene.shapes[..], &[arrow]);
     assert!(matches!(
         control.submit(envelope(&second), delta).await.unwrap(),
         ResultMsg::Nack { .. }
@@ -3529,6 +3537,9 @@ async fn grounded_direct_actions_keep_normalized_coordinates_and_button_details(
             target: Target::Point(q),
             button: MouseButton::Right,
             count: 2,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         },
         Action::Drag {
             from: Target::Point(p),
@@ -3552,7 +3563,8 @@ async fn grounded_direct_actions_keep_normalized_coordinates_and_button_details(
                 Primitive::Click {
                     point: q,
                     button: MouseButton::Right,
-                    count: 2
+                    count: 2,
+                    modifiers: Vec::new(),
                 }
             ),
             (
@@ -7332,7 +7344,9 @@ async fn switching_to_standard_during_dry_run_admission_never_actuates_the_tail(
     };
     for update in [
         Update::Ready(key.clone().into()),
-        Update::Block(ActionBlock::new(vec![ActionBlockStep::Wait { ms: 0 }, key]).unwrap()),
+        Update::Block(
+            ActionBlock::new(vec![ActionBlockStep::Wait { ms: 0, until: None }, key]).unwrap(),
+        ),
     ] {
         let io = Arc::new(Harness::default());
         let control = io
@@ -8294,12 +8308,18 @@ async fn noop_overlay_mixed_action_block_aborts_on_destructive_step_without_revi
     let block = ActionBlock::new(vec![
         ActionBlockStep::TypeText {
             text: "first".into(),
+            target: None,
+            mode: Default::default(),
+            mechanism: Default::default(),
         },
         ActionBlockStep::PressKey {
             chord: vec!["Delete".into()],
         },
         ActionBlockStep::TypeText {
             text: "tail".into(),
+            target: None,
+            mode: Default::default(),
+            mechanism: Default::default(),
         },
     ])
     .unwrap();
@@ -9064,6 +9084,9 @@ mod m1 {
             target: Target::Point(POINT),
             button: MouseButton::Left,
             count,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         })
     }
 
@@ -9790,6 +9813,9 @@ mod m1 {
                 target: Target::Point(POINT),
                 button: MouseButton::Left,
                 count: 1,
+                modifiers: Vec::new(),
+                transition: false,
+                option: None,
             },
         ])
         .unwrap();
@@ -10457,7 +10483,7 @@ mod m1 {
         let client = caps.client_scope;
         let workflow = ExternalAction::Workflow(Box::new(Workflow {
             steps: vec![
-                ActionBlockStep::Wait { ms: 0 },
+                ActionBlockStep::Wait { ms: 0, until: None },
                 ActionBlockStep::PressKey {
                     chord: vec!["a".into()],
                 },
@@ -10548,9 +10574,17 @@ mod m1 {
             ActionBlockStep::Move {
                 target: Target::Point(POINT),
             },
-            ActionBlockStep::TypeText { text: "b".into() },
+            ActionBlockStep::TypeText {
+                text: "b".into(),
+                target: None,
+                mode: Default::default(),
+                mechanism: Default::default(),
+            },
             ActionBlockStep::TypeText {
                 text: "tail".into(),
+                target: None,
+                mode: Default::default(),
+                mechanism: Default::default(),
             },
         ])
         .unwrap();

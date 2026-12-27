@@ -3146,11 +3146,17 @@ async fn decider_ranks_specific_labels_and_reviews_missing_visual_targets_and_ba
             target: Target::Query(q.into()),
             button: deskdive::desktop::MouseButton::Left,
             count: 1,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         })
     };
     let batch = ActionBlock::new(vec![
         ActionBlockStep::TypeText {
             text: "hello".into(),
+            target: None,
+            mode: Default::default(),
+            mechanism: Default::default(),
         },
         ActionBlockStep::PressKey {
             chord: vec!["Enter".into()],

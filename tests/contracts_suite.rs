@@ -205,6 +205,9 @@ fn typed_actions_and_blocks_share_argument_limits() {
             target: target.clone(),
             button: MouseButton::Left,
             count,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         };
         assert_eq!(
             ControlValidation::update(&Update::Ready(click)).is_ok(),
@@ -229,7 +232,7 @@ fn typed_actions_and_blocks_share_argument_limits() {
 #[test]
 fn block_and_annotation_sizes_are_bounded() {
     for n in [0, 1, 3, 4] {
-        let steps = vec![ActionBlockStep::Wait { ms: 1 }; n];
+        let steps = vec![ActionBlockStep::Wait { ms: 1, until: None }; n];
         let wire = serde_json::to_value(&steps).unwrap();
         assert_eq!(
             serde_json::from_value::<ActionBlock>(wire).is_ok(),
@@ -658,6 +661,9 @@ async fn mcp_repeats_count_distinct_actuations_per_client_and_epoch() {
             target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
             button: MouseButton::Left,
             count: 1,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         })
     };
     for (client, id) in [(a, 1), (a, 2), (b, 1), (a, 3), (a, 4)] {
@@ -1103,6 +1109,9 @@ fn a_plan_exposes_only_the_pinned_physical_preview() {
         target,
         button: MouseButton::Left,
         count: 1,
+        modifiers: Vec::new(),
+        transition: false,
+        option: None,
     };
     assert_eq!(action.preview(), Some(ConfirmPreview::target(target)));
     action.step = ResolvedStep::Text("private".into());
@@ -1831,6 +1840,9 @@ async fn model_coordinates_need_an_explicit_visible_frame_but_queries_can_start_
             target: target.clone(),
             button: MouseButton::Left,
             count: 1,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         }),
         Update::Ready(Action::Move {
             target: target.clone(),

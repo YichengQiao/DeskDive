@@ -157,7 +157,9 @@ impl ActionFeedback {
             }
             Primitive::Drag { .. } => HudPhase::Dragging,
             Primitive::Scroll { .. } => HudPhase::Scrolling,
-            Primitive::Key { .. } | Primitive::Text(_) => HudPhase::Typing,
+            Primitive::Key { .. } | Primitive::Text(_) | Primitive::SetValue { .. } => {
+                HudPhase::Typing
+            }
         };
         self.cues.send(HudCueKind::Phase(phase));
         let mut impact = None;
@@ -206,7 +208,7 @@ impl ActionFeedback {
                 }
             }
             Primitive::Key { chord } => impact = shortcut(chord).map(HudCueKind::Shortcut),
-            Primitive::Text(_) | Primitive::Scroll { .. } => {}
+            Primitive::Text(_) | Primitive::SetValue { .. } | Primitive::Scroll { .. } => {}
         }
         (pointer, impact)
     }
@@ -276,6 +278,24 @@ impl DesktopBackend for ActionFeedback {
 
     fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
         self.desktop.text_entry_evidence()
+    }
+
+    fn handle_dialog(
+        &self,
+        action: crate::control::DialogAction,
+        text: Option<String>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<(), DesktopError>> {
+        self.desktop.handle_dialog(action, text, cancel)
+    }
+
+    fn choose_file(
+        &self,
+        mode: crate::control::FileChoiceMode,
+        paths: Vec<String>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<(), DesktopError>> {
+        self.desktop.choose_file(mode, paths, cancel)
     }
 
     fn binding(&self) -> SurfaceBinding {

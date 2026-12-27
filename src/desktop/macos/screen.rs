@@ -860,12 +860,9 @@ fn window_in_list(
                     if !rect.contains(&p) {
                         continue;
                     }
-                    if filter::is_cursor(
-                        layer,
-                        CGWindowLevelForKey(19), // kCGCursorWindowLevelKey
-                        string(window::kCGWindowOwnerName.cast()),
-                        string(window::kCGWindowName.cast()),
-                    ) {
+                    let owner = string(window::kCGWindowOwnerName.cast());
+                    let name = string(window::kCGWindowName.cast());
+                    if filter::is_cursor(layer, CGWindowLevelForKey(19), owner, name) {
                         continue;
                     }
                     // Only the canvas is permanently mouse-transparent. A
@@ -876,6 +873,14 @@ fn window_in_list(
                         u32
                     );
                     let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
+                    // macOS Hover Text shows a click-through system window over
+                    // the pointed text; it is not an interactive overlay.
+                    if name == Some("hoverTextWindow")
+                        && bundle_id(pid).as_deref()
+                            == Some("com.apple.accessibility.AXVisualSupportAgent")
+                    {
+                        continue;
+                    }
                     let dock_level = CGWindowLevelForKey(7); // kCGDockWindowLevelKey
                     if layer == dock_level
                         && filter::is_dock_backdrop(

@@ -30,6 +30,17 @@ pub(super) fn focused_pid() -> Option<i32> {
     app.pid().ok()
 }
 
+pub(in crate::desktop) fn set_focused_value(value: &str) -> Result<(), ProtectedEntryReason> {
+    check_trust()?;
+    let _pool = objc::Pool::new();
+    let system = OwnedCF::system()?;
+    let (app, focus) = system.foreground()?;
+    let control = app
+        .focused_control(&focus)?
+        .ok_or(ProtectedEntryReason::QueryFailed)?;
+    control.set_string_attribute(c"AXValue", value)
+}
+
 pub(in crate::desktop) fn entry()
 -> Result<(TextEntryEvidence, WindowIdentity), ProtectedEntryReason> {
     check_trust()?;
@@ -78,6 +89,34 @@ struct Node<'a> {
 impl Element for Node<'_> {
     fn string(&self, name: &CStr) -> Result<Option<String>, ProtectedEntryReason> {
         self.element.string(name)
+    }
+
+    fn fallback_name(&self, role: &str) -> Option<String> {
+        let nonempty = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
+        // Static text nodes expose their visible wording through AXValue;
+        // never use AXValue for editable controls.
+        if role == "AXStaticText"
+            && let Some(value) = nonempty(self.element.string(c"AXValue").ok().flatten())
+        {
+            return Some(value);
+        }
+        if let Some(description) = nonempty(self.element.string(c"AXDescription").ok().flatten()) {
+            return Some(description);
+        }
+        let title = self.element.attribute(c"AXTitleUIElement").ok().flatten()?;
+        nonempty(title.string(c"AXValue").ok().flatten())
+    }
+
+    fn boolean_attribute(&self, name: &CStr) -> Option<bool> {
+        self.element.boolean(name).ok().flatten()
+    }
+
+    fn value_attribute(&self) -> Option<String> {
+        self.element
+            .string(c"AXValue")
+            .ok()
+            .flatten()
+            .filter(|text| !text.is_empty())
     }
 
     fn bounds(&self, can_continue: impl FnOnce() -> bool) -> Option<Rect> {

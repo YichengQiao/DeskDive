@@ -97,6 +97,10 @@ pub enum SubmissionOutcome {
         receipt: ExecutionReceipt,
         verification: Assessment,
     },
+    Inspected {
+        observation_id: u64,
+        inspection: Box<crate::desktop::semantic::NodeInspection>,
+    },
     Block(BlockOutcome),
 }
 
@@ -132,6 +136,13 @@ impl SubmissionOutcome {
                         .as_millis() as u64,
                 },
                 verification: Assessment::Unavailable(reason),
+            },
+            ResultMsg::Inspected {
+                observation_id,
+                inspection,
+            } => Self::Inspected {
+                observation_id,
+                inspection,
             },
             ResultMsg::Planned {
                 observation_id,
@@ -195,7 +206,12 @@ impl SubmitOptions {
                 Update::Ready(
                     Action::Move { .. } | Action::Click { .. } | Action::Scroll { .. },
                 ) => !Self::point_action(update),
-                Update::Ready(Action::Drag { .. } | Action::Text(_) | Action::Key { .. }) => true,
+                Update::Ready(
+                    Action::Drag { .. }
+                    | Action::Text(_)
+                    | Action::TypeText { .. }
+                    | Action::Key { .. },
+                ) => true,
                 Update::Block(block) => block
                     .steps()
                     .iter()

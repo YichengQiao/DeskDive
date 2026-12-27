@@ -456,6 +456,7 @@ impl AtSpi {
                 protected,
                 name,
                 bounds: node.bounds().await,
+                ..Default::default()
             };
             let state = if protected {
                 EntryState::Protected

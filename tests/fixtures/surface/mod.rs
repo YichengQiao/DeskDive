@@ -339,6 +339,9 @@ pub fn click(count: u8) -> Update {
         target: Target::Point(POINT),
         button: MouseButton::Left,
         count,
+        modifiers: Vec::new(),
+        transition: false,
+        option: None,
     })
 }
 
@@ -347,6 +350,9 @@ pub fn click_at(point: NormPoint) -> Update {
         target: Target::Point(point),
         button: MouseButton::Left,
         count: 1,
+        modifiers: Vec::new(),
+        transition: false,
+        option: None,
     })
 }
 

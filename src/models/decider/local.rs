@@ -407,7 +407,7 @@ fn risky(input: &RiskInput) -> bool {
         Update::Block(block) => match block.steps() {
             [ActionBlockStep::Click { target, .. }] => target_risk(target) || blank(),
             [ActionBlockStep::PressKey { chord }] => chord.iter().any(|key| command(key)),
-            [ActionBlockStep::TypeText { text }] => command(text),
+            [ActionBlockStep::TypeText { text, .. }] => command(text),
             [_] => false,
             _ => true,
         },

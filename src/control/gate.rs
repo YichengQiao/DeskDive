@@ -14,6 +14,29 @@ impl ControlConfig {
 pub(super) const INEFFECTIVE_REASON: &str =
     "Paused after three actions without screen or focus progress";
 
+pub(super) fn has_label_target(update: &Update) -> bool {
+    match update {
+        Update::Ready(
+            Action::Move { target }
+            | Action::Click { target, .. }
+            | Action::Scroll { target, .. }
+            | Action::Inspect {
+                target: Some(target),
+            },
+        ) => target.is_label(),
+        Update::Ready(Action::TypeText {
+            target: Some(target),
+            ..
+        }) => target.is_label(),
+        Update::Ready(Action::Drag { from, to }) => from.is_label() || to.is_label(),
+        Update::Block(block) => block.steps().iter().any(|step| {
+            let action: Action = step.clone().into();
+            has_label_target(&Update::Ready(action))
+        }),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ProgressGuard {
     ineffective: u8,
@@ -137,13 +160,25 @@ fn identical(a: &Update, b: &Update) -> bool {
                 target: Target::Point(a),
                 button: a_button,
                 count: a_count,
+                modifiers: a_modifiers,
+                transition: a_transition,
+                option: a_option,
             }),
             Update::Ready(Action::Click {
                 target: Target::Point(b),
                 button: b_button,
                 count: b_count,
+                modifiers: b_modifiers,
+                transition: b_transition,
+                option: b_option,
             }),
-        ) => {
+        ) if a_modifiers.is_empty()
+            && b_modifiers.is_empty()
+            && !a_transition
+            && !b_transition
+            && a_option.is_none()
+            && b_option.is_none() =>
+        {
             a_button == b_button
                 && a_count == b_count
                 && (a.x - b.x).abs() <= REPEAT_CLICK_TOLERANCE
@@ -329,7 +364,10 @@ pub(super) fn effect(update: &Update) -> Effect {
             | Action::Drag { .. }
             | Action::Scroll { .. }
             | Action::Key { .. }
-            | Action::Text(_) => Effect::DesktopInput,
+            | Action::Text(_)
+            | Action::TypeText { .. }
+            | Action::HandleDialog { .. }
+            | Action::ChooseFile { .. } => Effect::DesktopInput,
             Action::Inspect { .. }
             | Action::Wait(_)
             | Action::Stop
@@ -363,7 +401,9 @@ fn command_modifier(key: &str) -> bool {
 
 pub(super) fn text_payload(update: &Update) -> Option<&str> {
     match update {
-        Update::Ready(Action::Text(text)) => Some(text),
+        Update::Ready(Action::Text(text)) | Update::Ready(Action::TypeText { text, .. }) => {
+            Some(text)
+        }
         Update::SemanticAction { intent, target, .. }
             if intent.eq_ignore_ascii_case("clipboard_paste") && !target.is_empty() =>
         {
@@ -498,6 +538,11 @@ pub(super) fn risk_band(update: &Update) -> Option<RiskBand> {
         }
         Update::Ready(Action::Text(text)) if shell(text, CommandOrKey) => Some(HighImpact),
         Update::Ready(Action::Text(text)) => control_band(text),
+        Update::Ready(Action::TypeText { text, .. }) if shell(text, CommandOrKey) => {
+            Some(HighImpact)
+        }
+        Update::Ready(Action::TypeText { text, .. }) => control_band(text),
+        Update::Ready(Action::HandleDialog { .. } | Action::ChooseFile { .. }) => Some(HighImpact),
         Update::Ready(
             Action::Click {
                 target: Target::Query(label),
@@ -568,11 +613,19 @@ pub(super) fn summary(update: &Update) -> String {
         Update::Block(block) => format!("Run {} steps", block.steps().len()),
         Update::Ready(Action::Key { chord }) => chord.join("+"),
         Update::Ready(Action::Wait(delay)) => format!("Wait {} ms", delay.as_millis()),
-        Update::Ready(Action::Text(text)) => format!("Type {}", visible_payload(text)),
+        Update::Ready(Action::Text(text)) | Update::Ready(Action::TypeText { text, .. }) => {
+            format!("Type {}", visible_payload(text))
+        }
         Update::Ready(Action::Click {
             target: Target::Query(label),
+            option,
             ..
-        }) => format!("Click {label}"),
+        }) => option.as_deref().map_or_else(
+            || format!("Click {label}"),
+            |option| format!("Choose {option}"),
+        ),
+        Update::Ready(Action::HandleDialog { action, .. }) => format!("Dialog {action:?}"),
+        Update::Ready(Action::ChooseFile { mode, .. }) => format!("Choose file {mode:?}"),
         Update::Ready(Action::Drag {
             to: Target::Query(label),
             ..
@@ -600,9 +653,11 @@ pub(super) fn details(
     if application.is_some() && protected_entry(update) {
         // Show the operation and its extent without echoing private input.
         let action = match update {
-            Update::Ready(Action::Text(text)) => ReviewAction::Text {
-                characters: text.chars().count(),
-            },
+            Update::Ready(Action::Text(text) | Action::TypeText { text, .. }) => {
+                ReviewAction::Text {
+                    characters: text.chars().count(),
+                }
+            }
             Update::SemanticAction { target, .. } => ReviewAction::Paste {
                 characters: (!target.is_empty()).then(|| target.chars().count()),
             },
@@ -663,6 +718,7 @@ pub(super) fn details(
             target,
             button,
             count,
+            ..
         }) => ReviewDetails {
             action: ReviewAction::Click {
                 button: *button,
@@ -698,15 +754,17 @@ pub(super) fn details(
             display: None,
             effect: None,
         },
-        Update::Ready(Action::Text(text)) => ReviewDetails {
-            action: ReviewAction::Text {
-                characters: text.chars().count(),
-            },
-            target: (!text.is_empty()).then(|| visible_payload(text)),
-            application: None,
-            display: None,
-            effect: None,
-        },
+        Update::Ready(Action::Text(text)) | Update::Ready(Action::TypeText { text, .. }) => {
+            ReviewDetails {
+                action: ReviewAction::Text {
+                    characters: text.chars().count(),
+                },
+                target: (!text.is_empty()).then(|| visible_payload(text)),
+                application: None,
+                display: None,
+                effect: None,
+            }
+        }
         Update::Ready(Action::Wait(delay)) => ReviewDetails {
             action: ReviewAction::Wait {
                 ms: delay.as_millis() as u64,
@@ -789,6 +847,7 @@ pub(super) fn on_display(
     match action.step {
         ResolvedStep::Click { target, .. }
         | ResolvedStep::Scroll { target, .. }
+        | ResolvedStep::Inspect { target }
         | ResolvedStep::Move(target) => inside(target.point),
         ResolvedStep::Drag { from, to } => inside(from.point) && inside(to.point),
         _ => true,
@@ -936,7 +995,10 @@ pub(super) fn recheck(
             if matches!(key.to_ascii_lowercase().as_str(), "enter" | "return" | "kp_enter")));
     let context = crate::frame::CaretContext::Review {
         plain_enter,
-        text_action: matches!(pin.step, ResolvedStep::Text(_)),
+        text_action: matches!(
+            pin.step,
+            ResolvedStep::Text(_) | ResolvedStep::TypeText { .. }
+        ),
         outside_checked_spatial_pins,
     };
     let roi = review_bounds(desktop, before, after).unwrap_or(before.bounds);
@@ -981,6 +1043,9 @@ mod tests {
             (
                 ActionBlockStep::TypeText {
                     text: "DEL file".into(),
+                    target: None,
+                    mode: Default::default(),
+                    mechanism: Default::default(),
                 },
                 HighImpact,
             ),
@@ -1019,6 +1084,9 @@ mod tests {
             Update::Ready(
                 ActionBlockStep::TypeText {
                     text: payload.into(),
+                    target: None,
+                    mode: Default::default(),
+                    mechanism: Default::default(),
                 }
                 .into(),
             ),
@@ -1057,7 +1125,7 @@ mod tests {
                 "{keys:?}"
             );
         }
-        let wait = ActionBlockStep::Wait { ms: 1 };
+        let wait = ActionBlockStep::Wait { ms: 1, until: None };
         let edit = key(&["Del"]);
         let close = key(&["Cmd", "W"]);
         for (steps, expected) in [
@@ -1116,6 +1184,9 @@ mod tests {
             target: Target::Query("Submit payment".into()),
             button: MouseButton::Left,
             count: 1,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         });
         assert_eq!(
             details(&click, None, Default::default()).target.as_deref(),
@@ -1201,6 +1272,9 @@ mod tests {
                 target,
                 button: MouseButton::Left,
                 count: 1,
+                modifiers: Vec::new(),
+                transition: false,
+                option: None,
             },
             ResolvedStep::Scroll { target, delta: 1 },
             ResolvedStep::Drag {
@@ -1428,6 +1502,9 @@ mod tests {
             target: Target::Point(NormPoint { x, y }),
             button,
             count,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         })
     }
 

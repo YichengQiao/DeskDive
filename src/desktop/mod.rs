@@ -327,6 +327,38 @@ pub trait DesktopBackend: Send + Sync {
     fn paste_chord(&self) -> Vec<String> {
         ctrl_v()
     }
+    fn select_all_chord(&self) -> Vec<String> {
+        if cfg!(target_os = "macos") {
+            vec!["Meta".into(), "a".into()]
+        } else {
+            vec!["Ctrl".into(), "a".into()]
+        }
+    }
+    /// Standalone OS-owned dialog/file mediation. Never part of a pinned workflow.
+    fn handle_dialog(
+        &self,
+        _action: crate::control::DialogAction,
+        _text: Option<String>,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<(), DesktopError>> {
+        Box::pin(async {
+            Err(DesktopError::Unavailable(
+                "Dialog mediation unavailable".into(),
+            ))
+        })
+    }
+    fn choose_file(
+        &self,
+        _mode: crate::control::FileChoiceMode,
+        _paths: Vec<String>,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<(), DesktopError>> {
+        Box::pin(async {
+            Err(DesktopError::Unavailable(
+                "File chooser mediation unavailable".into(),
+            ))
+        })
+    }
     /// Name of the capture helper, when one is used, for diagnostics.
     fn capture_backend(&self) -> Option<&'static str> {
         None
@@ -489,6 +521,8 @@ pub enum Primitive {
         point: NormPoint,
         button: MouseButton,
         count: u8,
+        #[serde(default)]
+        modifiers: Vec<crate::models::ClickModifier>,
     },
     Press {
         button: MouseButton,
@@ -509,6 +543,9 @@ pub enum Primitive {
         chord: Vec<String>,
     },
     Text(String),
+    SetValue {
+        value: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

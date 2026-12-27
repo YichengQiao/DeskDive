@@ -341,6 +341,9 @@ async fn live_rejects_out_of_range_click_then_runs_a_correction_on_the_same_sock
             target: Target::Point(NormPoint { x: 0.925, y: 0.02 }),
             button: MouseButton::Left,
             count: 1,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         })
     );
     send(
@@ -396,6 +399,9 @@ async fn live_accepts_exact_integral_numbers_and_unambiguous_queries() {
             target: Target::Query("Ok".into()),
             button: MouseButton::Left,
             count: 1,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         })
     );
     assert_eq!(

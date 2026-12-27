@@ -25,6 +25,10 @@ pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
             Action::Click { target, .. }
             | Action::Move { target }
             | Action::Scroll { target, .. }
+            | Action::TypeText {
+                target: Some(target),
+                ..
+            }
             | Action::Inspect {
                 target: Some(target),
             } => is_explicit(target),
@@ -34,6 +38,9 @@ pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
             | Action::Arrow { .. }
             | Action::Label { .. } => true,
             Action::Inspect { target: None }
+            | Action::TypeText { target: None, .. }
+            | Action::HandleDialog { .. }
+            | Action::ChooseFile { .. }
             | Action::Clear
             | Action::Stop
             | Action::Wait(_)
@@ -126,6 +133,7 @@ impl SafetyAdmission {
             && !resolve_first
             && attempt.hold.is_none()
             && attempt.effect == super::Effect::DesktopInput
+            && !gate::has_label_target(update)
             && (review
                 || matches!(update, Update::Ready(_))
                 || matches!(update,Update::SemanticAction{intent,..} if intent.eq_ignore_ascii_case("focus_window")))
@@ -290,7 +298,7 @@ impl SafetyAdmission {
             }
         }
         if work.entry.is_none() && gate::protected_entry(update) {
-            work.entry = Some(work.wait(work.desktop.text_entry_evidence()).await?);
+            work.entry = Some(work.settled_entry_evidence().await?);
         }
         let entry = &work.entry;
         if matches!(entry, Some(TextEntryEvidence::Protected)) {

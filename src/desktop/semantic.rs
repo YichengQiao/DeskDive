@@ -74,7 +74,8 @@ pub struct EntryEvidence {
     pub sample: crate::control::EntryEvidenceRef,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SemanticNode {
     pub id: u32,
     pub parent: Option<u32>,
@@ -83,6 +84,22 @@ pub struct SemanticNode {
     pub protected: bool,
     pub name: Option<String>,
     pub bounds: Option<Rect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focused: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<u32>,
 }
 
 impl std::fmt::Debug for SemanticNode {
@@ -90,6 +107,42 @@ impl std::fmt::Debug for SemanticNode {
         f.debug_struct("SemanticNode")
             .field("protected", &self.protected)
             .finish_non_exhaustive()
+    }
+}
+
+/// Structured semantic state returned by standalone `inspect`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeInspection {
+    pub id: u32,
+    pub role: String,
+    pub name: Option<String>,
+    pub bounds: Option<Rect>,
+    pub value: Option<String>,
+    pub enabled: Option<bool>,
+    pub checked: Option<bool>,
+    pub selected: Option<bool>,
+    pub expanded: Option<bool>,
+    pub focused: Option<bool>,
+    pub row: Option<u32>,
+    pub column: Option<u32>,
+}
+
+impl SemanticNode {
+    pub fn inspection(&self, row: Option<u32>, column: Option<u32>) -> NodeInspection {
+        NodeInspection {
+            id: self.id,
+            role: self.role.clone(),
+            name: self.name.clone(),
+            bounds: self.bounds,
+            value: self.value.clone(),
+            enabled: self.enabled,
+            checked: self.checked,
+            selected: self.selected,
+            expanded: self.expanded,
+            focused: self.focused,
+            row: self.row.or(row),
+            column: self.column.or(column),
+        }
     }
 }
 
@@ -943,6 +996,7 @@ mod tests {
             protected: false,
             name: Some(name.into()),
             bounds: None,
+            ..Default::default()
         }
     }
 

@@ -11,7 +11,7 @@ use futures::{
     stream::FuturesUnordered,
 };
 use image::{ImageFormat, ImageReader};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -1064,6 +1064,7 @@ impl Dispatcher<'_> {
                     .unwrap_or(protocol::LEGACY);
                 Ok(Outbound::from(json!({
                     "protocolVersion":version,
+                    "instructions":MCP_INSTRUCTIONS,
                     "capabilities":{"tools":{"listChanged":false}},
                     "serverInfo":protocol::server_info()
                 })))
@@ -1108,8 +1109,43 @@ fn tool_schemas() -> Value {
         "type":"object","required":["x","y"],
         "properties":{"x":{"type":"number","minimum":0,"maximum":1},"y":{"type":"number","minimum":0,"maximum":1}}
     });
-    let target = json!({"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,
-        "properties":{"point":point,"query":text,"node":{"type":"integer","minimum":0}}});
+    let target_base = json!({
+        "type":"object","minProperties":1,"additionalProperties":false,
+        "description":"Target one of: point {x,y}, query string, node id, exact visible control label with optional within row text, or a structured selector (role/name/value/nth/state/row/column plus relation with anchor). Labels, selectors, nth, row and column are zero-based and resolve against the live window at each step.",
+        "properties":{
+            "point":point,
+            "query":text,
+            "node":{"type":"integer","minimum":0},
+            "label":{"type":"string","minLength":1,"description":"Exact visible control label resolved when the step runs from the active window."},
+            "within":{"type":"string","minLength":1,"description":"Exact visible text in the same row, for row-scoped controls."},
+            "role":{"type":"string","minLength":1,"description":"Exact accessible role such as AXButton, AXMenuItem, option or row."},
+            "name":{"type":"string","minLength":1,"description":"Exact accessible name unless label is also supplied."},
+            "value":{"type":"string","minLength":1,"description":"Exact accessible value."},
+            "nth":{"type":"integer","minimum":0,"description":"Zero-based pick among matching nodes when the match would otherwise be ambiguous."},
+            "state":{"type":"string","enum":["enabled","disabled","checked","unchecked","selected","unselected","expanded","collapsed","focused","unfocused"],"description":"Require this observable state."},
+            "row":{"type":"integer","minimum":0,"description":"Zero-based row index."},
+            "column":{"type":"integer","minimum":0,"description":"Zero-based column index."},
+            "relation":{"type":"string","enum":["above","below","left","right","same_row","same_column"],"description":"Relative to anchor; requires anchor."}
+        }
+    });
+    let mut target = target_base.clone();
+    target["properties"]["anchor"] = target_base;
+    target["description"] = json!(
+        "A point, query, node or semantic selector. Structured selectors may combine label/within/role/name/value/state with indexing; relation requires anchor. Point/query/node/x/y forms are exclusive."
+    );
+    let predicate = json!({
+        "type":"object","required":["target"],"additionalProperties":false,
+        "description":"Structured condition evaluated against a fresh semantic snapshot of the pinned window. value is required only for condition=value and rejected otherwise.",
+        "properties":{
+            "target":target.clone(),
+            "condition":{"type":"string","enum":["exists","absent","enabled","disabled","checked","unchecked","selected","unselected","expanded","collapsed","focused","unfocused","value","stable"],"default":"exists"},
+            "value":{"type":"string","minLength":1,"description":"Exact expected value for condition=value."}
+        }
+    });
+    let click_modifiers = json!({
+        "type":"array","items":{"type":"string","enum":["ctrl","shift","alt","meta"]},
+        "uniqueItems":true,"maxItems":4,"description":"Modifier keys held for the click sequence and released on every exit path."
+    });
     let positive = json!({"type":"integer","minimum":1});
     let rect = json!({"type":"object","required":["x","y","width","height"],
         "properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":positive,"height":positive}});
@@ -1131,6 +1167,59 @@ fn tool_schemas() -> Value {
         "arrow":arrow,
         "label":label
     }});
+    let click_properties = json!({
+        "target":target.clone(),
+        "button":{"type":"string","enum":["left","right","middle"],"default":"left"},
+        "count":{"type":"integer","minimum":1,"maximum":MAX_WORKFLOW_CLICK_COUNT,"default":1},
+        "modifiers":click_modifiers.clone(),
+        "transition":{"type":"boolean","default":false,"description":"Expected page change or separate notice: visual verification accepts a clear screen change outside the clicked target region."},
+        "option":{"type":"string","minLength":1,"maxLength":MAX_WORKFLOW_TEXT_SCALARS,"description":"After a plain left single click, confirm one enabled visible option by label, value or zero-based index in a fresh semantic snapshot, then commit it. Missing, ambiguous or disabled options fail closed."}
+    });
+    let click_step = json!({
+        "type":"object","required":["target"],"additionalProperties":false,
+        "description":"Click a target, optionally with modifiers, a transition expectation or an option choice.",
+        "properties":click_properties.clone()
+    });
+    let click_action = json!({
+        "type":"object","required":["target"],"additionalProperties":false,
+        "description":"Click a target, optionally with modifiers, a transition expectation or an option choice.",
+        "properties":{
+            "target":target.clone(),
+            "button":{"type":"string","enum":["left","right","middle"],"default":"left"},
+            "count":{"type":"integer","minimum":1,"maximum":255,"default":1},
+            "modifiers":click_modifiers,
+            "transition":{"type":"boolean","default":false,"description":"Expected page change or separate notice; with option requires a plain left single click."},
+            "option":{"type":"string","minLength":1,"description":"Plain left single click that validates and chooses an option from the opened list/menu by label, value or zero-based index; fails closed when missing, ambiguous or disabled."}
+        }
+    });
+    let type_text_properties = json!({
+        "text":{"type":"string","description":"Literal text to type. Must be empty when mode is clear."},
+        "target":target.clone(),
+        "mode":{"type":"string","enum":["append","replace","clear"],"default":"append"},
+        "mechanism":{"type":"string","enum":["keyboard","set_value"],"default":"keyboard","description":"set_value uses the provider accessibility value write and requires target; unsupported providers refuse instead of falling back."}
+    });
+    let type_text_step = json!({
+        "type":"object","required":["text"],"additionalProperties":false,
+        "description":"Type literal text. With target, focus it and verify entry evidence first; mode replaces, appends, or clears (clear requires empty text); mechanism keyboard (default) or set_value.",
+        "properties":type_text_properties.clone()
+    });
+    let type_text_action = json!({
+        "type":"object","required":["text"],"additionalProperties":false,
+        "description":"Type literal text. With target, focus it and verify entry evidence first; mode replaces, appends, or clears (clear requires empty text); mechanism keyboard (default) or set_value.",
+        "properties":type_text_properties
+    });
+    let wait_step = json!({
+        "type":"object","required":["ms"],"additionalProperties":false,
+        "description":"Wait for ms (0-1000) or, with until, poll the pinned window's fresh semantic state until the predicate holds or ms elapses; timeout fails closed. Requires full image plus semantic-only observation context.",
+        "properties":{
+            "ms":{"type":"integer","minimum":0,"maximum":MAX_WORKFLOW_WAIT_MS},
+            "until":predicate
+        }
+    });
+    let move_step = json!({"type":"object","required":["target"],"additionalProperties":false,"properties":{"target":target.clone()}});
+    let drag_step = json!({"type":"object","required":["from","to"],"additionalProperties":false,"description":"Drag between two targets in the same guarded window.","properties":{"from":target.clone(),"to":target.clone()}});
+    let scroll_step = json!({"type":"object","required":["target","delta"],"additionalProperties":false,"properties":{"target":target.clone(),"delta":{"type":"integer","minimum":-20,"maximum":20,"not":{"const":0}}}});
+    let press_key_step = json!({"type":"object","required":["chord"],"additionalProperties":false,"properties":{"chord":{"type":"array","items":{"type":"string","pattern":"\\S"},"minItems":1,"maxItems":MAX_WORKFLOW_CHORD_KEYS}}});
     let action = json!({
         "type":"object",
         "description":"Exactly one action key (for stopping or clearing overlays, use session_stop or overlay_annotate with shapes: []).",
@@ -1140,11 +1229,14 @@ fn tool_schemas() -> Value {
         "properties":{
             "text":{"type":"string","description":"Type literal text via Unicode injection; this is not a physical key press, so pages may see an empty KeyboardEvent.code. For a real key press (games, shortcut handlers), use key with a single-character chord instead."},
             "key":{"type":"object","description":"Press a real key chord, e.g. {\"chord\":[\"Down\"]} or {\"chord\":[\"s\"]} for a single printable character as a virtual-key press.","required":["chord"],"properties":{"chord":{"type":"array","items":text,"minItems":1}}},
-            "click":{"type":"object","required":["target","button","count"],"properties":{"target":target,"button":{"type":"string","enum":["left","right","middle"]},"count":{"type":"integer","minimum":1,"maximum":255}}},
-            "move":{"type":"object","required":["target"],"properties":{"target":target}},
-            "drag":{"type":"object","required":["from","to"],"properties":{"from":target,"to":target}},
-            "scroll":{"type":"object","required":["target","delta"],"properties":{"target":target,"delta":{"type":"integer"}}},
-            "inspect":{"type":"object","properties":{"target":target}},
+            "click":click_action,
+            "type_text":type_text_action,
+            "move":move_step.clone(),
+            "drag":drag_step.clone(),
+            "scroll":{"type":"object","required":["target","delta"],"additionalProperties":false,"properties":{"target":target.clone(),"delta":{"type":"integer"}}},
+            "inspect":{"type":"object","additionalProperties":false,"description":"Standalone read-only structured inspection. With target returns role, name, value, enabled, checked, selected, expanded, focused, row/column and bounds from a fresh semantic snapshot; without target captures the frame. Never mutates and never runs inside workflow steps.","properties":{"target":target.clone()}},
+            "handle_dialog":{"type":"object","required":["action"],"additionalProperties":false,"description":"Standalone dialog mediation for an owned alert/confirm/prompt dialog. Accept or dismiss; prompt text is only valid for accept. Never a workflow step.","properties":{"action":{"type":"string","enum":["accept","dismiss"]},"text":{"type":"string","minLength":1}}},
+            "choose_file":{"type":"object","additionalProperties":false,"description":"Standalone open/save file chooser mediation for one validated path. Protected system and credential paths are refused; HighImpact review applies; never a workflow step.","properties":{"mode":{"type":"string","enum":["open","save"],"default":"open"},"path":{"type":"string","minLength":1},"paths":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":1}},"anyOf":[{"required":["path"]},{"required":["paths"]}]},
             "wait":{"type":"object","required":["secs","nanos"],"properties":{"secs":number,"nanos":number}},
             "begin_turn":empty,
             "finish":{"type":"object","required":["turn_id"],"properties":{"turn_id":id}},
@@ -1161,28 +1253,23 @@ fn tool_schemas() -> Value {
             "label":label
         }
     });
-    let mut elementary = json!({"type":"object","minProperties":1,"maxProperties":1,"properties":{
-        "move": action["properties"]["move"],
-        "click": action["properties"]["click"],
-        "scroll": action["properties"]["scroll"],
-        "type_text":{"type":"object","required":["text"],"properties":{"text":{"type":"string","minLength":1}}},
-        "press_key":{"type":"object","required":["chord"],"properties":{"chord":{"type":"array","minItems":1,"items":{"type":"string","pattern":"\\S"}}}},
-        "wait":{"type":"object","required":["ms"],"properties":{"ms":number}}
+    let elementary = json!({"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,"properties":{
+        "move":move_step,
+        "click":click_step,
+        "drag":drag_step,
+        "scroll":scroll_step,
+        "type_text":type_text_step,
+        "press_key":press_key_step,
+        "wait":wait_step
     }});
-    elementary["properties"]["click"]["required"] = json!(["target"]);
-    elementary["properties"]["scroll"]["properties"]["delta"] =
-        json!({"type":"integer","minimum":-20,"maximum":20,"not":{"const":0}});
     let legacy =
         json!({"type":"array","items":elementary,"minItems":1,"maxItems":ActionBlock::MAX_STEPS});
-    let variants = &mut elementary["properties"];
-    variants["click"]["properties"]["count"]["maximum"] = json!(MAX_WORKFLOW_CLICK_COUNT);
-    variants["press_key"]["properties"]["chord"]["maxItems"] = json!(MAX_WORKFLOW_CHORD_KEYS);
-    variants["type_text"]["properties"]["text"]["maxLength"] = json!(MAX_WORKFLOW_TEXT_SCALARS);
-    variants["wait"]["properties"]["ms"]["maximum"] = json!(MAX_WORKFLOW_WAIT_MS);
-    let workflow = json!({"type":"object","required":["steps"],"properties":{
+    let workflow = json!({"type":"object","required":["steps"],"additionalProperties":false,
+        "description":"Run a known sequence of steps in one call instead of one desktop_act per step. Steps are move, click (button/count/modifiers/transition/option), drag, scroll, type_text (target/mode/mechanism), press_key and wait (ms delay or until predicate). Put each page opener/navigation click with transition=true and the next page's type_text/click fields and save click in the same workflow when their labels are known, with a 500-1000 ms wait after every transition that loads a page or shows a notice. Example: click Report transition=true, wait 800, type_text Report title target=..., click Period option=..., click Save report transition=true. Use structured targets or a point from the current observation for repeated row controls like Edit when the same label appears more than once and row text is unavailable; ambiguous labels fail closed. wait until requires delivering a full image and a semantic-only observation on the same connection; drag only between two targets in the same guarded window. Steps execute in order and stop at the first refusal; set return_observation for the final JPEG and checkpoints for intermediate images.",
+        "properties":{
         "steps":{"type":"array","minItems":1,"maxItems":MAX_WORKFLOW_STEPS,"items":elementary,
             "contains":{"not":{"required":["wait"]}},
-            "description":"At least one input. All steps share the observed foreground window, a 12 second deadline, 2000 ms of waits and 256 text characters. Review discards later steps."},
+            "description":format!("At least one input. All steps share the observed foreground window, a {} second deadline, {} ms of waits and {} text characters. Use click with transition=true for a click that changes the page or shows a notice and put a short wait before targeting the new page. click with option validates one enabled visible option in a fresh semantic snapshot then commits it as one step; type_text with target focuses, verifies entry evidence and applies the mode/mechanism as one step; wait with until polls a structured predicate within its own ms limit; drag uses two targets in the same window. Review discards later steps.", WORKFLOW_DEADLINE_SECS, MAX_WORKFLOW_TOTAL_WAIT_MS, MAX_WORKFLOW_TEXT_SCALARS)},
         "checkpoints":{"type":"array","items":{"type":"integer","minimum":1,"maximum":MAX_WORKFLOW_STEPS-1},
             "maxItems":MAX_WORKFLOW_CHECKPOINTS,"uniqueItems":true,
             "description":"Increasing 1-based step numbers before the last step. Images are delivered once, independently of the final observation."}
@@ -1209,7 +1296,7 @@ fn tool_schemas() -> Value {
                 "envelope":envelope,"action":action,"update":update,"workflow":workflow,"coordinates":coordinates,
                 "request_id":{"type":"string","pattern":"^[0-9]+$","description":"Increasing ID for correlated actions, required for turn and hold controls."},
                 "post_action":{"type":"string","enum":["automatic","client_managed"],"default":"automatic","description":"For point moves, clicks and scrolls, client_managed skips optional verification. Local review and progress checks still apply."},
-                "return_observation":{"type":"boolean","default":false,"description":"Return a fresh final JPEG for move, click, scroll, drag, text, key or an actuating block or workflow. A missing image does not undo the action."}
+                "return_observation":{"type":"boolean","default":true,"description":"Return a fresh final JPEG for move, click, scroll, drag, text, type_text, key or an actuating block or workflow. Defaults to true for those actions unless the last view was a crop. A missing image does not undo the action."}
             },"additionalProperties":false}},
         {"name":"overlay_annotate","description":"Append shapes on the captured desktop, including in Guide. An empty list clears the canvas. Unavailable during review.","inputSchema":{
             "type":"object","properties":{"envelope":envelope,"base_revision":number,"request_id":id,"shapes":{"type":"array","items":shape}},"required":["shapes"],"additionalProperties":false}},
@@ -1272,6 +1359,7 @@ fn act_params(args: Value) -> Result<Act, Value> {
 }
 
 const MAX_WAIT_MS: u64 = 10_000;
+const MCP_INSTRUCTIONS: &str = "Observe before acting. For predictable form work, group the whole known sequence in one desktop_act workflow with request_id instead of one call per input: include the opener/navigation click with transition=true and the next page's field and option steps and final save or submit click in the same workflow when their exact visible labels are known, with a 500-1000 ms wait after every transition that loads a page or shows a notice. Steps are move, click, drag, scroll, type_text, press_key and wait. click accepts button, count, modifiers (ctrl/shift/alt/meta), transition (guarded click for page changes or notices; preflight, protected-entry and review checks are unchanged) and option (a plain left single click that validates one visible enabled option by label, value or zero-based index in a fresh semantic snapshot then commits it; missing, ambiguous or disabled options fail closed). type_text accepts target, mode (append/replace/clear; clear requires empty text) and mechanism (keyboard or set_value; set_value requires target and refuses when unsupported). Use type_text with target and mode to fill or replace a field, and click with option to choose from a dropdown or menu, rather than separate click, text and key calls. wait accepts ms (delay) or until with a structured predicate (exists, absent, enabled, disabled, checked, unchecked, selected, unselected, expanded, collapsed, focused, unfocused, value or stable with an explicit quiet window) only after a full image and semantic-only observation on this connection; timeout fails closed. Call desktop_observe with include_image=false (no image selectors such as max_size or roi) to load semantic-only context when semantic targets, click.option or wait.until are refused for missing semantic evidence. Targets accept point, query, node, exact visible {\"label\":\"...\"} with optional within row text, or structured selectors using role, name, value, nth, state, row, column and anchor+relation; labels and selectors resolve against a fresh live snapshot at each step and fail closed if missing, ambiguous, protected or clipped. If a label appears on several rows and row text is unavailable, use a structured selector or point target from the current observation rather than retrying the ambiguous label. drag uses from/to targets in the same guarded window. Standalone inspect is read-only and returns structured state; handle_dialog and choose_file are standalone-only because they own a different surface. Request checkpoints for intermediate views or return_observation for the final image. End a workflow only before an input whose target or value depends on a result you cannot know yet; never replay an applied prefix.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1305,8 +1393,15 @@ struct Act {
     coordinates: CoordinateSpace,
     #[serde(default)]
     post_action: PostAction,
-    #[serde(default)]
-    return_observation: bool,
+    #[serde(default, deserialize_with = "present_bool")]
+    return_observation: Option<bool>,
+}
+
+fn present_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    bool::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -1977,6 +2072,18 @@ impl ClientSession<'_> {
         }))
     }
 
+    fn default_return_observation(&self, id: RequestId, default: bool) -> bool {
+        let mut views = self.views.lock().unwrap();
+        if let Some((_, recorded)) = views.defaults.iter().find(|(key, _)| *key == id) {
+            return *recorded;
+        }
+        if views.defaults.len() == crate::host::MAX_REQUEST_RECORDS {
+            views.defaults.pop_front();
+        }
+        views.defaults.push_back((id, default));
+        default
+    }
+
     fn source(
         &self,
         id: RequestId,
@@ -2018,9 +2125,9 @@ impl ClientSession<'_> {
 
 impl Dispatcher<'_> {
     async fn act(&self, act: Act, scope: Scope) -> Result<Outbound, Value> {
-        let options = SubmitOptions {
+        let mut options = SubmitOptions {
             post_action: act.post_action,
-            return_observation: act.return_observation,
+            return_observation: act.return_observation.unwrap_or(false),
         };
         let action = if let Some(workflow) = act.workflow {
             if act.request_id.is_none()
@@ -2093,19 +2200,40 @@ impl Dispatcher<'_> {
         }
         let (status, session) = self.status(scope).await?;
         let workflow = matches!(action, ExternalAction::Workflow(_));
-        if (act.return_observation || workflow)
-            && session
-                .views
-                .lock()
-                .unwrap()
-                .last
-                .as_ref()
-                .is_some_and(|v| v.cropped)
-        {
+        let cropped = session
+            .views
+            .lock()
+            .unwrap()
+            .last
+            .as_ref()
+            .is_some_and(|v| v.cropped);
+        if (act.return_observation == Some(true) || workflow) && cropped {
             return Err(error(
                 -32602,
                 "After a crop, omit return_observation and use desktop_observe with roi.",
             ));
+        }
+        let supports_observation = matches!(
+            &action,
+            ExternalAction::Workflow(_)
+                | ExternalAction::Update(Update::Ready(
+                    Action::Move { .. }
+                        | Action::Click { .. }
+                        | Action::Scroll { .. }
+                        | Action::Drag { .. }
+                        | Action::Text(_)
+                        | Action::TypeText { .. }
+                        | Action::Key { .. }
+                ))
+        );
+        // An omitted return_observation returns a fresh final JPEG after
+        // controllable actions; clients that always need the new frame should
+        // not have to discover the option first.
+        if act.return_observation.is_none() && supports_observation {
+            let default = !cropped;
+            options.return_observation = act.request_id.map_or(default, |id| {
+                session.default_return_observation(id, default)
+            });
         }
         let expanded = match &action {
             ExternalAction::Workflow(_) => options.return_observation,
@@ -2397,6 +2525,14 @@ async fn submission_result(
             }
             data
         }
+        SubmissionOutcome::Inspected {
+            observation_id,
+            inspection,
+        } => json!({
+            "status": "inspected",
+            "observation_id": observation_id,
+            "inspection": inspection
+        }),
         SubmissionOutcome::Planned(plan) => {
             let mut data = json!(plan);
             data["status"] = json!("planned");
@@ -2532,6 +2668,7 @@ struct ClientViews {
     last: Option<SentView>,
     review_id: Option<u64>,
     sources: VecDeque<(RequestId, ObservationRef)>,
+    defaults: VecDeque<(RequestId, bool)>,
 }
 
 struct SentView {

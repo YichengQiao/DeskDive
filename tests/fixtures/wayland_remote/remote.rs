@@ -261,6 +261,7 @@ async fn calm_does_not_infer_a_pointer_from_successful_motion() {
                 point: NormPoint { x: 0.5, y: 0.5 },
                 button: MouseButton::Left,
                 count: 1,
+                modifiers: Vec::new(),
             },
             crate::control::ActionPacing::Calm,
             CancellationToken::new(),

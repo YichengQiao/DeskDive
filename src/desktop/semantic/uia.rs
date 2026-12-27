@@ -538,6 +538,7 @@ fn push_node(
             name,
             bounds,
             protected: false,
+            ..Default::default()
         },
         state,
     ) && state == EntryState::Clear

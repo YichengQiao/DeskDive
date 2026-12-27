@@ -1,5 +1,5 @@
 //! In-memory implementations of the core model, desktop, overlay, and audio traits shared by integration suites.
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -58,6 +58,7 @@ impl<T> Events<T> {
 pub struct Harness {
     pub preflight: Mutex<VecDeque<CheckResult>>,
     pub probes: Mutex<Vec<Option<(i32, i32)>>>,
+    pub hits: Mutex<HashMap<(i32, i32), WindowIdentity>>,
     pub preview_surface: FakeOverlay,
     pub retain_card: AtomicBool,
     pub input: Events<InputEvent>,
@@ -87,6 +88,8 @@ pub struct Harness {
     pub window: AtomicU64,
     pub entry: Option<TextEntryEvidence>,
     pub fail_capture: AtomicBool,
+    /// Hold a drag until its cancellation token fires, then report cancellation.
+    pub stall_drag: AtomicBool,
     /// Capture works, but nothing can be injected, as on native Wayland today.
     pub capture_only: AtomicBool,
     pub stall_capture: AtomicBool,
@@ -99,6 +102,8 @@ pub struct Harness {
     pub applied: Mutex<Vec<(u64, Primitive)>>,
     pub scenes: Mutex<Vec<Scene>>,
     pub trace: Mutex<Vec<&'static str>>,
+    pub dialogs: Mutex<Vec<(deskdive::control::DialogAction, Option<String>)>>,
+    pub chosen_files: Mutex<Vec<(deskdive::control::FileChoiceMode, Vec<String>)>>,
 }
 
 pub fn config() -> ControlConfig {
@@ -193,12 +198,40 @@ pub fn envelope(status: &ControlStatus) -> Envelope {
 }
 
 impl DesktopBackend for Harness {
+    fn hit_window(&self, anchor: (i32, i32), _: &WindowIdentity) -> Option<WindowIdentity> {
+        self.hits.lock().unwrap().get(&anchor).cloned()
+    }
+
     fn window_geometry(&self, id: u64) -> Option<WindowGeometry> {
         self.geometry.lock().unwrap().get(&id).copied()
     }
 
     fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
         Box::pin(async { Ok(self.entry.clone().unwrap_or(TextEntryEvidence::Clear)) })
+    }
+
+    fn handle_dialog(
+        &self,
+        action: deskdive::control::DialogAction,
+        text: Option<String>,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<(), DesktopError>> {
+        Box::pin(async move {
+            self.dialogs.lock().unwrap().push((action, text));
+            Ok(())
+        })
+    }
+
+    fn choose_file(
+        &self,
+        mode: deskdive::control::FileChoiceMode,
+        paths: Vec<String>,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<(), DesktopError>> {
+        Box::pin(async move {
+            self.chosen_files.lock().unwrap().push((mode, paths));
+            Ok(())
+        })
     }
 
     fn preflight<'a>(&'a self, pin: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
@@ -270,7 +303,10 @@ impl DesktopBackend for Harness {
                 return Err(DesktopError::Cancelled);
             }
             self.tokens.lock().unwrap().push(token.clone());
-            if matches!(&primitive, Primitive::Text(text) if text == "slow") {
+            if matches!(&primitive, Primitive::Text(text) if text == "slow")
+                || (matches!(primitive, Primitive::Drag { .. })
+                    && self.stall_drag.load(Ordering::Relaxed))
+            {
                 self.log("holding");
                 token.cancelled().await;
                 return Err(DesktopError::Cancelled);
@@ -583,6 +619,9 @@ pub fn query_click(label: &str) -> Update {
         target: Target::Query(label.into()),
         button: MouseButton::Left,
         count: 1,
+        modifiers: Vec::new(),
+        transition: false,
+        option: None,
     })
 }
 

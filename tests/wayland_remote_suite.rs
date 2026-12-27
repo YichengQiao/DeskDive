@@ -72,6 +72,7 @@ async fn calm_rechecks_physical_distance_after_hover() {
                 point: NormPoint { x: 0., y: 0. },
                 button: MouseButton::Left,
                 count: 1,
+                modifiers: Vec::new(),
             },
             ActionPacing::Calm,
             CancellationToken::new(),

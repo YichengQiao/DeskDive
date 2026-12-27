@@ -60,6 +60,9 @@ fn click(query: &str) -> RiskInput {
             target: Target::Query(query.into()),
             button: MouseButton::Left,
             count: 1,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         }),
         frame: None,
     }
@@ -279,6 +282,7 @@ async fn rerank_tracks_same_name_targets_on_the_full_frame_and_never_guesses() {
         point: NormPoint { x: 0.7, y: 0.6 },
         button: MouseButton::Left,
         count: 1,
+        modifiers: Vec::new(),
     };
     assert_eq!(
         *io.applied.lock().unwrap(),
@@ -814,7 +818,12 @@ async fn local_risk_distinguishes_prose_from_commands_and_keys() {
         expected_effect: effect.into(),
     };
     let block = |steps| Update::Block(ActionBlock::new(steps).unwrap());
-    let text = |s: &str| ActionBlockStep::TypeText { text: s.into() };
+    let text = |s: &str| ActionBlockStep::TypeText {
+        text: s.into(),
+        target: None,
+        mode: Default::default(),
+        mechanism: Default::default(),
+    };
     let chord = vec!["Ctrl".into(), "DEL".into()];
     let mut cases = vec![
         (Update::Ready(Action::Text("del file".into())), Review),
@@ -1150,6 +1159,7 @@ async fn singleton_candidate_requires_valid_score_even_when_it_is_the_only_optio
                         point,
                         button: MouseButton::Left,
                         count: 1,
+                        modifiers: Vec::new(),
                     }
                 )]
             );

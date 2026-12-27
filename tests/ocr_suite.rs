@@ -356,6 +356,7 @@ async fn sparse_controls_require_fresh_clear_ax_and_the_verified_foreground() {
             bounds: Some(ROI),
             protected: false,
             parent: None,
+            ..Default::default()
         });
         assert_eq!(image.eligible(&snapshot, &entry), id < 3);
     }

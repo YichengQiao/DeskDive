@@ -299,6 +299,41 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
         text: &str,
         edge: &Action<'_, Self>,
     ) -> impl Future<Output = Result<(), DesktopError>> + Send;
+    fn set_value<'a>(
+        &'a self,
+        _value: &'a str,
+        _edge: &'a Action<'_, Self>,
+    ) -> impl Future<Output = Result<(), DesktopError>> + Send {
+        async {
+            Err(DesktopError::Unavailable(
+                "Accessibility set-value unavailable".into(),
+            ))
+        }
+    }
+    fn handle_dialog(
+        &self,
+        _action: crate::control::DialogAction,
+        _text: Option<String>,
+        _cancel: CancellationToken,
+    ) -> impl Future<Output = Result<(), DesktopError>> + Send {
+        async {
+            Err(DesktopError::Unavailable(
+                "Dialog mediation unavailable".into(),
+            ))
+        }
+    }
+    fn choose_file(
+        &self,
+        _mode: crate::control::FileChoiceMode,
+        _paths: Vec<String>,
+        _cancel: CancellationToken,
+    ) -> impl Future<Output = Result<(), DesktopError>> + Send {
+        async {
+            Err(DesktopError::Unavailable(
+                "File chooser mediation unavailable".into(),
+            ))
+        }
+    }
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>>;
     fn review_scroll_owner(&self, _event: &InputEvent) -> Option<u64> {
         None
@@ -904,6 +939,7 @@ impl<D: Driver> Action<'_, D> {
                 point,
                 button,
                 count,
+                modifiers,
             } => {
                 if *count == 0 {
                     return Err(DesktopError::InvalidInput("count=0".into()));
@@ -911,33 +947,57 @@ impl<D: Driver> Action<'_, D> {
                 let target = target_pixel(*point)?;
                 self.glide_to(id, target, &monitors).await?;
                 tokio::task::yield_now().await;
-                let (hover, hold) = match self.pacing {
-                    ActionPacing::Calm => (300, 32),
-                    ActionPacing::Standard => (24, 16),
-                    ActionPacing::Fast => (4, 4),
-                };
-                let mut next_press = Instant::now() + Duration::from_millis(hover);
-                for i in 1..=*count {
-                    self.wait_until(next_press).await?;
-                    self.resolve_current(id)?;
-                    if self.pacing == ActionPacing::Calm
-                        && !self.driver.pointer()?.is_some_and(|(x, y, ..)| {
-                            f64::from(x.abs_diff(target.0)).hypot(f64::from(y.abs_diff(target.1)))
-                                < 3.0
-                        })
-                    {
-                        return Err(DesktopError::Cancelled);
-                    }
-                    self.preflight().await?;
-                    self.driver.click_count(i);
-                    self.set(Held::Button(*button), true)?;
-                    let pressed = Instant::now();
-                    next_press = pressed + Duration::from_millis(50);
-                    self.wait_until(pressed + Duration::from_millis(hold))
-                        .await?;
-                    self.set(Held::Button(*button), false)?;
+                let keys: Vec<String> = modifiers
+                    .iter()
+                    .map(|modifier| modifier.key_name().to_owned())
+                    .collect();
+                for key in &keys {
+                    self.set(Held::Key(key.clone()), true)?;
                 }
+                let result: Result<(), DesktopError> = async {
+                    let (hover, hold) = match self.pacing {
+                        ActionPacing::Calm => (300, 32),
+                        ActionPacing::Standard => (24, 16),
+                        ActionPacing::Fast => (4, 4),
+                    };
+                    let mut next_press = Instant::now() + Duration::from_millis(hover);
+                    for i in 1..=*count {
+                        self.wait_until(next_press).await?;
+                        self.resolve_current(id)?;
+                        if self.pacing == ActionPacing::Calm
+                            && !self.driver.pointer()?.is_some_and(|(x, y, ..)| {
+                                f64::from(x.abs_diff(target.0))
+                                    .hypot(f64::from(y.abs_diff(target.1)))
+                                    < 3.0
+                            })
+                        {
+                            return Err(DesktopError::Cancelled);
+                        }
+                        self.preflight().await?;
+                        self.driver.click_count(i);
+                        self.set(Held::Button(*button), true)?;
+                        let pressed = Instant::now();
+                        next_press = pressed + Duration::from_millis(50);
+                        self.wait_until(pressed + Duration::from_millis(hold))
+                            .await?;
+                        self.set(Held::Button(*button), false)?;
+                    }
+                    Ok(())
+                }
+                .await;
                 self.driver.click_count(0);
+                let mut release_error = None;
+                for key in keys.iter().rev() {
+                    if let Err(error) = self.set(Held::Key(key.clone()), false)
+                        && release_error.is_none()
+                    {
+                        release_error = Some(error);
+                    }
+                }
+                result?;
+                if let Some(error) = release_error {
+                    return Err(error);
+                }
             }
             Primitive::Drag { from, to, button } => {
                 let from = target_pixel(*from)?;
@@ -1016,6 +1076,15 @@ impl<D: Driver> Action<'_, D> {
                     _ = self.token.cancelled() => return Err(DesktopError::Cancelled),
                     _ = self.interrupted.cancelled() => return Err(DesktopError::Cancelled),
                     result = self.driver.type_text(text, self) => result?,
+                }
+            }
+            Primitive::SetValue { value } => {
+                self.preflight().await?;
+                tokio::select! {
+                    biased;
+                    _ = self.token.cancelled() => return Err(DesktopError::Cancelled),
+                    _ = self.interrupted.cancelled() => return Err(DesktopError::Cancelled),
+                    result = self.driver.set_value(value, self) => result?,
                 }
             }
         }
@@ -1264,6 +1333,24 @@ impl<D: Driver> DesktopBackend for D {
 
     fn paste_chord(&self) -> Vec<String> {
         Driver::paste_chord(self)
+    }
+
+    fn handle_dialog(
+        &self,
+        action: crate::control::DialogAction,
+        text: Option<String>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<(), DesktopError>> {
+        Box::pin(Driver::handle_dialog(self, action, text, cancel))
+    }
+
+    fn choose_file(
+        &self,
+        mode: crate::control::FileChoiceMode,
+        paths: Vec<String>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<(), DesktopError>> {
+        Box::pin(Driver::choose_file(self, mode, paths, cancel))
     }
 
     fn capture_backend(&self) -> Option<&'static str> {

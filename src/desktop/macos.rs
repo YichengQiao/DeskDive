@@ -335,6 +335,7 @@ unsafe extern "C" {
     fn AXUIElementGetTypeID() -> usize;
     fn AXUIElementGetPid(element: CFRef, pid: *mut i32) -> i32;
     fn AXUIElementCopyAttributeValue(element: CFRef, key: CFRef, value: *mut CFRef) -> i32;
+    fn AXUIElementSetAttributeValue(element: CFRef, key: CFRef, value: CFRef) -> i32;
     fn AXUIElementSetMessagingTimeout(element: CFRef, timeout: f32) -> i32;
     fn AXValueGetTypeID() -> usize;
     fn AXValueGetValue(value: CFRef, kind: u32, out: *mut c_void) -> u8;
@@ -345,6 +346,8 @@ unsafe extern "C" {
     fn CFEqual(a: CFRef, b: CFRef) -> u8;
     fn CFDictionaryGetValue(dict: CFRef, key: CFRef) -> objc::Id;
     fn CFGetTypeID(value: CFRef) -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(value: CFRef) -> u8;
     fn CFStringGetTypeID() -> usize;
     fn CFStringCreateWithCString(allocator: CFRef, bytes: *const c_char, encoding: u32) -> CFRef;
     fn CFStringGetCString(value: CFRef, buffer: *mut c_char, size: isize, encoding: u32) -> u8;
@@ -425,7 +428,7 @@ impl OwnedCF {
         let Some(value) = self.attribute(name)? else {
             return Ok(None);
         };
-        let mut buf = [0; 256];
+        let mut buf = [0; 4096];
         unsafe {
             if CFGetTypeID(value.0) != CFStringGetTypeID()
                 || CFStringGetCString(value.0, buf.as_mut_ptr(), buf.len() as isize, UTF8) == 0
@@ -437,6 +440,34 @@ impl OwnedCF {
                 .map_err(|_| QueryFailed)?;
             Ok(Some(text.to_owned()))
         }
+    }
+
+    fn boolean(&self, name: &CStr) -> Result<Option<bool>, ProtectedEntryReason> {
+        let Some(value) = self.attribute(name)? else {
+            return Ok(None);
+        };
+        unsafe {
+            if CFGetTypeID(value.0) != CFBooleanGetTypeID() {
+                return Ok(None);
+            }
+            Ok(Some(CFBooleanGetValue(value.0) != 0))
+        }
+    }
+
+    fn set_string_attribute(&self, name: &CStr, value: &str) -> Result<(), ProtectedEntryReason> {
+        let key = unsafe { CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), UTF8) };
+        if key.is_null() {
+            return Err(QueryFailed);
+        }
+        let key = OwnedCF(key);
+        let bytes = std::ffi::CString::new(value).map_err(|_| QueryFailed)?;
+        let value = unsafe { CFStringCreateWithCString(std::ptr::null(), bytes.as_ptr(), UTF8) };
+        if value.is_null() {
+            return Err(QueryFailed);
+        }
+        let value = OwnedCF(value);
+        let status = unsafe { AXUIElementSetAttributeValue(self.0, key.0, value.0) };
+        (status == 0).then_some(()).ok_or(QueryFailed)
     }
 
     fn focused_control(
@@ -862,6 +893,54 @@ impl Driver for MacDesktop {
         vec!["Meta".into(), "v".into()]
     }
 
+    async fn set_value(&self, value: &str, edge: &Action<'_, Self>) -> Result<(), DesktopError> {
+        edge.check()?;
+        crate::desktop::semantic::ax::set_focused_value(value.to_owned()).await?;
+        edge.dispatched();
+        Ok(())
+    }
+
+    async fn handle_dialog(
+        &self,
+        action: crate::control::DialogAction,
+        text: Option<String>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<(), DesktopError> {
+        let (script, env) = match (action, text) {
+            (crate::control::DialogAction::Accept, None) => {
+                ("tell application \"System Events\" to key code 36", None)
+            }
+            (crate::control::DialogAction::Accept, Some(text)) => (
+                "set promptText to system attribute \"DESKDIVE_DIALOG_TEXT\"\ntell application \"System Events\"\nkeystroke promptText\ndelay 0.1\nkey code 36\nend tell",
+                Some(("DESKDIVE_DIALOG_TEXT", text)),
+            ),
+            (crate::control::DialogAction::Dismiss, _) => {
+                ("tell application \"System Events\" to key code 53", None)
+            }
+        };
+        run_osascript(script, env, cancel).await
+    }
+
+    async fn choose_file(
+        &self,
+        _mode: crate::control::FileChoiceMode,
+        paths: Vec<String>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<(), DesktopError> {
+        if paths.len() != 1 {
+            return Err(DesktopError::InvalidInput(
+                "File chooser mediation accepts one path".into(),
+            ));
+        }
+        let script = "set chosenPath to system attribute \"DESKDIVE_FILE_PATH\"\ntell application \"System Events\"\nkeystroke \"g\" using {command down, shift down}\ndelay 0.35\nkeystroke chosenPath\ndelay 0.35\nkey code 36\ndelay 0.35\nkey code 36\nend tell";
+        run_osascript(
+            script,
+            Some(("DESKDIVE_FILE_PATH", paths.into_iter().next().unwrap())),
+            cancel,
+        )
+        .await
+    }
+
     async fn text_entry_evidence(&self) -> Result<TextEntryEvidence, DesktopError> {
         let (evidence, window) = semantic::ax::text_entry(self.exclusions()).await;
         // Secure Input can block the probe before AX supplies an identity.
@@ -961,6 +1040,37 @@ impl Driver for MacDesktop {
 
     fn caps(&self) -> Capabilities {
         self.capabilities
+    }
+}
+
+async fn run_osascript(
+    script: &str,
+    env: Option<(&str, String)>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(), DesktopError> {
+    let mut command = tokio::process::Command::new("/usr/bin/osascript");
+    command
+        .arg("-e")
+        .arg(script)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some((key, value)) = env {
+        command.env(key, value);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|_| DesktopError::Backend("Dialog mediation unavailable".into()))?;
+    let status = tokio::select! {
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            return Err(DesktopError::Cancelled);
+        }
+        result = child.wait() => result.map_err(|_| DesktopError::Backend("Dialog mediation failed".into()))?,
+    };
+    if status.success() {
+        Ok(())
+    } else {
+        Err(DesktopError::Backend("Dialog mediation failed".into()))
     }
 }
 

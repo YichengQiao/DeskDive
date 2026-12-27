@@ -794,6 +794,7 @@ async fn dexter_finishes_only_after_the_requested_releases() {
         query: Target::Query("Save".into()),
         button,
         count,
+        modifiers: Vec::new(),
     };
     let drag = MotorGoal::Drag {
         from: Target::Query("File".into()),
@@ -975,6 +976,7 @@ async fn dexter_reuses_one_warm_connection_for_sequential_goals() {
         query: Target::Query("Save".into()),
         button: MouseButton::Left,
         count: 1,
+        modifiers: Vec::new(),
     };
     assert_dexter_goal_completed(motor.as_ref(), "second", click, observation(2)).await;
     server.await.unwrap();

@@ -64,7 +64,10 @@ fn action(a: &mut Action) -> Result<(), HostError> {
         Action::Move { target: t }
         | Action::Click { target: t, .. }
         | Action::Scroll { target: t, .. }
-        | Action::Inspect { target: Some(t) } => target(t)?,
+        | Action::Inspect { target: Some(t) }
+        | Action::TypeText {
+            target: Some(t), ..
+        } => target(t)?,
         Action::Drag { from, to } => {
             target(from)?;
             target(to)?;
@@ -92,8 +95,15 @@ fn normalize_steps(steps: &mut [ActionBlockStep]) -> Result<(), HostError> {
             ActionBlockStep::Move { target: t }
             | ActionBlockStep::Click { target: t, .. }
             | ActionBlockStep::Scroll { target: t, .. } => target(t)?,
+            ActionBlockStep::TypeText {
+                target: Some(t), ..
+            } => target(t)?,
+            ActionBlockStep::Drag { from, to } => {
+                target(from)?;
+                target(to)?;
+            }
             ActionBlockStep::PressKey { chord } => keys(chord),
-            ActionBlockStep::TypeText { text } if text == "\x08" => {
+            ActionBlockStep::TypeText { text, .. } if text == "\x08" => {
                 *step = ActionBlockStep::PressKey {
                     chord: vec!["Backspace".into()],
                 };

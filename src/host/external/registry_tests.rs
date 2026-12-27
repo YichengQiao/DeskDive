@@ -944,10 +944,10 @@ fn workflow_image_limits_preserve_the_receipt() {
             }
         );
     }
-    assert_eq!(MAX_WORKFLOW_IMAGES * MAX_WORKFLOW_JPEG_BYTES, 3_145_728);
+    assert_eq!(MAX_WORKFLOW_IMAGES * MAX_WORKFLOW_JPEG_BYTES, 6_291_456);
     assert_eq!(
         MAX_WORKFLOW_IMAGES * base64::encoded_len(MAX_WORKFLOW_JPEG_BYTES, true).unwrap(),
-        4_194_304
+        8_388_608
     );
 }
 
@@ -978,7 +978,12 @@ fn workflow_and_extended_post_negotiate_independently_on_v2() {
                 action.options.return_observation = post;
                 if workflow {
                     action.action = ExternalAction::Workflow(Box::new(crate::control::Workflow {
-                        steps: vec![crate::control::WorkflowStep::TypeText { text: "a".into() }],
+                        steps: vec![crate::control::WorkflowStep::TypeText {
+                            text: "a".into(),
+                            target: None,
+                            mode: Default::default(),
+                            mechanism: Default::default(),
+                        }],
                         checkpoints: vec![],
                     }));
                 }

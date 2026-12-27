@@ -1170,9 +1170,10 @@ impl Step {
             Update::Ready(Action::Drag { .. }) => A::Drag,
             Update::Ready(Action::Scroll { .. }) => A::Scroll,
             Update::Ready(Action::Key { .. }) => A::Key,
-            Update::Ready(Action::Text(_)) => A::Text,
+            Update::Ready(Action::Text(_) | Action::TypeText { .. }) => A::Text,
             Update::Ready(Action::Wait(_)) => A::Wait,
             Update::Ready(Action::Inspect { .. }) => A::Inspect,
+            Update::Ready(Action::HandleDialog { .. } | Action::ChooseFile { .. }) => A::Click,
             Update::SemanticAction { intent, .. } => match intent.to_ascii_lowercase().as_str() {
                 "open_url" | "launch_app" => A::Launch,
                 "focus_window" => A::Focus,
@@ -1262,6 +1263,7 @@ fn step_disposition(
         Ok(
             ResultMsg::StillExported { .. }
             | ResultMsg::Executed { .. }
+            | ResultMsg::Inspected { .. }
             | ResultMsg::Block(BlockOutcome::Completed { .. }),
         ) => D::Executed,
         Ok(ResultMsg::Verified(ev)) => match ev.verdict {

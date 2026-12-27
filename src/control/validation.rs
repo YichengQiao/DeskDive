@@ -1,9 +1,12 @@
 //! Argument checks only. Admission and desktop state belong to the owner.
 
-use super::{Action, ActionBlock, ControlError, Update};
+use super::{
+    Action, ActionBlock, ActionBlockStep, ControlError, DialogAction, FileChoiceMode, Update,
+    block::MAX_WORKFLOW_TEXT_SCALARS,
+};
 use crate::{
     desktop::{NormPoint, Rect},
-    models::Target,
+    models::{Predicate, PredicateCondition, Target, TextMechanism, TextMode, parse_label_query},
     overlay::OverlayShape,
 };
 
@@ -141,9 +144,32 @@ impl ControlValidation {
             | Action::Inspect {
                 target: Some(target),
             } => check_target("target", target),
-            Action::Click { target, count, .. } => {
+            Action::Click {
+                target,
+                button,
+                count,
+                modifiers,
+                option,
+                ..
+            } => {
                 check_target("target", target)?;
-                require(*count > 0, "Click count must be in [1,255]")
+                require(*count > 0, "Click count must be in [1,255]")?;
+                for (index, modifier) in modifiers.iter().enumerate() {
+                    require(
+                        !modifiers[..index].contains(modifier),
+                        "Duplicate click modifier",
+                    )?;
+                }
+                if let Some(option) = option {
+                    nonblank(option)?;
+                    require(
+                        matches!(button, crate::desktop::MouseButton::Left)
+                            && *count == 1
+                            && modifiers.is_empty(),
+                        "Click option requires a plain left single click",
+                    )?;
+                }
+                Ok(())
             }
             Action::Drag { from, to } => {
                 check_target("from", from)?;
@@ -156,6 +182,28 @@ impl ControlValidation {
                     "scroll.delta must be a nonzero integer in [-20,20]",
                 )
             }
+            Action::TypeText {
+                text,
+                target,
+                mode,
+                mechanism,
+            } => {
+                if let Some(target) = target {
+                    check_target("target", target)?;
+                }
+                if matches!(mechanism, TextMechanism::SetValue) {
+                    require(target.is_some(), "Set-value text needs a target")?;
+                }
+                if matches!(mode, TextMode::Clear) {
+                    require(
+                        text.is_empty(),
+                        "Clear text mode must not include replacement text",
+                    )?;
+                } else {
+                    require(!text.is_empty(), "Text must not be empty")?;
+                }
+                Ok(())
+            }
             Action::Key { chord } => {
                 require(!chord.is_empty(), "Empty key chord")?;
                 require(
@@ -164,6 +212,45 @@ impl ControlValidation {
                 )
             }
             Action::Text(text) => require(!text.is_empty(), "Text must not be empty"),
+            Action::HandleDialog { action, text } => {
+                if let Some(text) = text {
+                    require(
+                        matches!(action, DialogAction::Accept),
+                        "Dialog text is only valid when accepting",
+                    )?;
+                    nonblank(text)?;
+                }
+                Ok(())
+            }
+            Action::ChooseFile { mode, path, paths } => {
+                let paths: Vec<&String> = match path {
+                    Some(path) => {
+                        require(
+                            paths.is_empty(),
+                            "Choose_file accepts path or paths, not both",
+                        )?;
+                        vec![path]
+                    }
+                    None => paths.iter().collect(),
+                };
+                require(!paths.is_empty(), "Choose_file needs path or paths")?;
+                require(paths.len() == 1, "Choose_file accepts exactly one path")?;
+                for path in &paths {
+                    require(
+                        !path.trim().is_empty() && !path.contains('\0'),
+                        "Choose_file paths must be nonblank",
+                    )?;
+                    require(
+                        !protected_path(path),
+                        "Choose_file refuses protected system or credential paths",
+                    )?;
+                    if matches!(mode, FileChoiceMode::Save) {
+                        let path = std::path::Path::new(path);
+                        require(!path.is_dir(), "Save dialog path must name a file")?;
+                    }
+                }
+                Ok(())
+            }
             Action::Circle { center, radius_px } => circle(*center, *radius_px),
             Action::Box { bounds } => rectangle(*bounds),
             Action::Arrow { from, to } => arrow(*from, *to),
@@ -181,7 +268,7 @@ impl ControlValidation {
         let len = workflow.steps.len();
         require(
             (1..=MAX_WORKFLOW_STEPS).contains(&len),
-            "Expected 1 to 12 workflow steps",
+            &format!("Expected 1 to {MAX_WORKFLOW_STEPS} workflow steps"),
         )?;
         let mut previous = 0;
         require(
@@ -191,7 +278,9 @@ impl ControlValidation {
                     previous = ordinal;
                     valid
                 }),
-            "Expected up to three increasing intermediate checkpoint ordinals",
+            &format!(
+                "Expected up to {MAX_WORKFLOW_CHECKPOINTS} increasing intermediate checkpoint ordinals"
+            ),
         )?;
 
         let mut wait = 0;
@@ -199,30 +288,67 @@ impl ControlValidation {
         let mut actuating = false;
         for step in &workflow.steps {
             match step {
-                WorkflowStep::Wait { ms } => {
-                    require(*ms <= MAX_WORKFLOW_WAIT_MS, "Workflow wait exceeds 1000 ms")?;
+                WorkflowStep::Wait { ms, until } => {
+                    if let Some(predicate) = until {
+                        require(*ms > 0, "Wait until needs a positive timeout")?;
+                        validate_predicate(predicate)?;
+                    }
+                    require(
+                        *ms <= MAX_WORKFLOW_WAIT_MS,
+                        &format!("Workflow wait exceeds {MAX_WORKFLOW_WAIT_MS} ms"),
+                    )?;
                     wait += ms;
                     require(
                         wait <= MAX_WORKFLOW_TOTAL_WAIT_MS,
-                        "Workflow waits exceed 2000 ms",
+                        &format!("Workflow waits exceed {MAX_WORKFLOW_TOTAL_WAIT_MS} ms"),
                     )?;
                     continue;
                 }
-                WorkflowStep::TypeText { text: value } => {
+                WorkflowStep::TypeText {
+                    text: value,
+                    target,
+                    mode,
+                    ..
+                } => {
                     text += value.chars().count();
                     require(
                         text <= MAX_WORKFLOW_TEXT_SCALARS,
-                        "Workflow text exceeds 256 characters",
+                        &format!("Workflow text exceeds {MAX_WORKFLOW_TEXT_SCALARS} characters"),
                     )?;
+                    if target.is_some() && matches!(mode, TextMode::Clear) {
+                        wait += 150;
+                        require(
+                            wait <= MAX_WORKFLOW_TOTAL_WAIT_MS,
+                            &format!("Workflow waits exceed {MAX_WORKFLOW_TOTAL_WAIT_MS} ms"),
+                        )?;
+                    }
                 }
                 WorkflowStep::PressKey { chord } => require(
                     chord.len() <= MAX_WORKFLOW_CHORD_KEYS,
                     "Workflow chord exceeds 8 keys",
                 )?,
-                WorkflowStep::Click { count, .. } => require(
-                    *count <= MAX_WORKFLOW_CLICK_COUNT,
-                    "Workflow click count exceeds 3",
-                )?,
+                WorkflowStep::Click { count, option, .. } => {
+                    require(
+                        *count <= MAX_WORKFLOW_CLICK_COUNT,
+                        "Workflow click count exceeds 3",
+                    )?;
+                    if let Some(option) = option {
+                        nonblank(option)?;
+                        // Validate the option, click, settle and commit the choice.
+                        text += option.chars().count();
+                        require(
+                            text <= MAX_WORKFLOW_TEXT_SCALARS,
+                            &format!(
+                                "Workflow text exceeds {MAX_WORKFLOW_TEXT_SCALARS} characters"
+                            ),
+                        )?;
+                        wait += 600;
+                        require(
+                            wait <= MAX_WORKFLOW_TOTAL_WAIT_MS,
+                            &format!("Workflow waits exceed {MAX_WORKFLOW_TOTAL_WAIT_MS} ms"),
+                        )?;
+                    }
+                }
                 _ => {}
             }
             Self::action(&step.clone().into())?;
@@ -236,11 +362,81 @@ impl ControlValidation {
             (1..=ActionBlock::MAX_STEPS).contains(&block.steps().len()),
             "Expected 1 to 3 steps",
         )?;
-        block
-            .steps()
-            .iter()
-            .try_for_each(|step| Self::action(&step.clone().into()))
+        block.steps().iter().try_for_each(|step| {
+            require(
+                !matches!(step, ActionBlockStep::Drag { .. }),
+                "Drag is only available in guarded workflows",
+            )?;
+            require(
+                !matches!(step, ActionBlockStep::Wait { until: Some(_), .. }),
+                "Wait until is only available in guarded workflows",
+            )?;
+            Self::action(&step.clone().into())
+        })
     }
+}
+
+fn validate_predicate(predicate: &Predicate) -> Result<(), ControlError> {
+    check_target("until.target", &predicate.target)?;
+    match predicate.condition {
+        PredicateCondition::Value => {
+            let value = predicate.value.as_deref().ok_or_else(|| {
+                ControlError::InvalidRequest("Predicate value is required".into())
+            })?;
+            nonblank(value)?;
+            require(
+                value.chars().count() <= MAX_WORKFLOW_TEXT_SCALARS,
+                "Predicate value exceeds the text limit",
+            )
+        }
+        _ => require(
+            predicate.value.is_none(),
+            "Predicate value is only valid with the value condition",
+        ),
+    }
+}
+
+fn protected_path(path: &str) -> bool {
+    let normalized = path.trim().replace('\\', "/");
+    if normalized.split('/').any(|part| part == "..") {
+        return true;
+    }
+    let lower = normalized.to_ascii_lowercase();
+    let protected_roots = [
+        "/system",
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/etc",
+        "/private/etc",
+        "/library",
+    ];
+    let posix = protected_roots
+        .iter()
+        .any(|root| lower == *root || lower.starts_with(&format!("{root}/")));
+    let windows_roots = [
+        "/windows",
+        "/program files",
+        "/program files (x86)",
+        "/programdata",
+        "/system32",
+    ];
+    let windows = lower.len() >= 3
+        && lower.as_bytes()[0].is_ascii_alphabetic()
+        && lower.as_bytes()[1] == b':'
+        && lower.as_bytes()[2] == b'/'
+        && windows_roots.iter().any(|root| {
+            let rest = &lower[2..];
+            rest == *root || rest.starts_with(&format!("{root}/"))
+        });
+    posix
+        || windows
+        || lower.contains("/.ssh/")
+        || lower.ends_with("/.ssh")
+        || lower.contains("/library/keychains")
+        || lower.contains("/.gnupg")
+        || lower.contains("/microsoft/credentials")
+        || lower.contains("/microsoft/vault")
 }
 
 fn require(valid: bool, message: &str) -> Result<(), ControlError> {
@@ -259,10 +455,49 @@ fn check_target(field: &str, target: &Target) -> Result<(), ControlError> {
     match target {
         Target::Node(_) => Ok(()),
         Target::Point(p) => point(&format!("{field}.point"), *p),
-        Target::Query(query) => require(
-            !query.trim().is_empty(),
-            &format!("{field}.query must be a nonblank string"),
-        ),
+        Target::Query(query) => {
+            require(
+                !query.trim().is_empty(),
+                &format!("{field}.query must be a nonblank string"),
+            )?;
+            if query.starts_with("node:") {
+                require(
+                    parse_label_query(query).is_some(),
+                    &format!("{field} contains an invalid semantic selector"),
+                )?;
+            }
+            if let Some(parsed) = parse_label_query(query) {
+                let bounded = |text: &str| text.chars().count() <= MAX_WORKFLOW_TEXT_SCALARS;
+                match parsed {
+                    crate::models::LabelQuery::Label(label) => {
+                        require(
+                            bounded(&label),
+                            &format!("{field} label exceeds the text limit"),
+                        )?;
+                    }
+                    crate::models::LabelQuery::Scoped { label, within } => {
+                        require(
+                            bounded(&label) && bounded(&within),
+                            &format!("{field} label exceeds the text limit"),
+                        )?;
+                    }
+                    crate::models::LabelQuery::Node(selector) => {
+                        let fields = [
+                            selector.label.as_deref(),
+                            selector.within.as_deref(),
+                            selector.role.as_deref(),
+                            selector.name.as_deref(),
+                            selector.value.as_deref(),
+                        ];
+                        require(
+                            fields.into_iter().flatten().all(bounded),
+                            &format!("{field} selector field exceeds the text limit"),
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        }
     }
 }
 

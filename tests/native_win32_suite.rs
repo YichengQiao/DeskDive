@@ -597,6 +597,7 @@ async fn cropped_mixed_dpi_actions_land_on_the_observed_monitor_after_sendinput_
                     point: end,
                     button,
                     count: 1,
+                    modifiers: Vec::new(),
                 },
                 vec![last, last],
             ),

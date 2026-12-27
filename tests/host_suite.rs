@@ -142,9 +142,15 @@ fn block() -> Update {
         ActionBlock::new(vec![
             ActionBlockStep::TypeText {
                 text: "first".into(),
+                target: None,
+                mode: Default::default(),
+                mechanism: Default::default(),
             },
             ActionBlockStep::TypeText {
                 text: "second".into(),
+                target: None,
+                mode: Default::default(),
+                mechanism: Default::default(),
             },
         ])
         .unwrap(),
@@ -2438,12 +2444,15 @@ async fn correlated_block_keeps_review_progress_until_confirmation_or_pause() {
                     coordinates: CoordinateSpace::SourceNormalized,
                     action: ExternalAction::Update(Update::Block(
                         ActionBlock::new(vec![
-                            ActionBlockStep::Wait { ms: 1 },
+                            ActionBlockStep::Wait { ms: 1, until: None },
                             ActionBlockStep::PressKey {
                                 chord: vec!["Enter".into()],
                             },
                             ActionBlockStep::TypeText {
                                 text: "tail".into(),
+                                target: None,
+                                mode: Default::default(),
+                                mechanism: Default::default(),
                             },
                         ])
                         .unwrap(),
@@ -2588,6 +2597,9 @@ async fn paused_workflow_retains_the_aborted_receipt_unless_protected() {
                         },
                         ActionBlockStep::TypeText {
                             text: "slow".into(),
+                            target: None,
+                            mode: Default::default(),
+                            mechanism: Default::default(),
                         },
                     ],
                     checkpoints: vec![1],
@@ -2672,7 +2684,7 @@ async fn default_workflow_on_both_hosts_obeys_modes_and_does_not_enable_legacy_b
             let client = caps.client_scope;
             let (_, view) = observe_view(external, client).await;
             let steps = vec![
-                ActionBlockStep::Wait { ms: 0 },
+                ActionBlockStep::Wait { ms: 0, until: None },
                 ActionBlockStep::PressKey {
                     chord: vec!["a".into()],
                 },

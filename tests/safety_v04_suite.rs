@@ -458,6 +458,9 @@ async fn step_confirm_invalidates_ready_admission_before_a_pin_can_act() {
                     target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
                     button: MouseButton::Left,
                     count: 1,
+                    modifiers: Vec::new(),
+                    transition: false,
+                    option: None,
                 }),
             )
             .await
@@ -506,6 +509,9 @@ async fn blocked_native_hit_test_yields_to_takeover() {
                     target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
                     button: MouseButton::Left,
                     count: 1,
+                    modifiers: Vec::new(),
+                    transition: false,
+                    option: None,
                 }),
             )
             .await
@@ -626,6 +632,9 @@ async fn correlated_block_preserves_only_progress_and_refusal_after_a_landed_ste
             },
             ActionBlockStep::TypeText {
                 text: "private-block-canary".into(),
+                target: None,
+                mode: Default::default(),
+                mechanism: Default::default(),
             },
         ])
         .unwrap();
@@ -685,6 +694,9 @@ async fn correlated_block_aborts_before_protected_review_consumes_the_request() 
     let block = ActionBlock::new(vec![
         ActionBlockStep::TypeText {
             text: "private-block-canary".into(),
+            target: None,
+            mode: Default::default(),
+            mechanism: Default::default(),
         },
         ActionBlockStep::PressKey {
             chord: vec!["Tab".into()],
@@ -1615,6 +1627,7 @@ async fn popup_detected_at_the_dispatch_preflight_never_reaches_the_actuator() {
     let point = NormPoint { x: 0.5, y: 0.5 };
     assert!(matches!(submit(&control, Update::Ready(Action::Click {
         target: Target::Point(point), button: MouseButton::Left, count: 1,
+        modifiers: Vec::new(), transition: false, option: None,
     })).await, ResultMsg::Failed(reason) if reason == "stale_target"));
     assert_eq!(
         *io.probes.lock().unwrap(),
@@ -1870,6 +1883,9 @@ async fn raw_backspace_is_a_named_key_and_multilingual_floors_survive_disabled_d
                 target: Target::Query(label.into()),
                 button: MouseButton::Left,
                 count: 1,
+                modifiers: Vec::new(),
+                transition: false,
+                option: None,
             }),
         )
         .await;
@@ -1938,6 +1954,9 @@ async fn mandatory_classes_survive_allow_and_coordinate_clicks_can_escalate() {
             target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
             button: MouseButton::Left,
             count: 1,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         }),
     )
     .await;
@@ -2210,7 +2229,7 @@ async fn invalid_steps_and_zero_timeout_are_rejected_before_desktop_work() {
             Err(ControlError::InvalidRequest(_))
         ));
     }
-    assert!(ActionBlock::new(vec![ActionBlockStep::Wait { ms: 1 }; 4]).is_err());
+    assert!(ActionBlock::new(vec![ActionBlockStep::Wait { ms: 1, until: None }; 4]).is_err());
     assert!(ControlValidation::model_timeout_secs(Some(0)).is_err());
     let invalid = ControlConfig {
         model_timeout: Duration::ZERO,
@@ -2481,6 +2500,9 @@ async fn display_gap_blocks_review_before_confirm_and_after_layout_change() {
         target: Target::Point(NormPoint { x: 0.75, y: 0.75 }),
         button: MouseButton::Left,
         count: 1,
+        modifiers: Vec::new(),
+        transition: false,
+        option: None,
     });
     let result = control
         .submit(envelope(&control.status().await.unwrap()), click.clone())
@@ -2534,6 +2556,9 @@ async fn display_bounds_change_remaps_or_blocks_reviewed_points() {
             target: Target::Point(NormPoint { x, y: 0.5 }),
             button: MouseButton::Left,
             count: 1,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         })
     };
 
@@ -2781,6 +2806,9 @@ async fn selected_monitor_survives_risk_capture_preview_and_confirmation() {
             target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
             button: MouseButton::Left,
             count: 1,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         }),
     )
     .await;

@@ -1072,6 +1072,9 @@ async fn priced_turns_persist_individual_costs_and_replayable_click_history() {
                 target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
                 button: MouseButton::Left,
                 count: 1,
+                modifiers: Vec::new(),
+                transition: false,
+                option: None,
             }),
         })
         .unwrap();

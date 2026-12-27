@@ -995,6 +995,9 @@ async fn gate_10_semantic_selectors_and_stale_node(path: Path) {
             target: node.unwrap(),
             button: MouseButton::Left,
             count: 1,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         }))
         .await;
     assert_eq!(

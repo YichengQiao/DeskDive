@@ -207,6 +207,9 @@ impl HoldSpec {
                 target: Target::Point(*anchor),
                 button: *button,
                 count: 1,
+                modifiers: Vec::new(),
+                transition: false,
+                option: None,
             },
             HeldGroup::Keys { .. } => Action::Key {
                 chord: self

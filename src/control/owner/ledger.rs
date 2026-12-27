@@ -423,18 +423,27 @@ impl Owner {
             }
             _ => None,
         };
+        // A verified action returns a post-action observation captured after
+        // dispatch. When input cleanup is complete that frame is itself the
+        // fresh baseline, so an uncertain verdict does not force another
+        // observe before the next action.
+        let verified_fresh = matches!(result, Ok(ResultMsg::Verified(Evidence { .. })))
+            && evidence.dispatched_against.is_some()
+            && evidence.observed_after != evidence.dispatched_against;
         let refreshed = self.held.clear()
             && self.holding.is_none()
             && self.desktop.binding() == self.binding
-            && completed.is_some_and(|at| {
-                self.client_observation
-                    .as_ref()
-                    .or(self.last.as_ref())
-                    .is_some_and(|frame| {
-                        frame.captured_at >= at
-                            && self.reference(frame.observation_id) != evidence.dispatched_against
-                    })
-            });
+            && (verified_fresh
+                || completed.is_some_and(|at| {
+                    self.client_observation
+                        .as_ref()
+                        .or(self.last.as_ref())
+                        .is_some_and(|frame| {
+                            frame.captured_at >= at
+                                && self.reference(frame.observation_id)
+                                    != evidence.dispatched_against
+                        })
+                }));
         let needs_observation = pending.needs_observation() && !refreshed;
         if needs_observation {
             self.reconcile_after = Some(completed.unwrap_or_else(Instant::now));

@@ -52,6 +52,24 @@ fn checked_entry() -> Result<(TextEntryEvidence, WindowIdentity), ProtectedEntry
 
 // Existing admission, per-character and per-key probes bypass the coordinator.
 // Give them the same bounded execution and never convert a failure into NoValue.
+pub(in crate::desktop) async fn set_focused_value(value: String) -> Result<(), DesktopError> {
+    if !accessibility::trusted() {
+        return Err(DesktopError::Unavailable(
+            "AX permission unavailable".into(),
+        ));
+    }
+    native(&ACTION, HelperKind::SemanticEntry, move || {
+        accessibility::set_focused_value(&value).map_err(|reason| {
+            if reason == ProtectedEntryReason::SecureField {
+                DesktopError::Preflight(crate::control::RefusalCode::ProtectedEntry)
+            } else {
+                DesktopError::Unavailable("Accessibility set-value failed".into())
+            }
+        })
+    })
+    .await
+}
+
 pub(in crate::desktop) async fn text_entry(
     apps: &[String],
 ) -> (TextEntryEvidence, Option<WindowIdentity>) {
@@ -678,6 +696,18 @@ mod press {
 
 pub(in crate::desktop) trait Element: Sized {
     fn string(&self, name: &CStr) -> Result<Option<String>, ProtectedEntryReason>;
+    /// Secondary accessible-name sources for controls whose AXTitle is empty:
+    /// visible descriptions, the value of an associated label element, and
+    /// static text content. Never called for protected nodes.
+    fn fallback_name(&self, _role: &str) -> Option<String> {
+        None
+    }
+    fn boolean_attribute(&self, _name: &CStr) -> Option<bool> {
+        None
+    }
+    fn value_attribute(&self) -> Option<String> {
+        None
+    }
     fn bounds(&self, can_continue: impl FnOnce() -> bool) -> Option<Rect>;
     fn children(
         &self,
@@ -712,14 +742,15 @@ fn traverse(mut tree: SnapshotBuilder, root: impl Element) -> SemanticSnapshot {
                 continue;
             }
         };
-        // Protection precedes even requesting a title. AXValue is never a
-        // name fallback, including for apparently ordinary text controls.
-        let name = if state == EntryState::Clear
+        // Protection precedes even requesting a title. Editable values are
+        // never a name fallback; static text and associated label elements
+        // carry visible wording for exact label targeting.
+        let mut name = if state == EntryState::Clear
             && role.len() < tree.limits.string_bytes
             && tree.can_continue()
         {
             match element.string(c"AXTitle") {
-                Ok(name) => name,
+                Ok(name) => name.filter(|name| !name.trim().is_empty()),
                 Err(Unsupported) => None,
                 Err(_) => {
                     tree.snapshot.truncated = true;
@@ -729,10 +760,32 @@ fn traverse(mut tree: SnapshotBuilder, root: impl Element) -> SemanticSnapshot {
         } else {
             None
         };
+        if state == EntryState::Clear && name.is_none() && tree.can_continue() {
+            name = element
+                .fallback_name(&role)
+                .filter(|name| !name.trim().is_empty());
+        }
         if !tree.can_continue() {
             break;
         }
         let id = tree.snapshot.nodes.len() as u32;
+        let clear = state == EntryState::Clear;
+        let value = if clear {
+            element.value_attribute()
+        } else {
+            None
+        };
+        let checked = if clear {
+            element.boolean_attribute(c"AXValue").or_else(|| {
+                value.as_deref().and_then(|text| match text.trim() {
+                    "1" | "true" | "on" => Some(true),
+                    "0" | "false" | "off" => Some(false),
+                    _ => None,
+                })
+            })
+        } else {
+            None
+        };
         let node = SemanticNode {
             id,
             parent,
@@ -740,6 +793,21 @@ fn traverse(mut tree: SnapshotBuilder, root: impl Element) -> SemanticSnapshot {
             protected: state == EntryState::Protected,
             name,
             bounds: element.bounds(|| tree.can_continue()),
+            value,
+            enabled: clear
+                .then(|| element.boolean_attribute(c"AXEnabled"))
+                .flatten(),
+            checked,
+            selected: clear
+                .then(|| element.boolean_attribute(c"AXSelected"))
+                .flatten(),
+            expanded: clear
+                .then(|| element.boolean_attribute(c"AXExpanded"))
+                .flatten(),
+            focused: clear
+                .then(|| element.boolean_attribute(c"AXFocused"))
+                .flatten(),
+            ..Default::default()
         };
         if !tree.push(node, state) {
             continue;

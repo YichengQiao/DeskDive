@@ -22,6 +22,7 @@ mod motion;
 mod native;
 mod owner;
 pub mod policy;
+mod query;
 pub mod validation;
 mod work;
 
@@ -516,6 +517,29 @@ impl std::fmt::Debug for Update {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogAction {
+    Accept,
+    Dismiss,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChoiceMode {
+    #[default]
+    Open,
+    Save,
+}
+
+fn default_click_button() -> MouseButton {
+    MouseButton::Left
+}
+
+fn default_click_count() -> u8 {
+    1
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
@@ -524,8 +548,16 @@ pub enum Action {
     },
     Click {
         target: Target,
+        #[serde(default = "default_click_button")]
         button: MouseButton,
+        #[serde(default = "default_click_count")]
         count: u8,
+        #[serde(default)]
+        modifiers: Vec<crate::models::ClickModifier>,
+        #[serde(default)]
+        transition: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        option: Option<String>,
     },
     Drag {
         from: Target,
@@ -539,8 +571,30 @@ pub enum Action {
         chord: Vec<String>,
     },
     Text(String),
+    TypeText {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<Target>,
+        #[serde(default)]
+        mode: crate::models::TextMode,
+        #[serde(default)]
+        mechanism: crate::models::TextMechanism,
+    },
     Inspect {
         target: Option<Target>,
+    },
+    HandleDialog {
+        action: DialogAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    ChooseFile {
+        #[serde(default)]
+        mode: FileChoiceMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paths: Vec<String>,
     },
     Wait(Duration),
     Stop,
@@ -570,8 +624,11 @@ impl std::fmt::Debug for Action {
             Self::Drag { .. } => "Action::Drag",
             Self::Scroll { .. } => "Action::Scroll",
             Self::Key { .. } => "Action::Key",
-            Self::Text { .. } => "Action::Text",
+            Self::Text(_) => "Action::Text",
+            Self::TypeText { .. } => "Action::TypeText",
             Self::Inspect { .. } => "Action::Inspect",
+            Self::HandleDialog { .. } => "Action::HandleDialog",
+            Self::ChooseFile { .. } => "Action::ChooseFile",
             Self::Wait { .. } => "Action::Wait",
             Self::Stop { .. } => "Action::Stop",
             Self::Circle { .. } => "Action::Circle",
@@ -611,6 +668,9 @@ pub enum ResolvedStep {
         target: ResolvedTarget,
         button: MouseButton,
         count: u8,
+        modifiers: Vec<crate::models::ClickModifier>,
+        transition: bool,
+        option: Option<String>,
     },
     Drag {
         from: ResolvedTarget,
@@ -624,6 +684,23 @@ pub enum ResolvedStep {
         chord: Vec<String>,
     },
     Text(String),
+    TypeText {
+        target: Option<ResolvedTarget>,
+        text: String,
+        mode: crate::models::TextMode,
+        mechanism: crate::models::TextMechanism,
+    },
+    Inspect {
+        target: ResolvedTarget,
+    },
+    HandleDialog {
+        action: DialogAction,
+        text: Option<String>,
+    },
+    ChooseFile {
+        mode: FileChoiceMode,
+        paths: Vec<String>,
+    },
     Wait(Duration),
     LaunchApp(String),
     OpenUrl(String),
@@ -639,7 +716,11 @@ impl std::fmt::Debug for ResolvedStep {
             Self::Drag { .. } => "ResolvedStep::Drag",
             Self::Scroll { .. } => "ResolvedStep::Scroll",
             Self::Key { .. } => "ResolvedStep::Key",
-            Self::Text { .. } => "ResolvedStep::Text",
+            Self::Text(_) => "ResolvedStep::Text",
+            Self::TypeText { .. } => "ResolvedStep::TypeText",
+            Self::Inspect { .. } => "ResolvedStep::Inspect",
+            Self::HandleDialog { .. } => "ResolvedStep::HandleDialog",
+            Self::ChooseFile { .. } => "ResolvedStep::ChooseFile",
             Self::Wait { .. } => "ResolvedStep::Wait",
             Self::LaunchApp { .. } => "ResolvedStep::LaunchApp",
             Self::OpenUrl { .. } => "ResolvedStep::OpenUrl",
@@ -654,6 +735,11 @@ impl ResolvedAction {
             ResolvedStep::Move(target)
             | ResolvedStep::Click { target, .. }
             | ResolvedStep::Scroll { target, .. } => Some(ConfirmPreview::target(target)),
+            ResolvedStep::TypeText {
+                target: Some(target),
+                ..
+            }
+            | ResolvedStep::Inspect { target } => Some(ConfirmPreview::target(target)),
             ResolvedStep::Drag { from, to } => Some(ConfirmPreview::drag(from.point, to.point)),
             _ => None,
         }
@@ -701,6 +787,10 @@ pub enum ResultMsg {
         timings: Timings,
     },
     Verified(Evidence),
+    Inspected {
+        observation_id: u64,
+        inspection: Box<crate::desktop::semantic::NodeInspection>,
+    },
     Failed(Reason),
     Nack {
         reason: Reason,
@@ -743,6 +833,12 @@ impl ResultMsg {
             Self::Verified(evidence) => json!({
                 "status":"verified", "observation_id":evidence.observation_id,
                 "verdict":evidence.verdict, "elapsed_ms":evidence.elapsed.as_millis()
+            }),
+            Self::Inspected {
+                observation_id,
+                inspection,
+            } => json!({
+                "status":"inspected", "observation_id":observation_id, "inspection":inspection
             }),
             Self::Failed(reason) if reason == crate::ui_copy::ERR_REVIEW_UNAVAILABLE => json!({
                 "status":"failed", "reason":reason, "code":"confirmation_unavailable",

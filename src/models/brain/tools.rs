@@ -790,6 +790,9 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
                 None | Some(Value::Null) => 1,
                 Some(n) => integer(n, "count must be an integer in [1,255]")?,
             },
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         },
         "drag" => Action::Drag {
             from: target(&args["from"], "from")?,
@@ -1034,6 +1037,7 @@ mod tests {
                         target: Target::Query(q),
                         button: MouseButton::Left,
                         count: 1,
+                        ..
                     } if q == "COUNT"
                 ));
             }

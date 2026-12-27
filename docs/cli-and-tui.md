@@ -144,7 +144,7 @@ DeskDive keeps the 6-tool MCP surface while enforcing `ExternalHost` registratio
 | Tool | Purpose |
 | --- | --- |
 | `desktop_observe` | Capture a clean HUD-excluded observation (`monitor_id`, `roi`, `max_size`, or semantic-only `include_image = false` where supported; image selectors are rejected when `include_image = false`). |
-| `desktop_act` | Submit one `action`, `update` or [guarded workflow](./host-protocol.md#guarded-desktop-workflows). `client_managed` is limited to point moves, clicks and scrolls. `return_observation` also supports drags, text, keys and actuating sequences on capable hosts. |
+| `desktop_act` | Submit one `action`, `update` or [guarded workflow](./host-protocol.md#guarded-desktop-workflows). `client_managed` is limited to point moves, clicks and scrolls. `return_observation` defaults to true for observable actions and also supports drags, targeted `type_text`, `click.modifiers`/`transition`/`option`, text, keys, standalone `inspect`/`handle_dialog`/`choose_file`, and actuating sequences on capable hosts. |
 | `overlay_annotate` | Draw click-through Guide-mode highlights (`circle`, `box`, `arrow`, `label`, `normalized_rect`) that retain source bounds across repaints and monitor switches, support hover-to-clear when configured, and clear with an empty list. |
 | `session_status` | Read the current state (such as `running`, `paused` or `reviewing`), review policy when available, capabilities, Hold state and revision counters. |
 | `session_resume` | Read-only check that local control has resumed. It cannot clear a pause, stop, edit or pending review. |

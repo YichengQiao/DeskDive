@@ -12,18 +12,20 @@ use crate::{desktop::MouseButton, models::Target, overlay::PreviewGeometry};
 #[serde(try_from = "Vec<ActionBlockStep>")]
 pub struct ActionBlock(Vec<ActionBlockStep>);
 
-pub const MAX_WORKFLOW_STEPS: usize = 12;
-pub const MAX_WORKFLOW_IMAGES: usize = 4;
+pub const MAX_WORKFLOW_STEPS: usize = 32;
+pub const MAX_WORKFLOW_IMAGES: usize = 8;
 pub const MAX_WORKFLOW_CHECKPOINTS: usize = MAX_WORKFLOW_IMAGES - 1;
 pub const MAX_WORKFLOW_JPEG_BYTES: usize = 786_432;
 pub const WORKFLOW_ENCODE_TIMEOUT: Duration = Duration::from_millis(100);
 pub const MAX_WORKFLOW_BYTES: usize = 16_384;
 pub const MAX_WORKFLOW_WAIT_MS: u64 = 1_000;
-pub const MAX_WORKFLOW_TOTAL_WAIT_MS: u64 = 2_000;
-pub const MAX_WORKFLOW_TEXT_SCALARS: usize = 256;
+pub const MAX_WORKFLOW_TOTAL_WAIT_MS: u64 = 8_000;
+pub const MAX_WORKFLOW_TEXT_SCALARS: usize = 1024;
 pub const MAX_WORKFLOW_CHORD_KEYS: usize = 8;
 pub const MAX_WORKFLOW_CLICK_COUNT: u8 = 3;
-pub const WORKFLOW_DEADLINE_SECS: u64 = 12;
+pub const WORKFLOW_DEADLINE_SECS: u64 = 30;
+/// Minimum continuous period a `stable` target must keep the same state.
+pub const WORKFLOW_STABLE_QUIET_MS: u64 = 150;
 
 pub type WorkflowStep = ActionBlockStep;
 
@@ -81,9 +83,25 @@ pub enum ActionBlockStep {
         button: MouseButton,
         #[serde(default = "default_click_count")]
         count: u8,
+        #[serde(default)]
+        modifiers: Vec<crate::models::ClickModifier>,
+        #[serde(default)]
+        transition: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        option: Option<String>,
+    },
+    Drag {
+        from: Target,
+        to: Target,
     },
     TypeText {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<Target>,
+        #[serde(default)]
+        mode: crate::models::TextMode,
+        #[serde(default)]
+        mechanism: crate::models::TextMechanism,
     },
     PressKey {
         chord: Vec<String>,
@@ -94,7 +112,28 @@ pub enum ActionBlockStep {
     },
     Wait {
         ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<crate::models::Predicate>,
     },
+}
+
+impl ActionBlockStep {
+    fn wait_predicate(&self) -> Option<&crate::models::Predicate> {
+        match self {
+            Self::Wait { until, .. } => until.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn is_transition(&self) -> bool {
+        matches!(
+            self,
+            Self::Click {
+                transition: true,
+                ..
+            }
+        )
+    }
 }
 
 impl From<ActionBlockStep> for Action {
@@ -105,15 +144,32 @@ impl From<ActionBlockStep> for Action {
                 target,
                 button,
                 count,
+                modifiers,
+                transition,
+                option,
             } => Self::Click {
                 target,
                 button,
                 count,
+                modifiers,
+                transition,
+                option,
             },
-            ActionBlockStep::TypeText { text } => Self::Text(text),
+            ActionBlockStep::Drag { from, to } => Self::Drag { from, to },
+            ActionBlockStep::TypeText {
+                text,
+                target,
+                mode,
+                mechanism,
+            } => Self::TypeText {
+                text,
+                target,
+                mode,
+                mechanism,
+            },
             ActionBlockStep::PressKey { chord } => Self::Key { chord },
             ActionBlockStep::Scroll { target, delta } => Self::Scroll { target, delta },
-            ActionBlockStep::Wait { ms } => Self::Wait(Duration::from_millis(ms)),
+            ActionBlockStep::Wait { ms, .. } => Self::Wait(Duration::from_millis(ms)),
         }
     }
 }
@@ -144,9 +200,11 @@ pub(super) struct WorkflowScope {
     pub layout: u64,
     pub window: crate::desktop::WindowIdentity,
     pub outer: crate::desktop::Rect,
+    pub visible: crate::desktop::Rect,
     pub bounds: crate::desktop::Rect,
     pub monitors: Vec<crate::desktop::MonitorInfo>,
     pub excluded_apps: Vec<String>,
+    pub readiness: Option<Arc<super::work::SemanticBinding>>,
 }
 
 impl WorkflowScope {
@@ -176,6 +234,8 @@ pub(super) struct BlockRun {
     checkpoints: Vec<u8>,
     ordinal: u8,
     remaining: std::vec::IntoIter<ActionBlockStep>,
+    wait_predicate: Option<crate::models::Predicate>,
+    transition: bool,
     observation_id: Option<u64>,
     total: usize,
     completed: usize,
@@ -200,10 +260,11 @@ impl BlockRun {
         scope: WorkflowScope,
         dry_run: bool,
     ) -> (Self, super::Update) {
+        let checkpoints = workflow.checkpoints;
         let (mut run, first) =
             Self::from_steps(workflow.steps, Some(observation_id), proposal_id, dry_run);
         run.workflow = Some(Arc::new(scope));
-        run.checkpoints = workflow.checkpoints;
+        run.checkpoints = checkpoints;
         (run, first)
     }
 
@@ -216,6 +277,8 @@ impl BlockRun {
         let mut remaining = steps.into_iter();
         let total = remaining.len();
         let first = remaining.next().expect("validated nonempty block");
+        let wait_predicate = first.wait_predicate().cloned();
+        let transition = first.is_transition();
         (
             Self {
                 proposal_id,
@@ -224,6 +287,8 @@ impl BlockRun {
                 checkpoints: Vec::new(),
                 ordinal: 0,
                 remaining,
+                wait_predicate,
+                transition,
                 observation_id,
                 total,
                 completed: 0,
@@ -264,7 +329,17 @@ impl BlockRun {
     pub fn next(&mut self) -> Option<super::Update> {
         let step = self.remaining.next()?;
         self.ordinal += 1;
+        self.wait_predicate = step.wait_predicate().cloned();
+        self.transition = step.is_transition();
         Some(super::Update::Ready(step.into()))
+    }
+
+    pub fn wait_predicate(&self) -> Option<&crate::models::Predicate> {
+        self.wait_predicate.as_ref()
+    }
+
+    pub fn transition(&self) -> bool {
+        self.transition
     }
 
     pub fn preview(
@@ -326,11 +401,19 @@ impl BlockRun {
                     planned_steps: self.total,
                 }));
             }
-            Ok(ResultMsg::Executed { .. }) => self.completed += 1,
+            Ok(ResultMsg::Executed { .. } | ResultMsg::Inspected { .. }) => self.completed += 1,
             Ok(ResultMsg::Verified(evidence)) => {
                 self.completed += 1;
                 match evidence.verdict {
                     crate::models::Verdict::Confirmed { .. } => {}
+                    // Nothing remains to protect when the final step's visual
+                    // confirmation is only inconclusive: the whole sequence
+                    // was dispatched. Contradictions and paused sessions still
+                    // stop the run.
+                    crate::models::Verdict::Uncertain { .. }
+                        if self.workflow.is_some()
+                            && self.completed == self.total
+                            && !super::blocked(state) => {}
                     crate::models::Verdict::Contradicted { reason }
                     | crate::models::Verdict::Uncertain { reason } => {
                         return ControlFlow::Break(self.abort(state, reason));
@@ -363,5 +446,140 @@ impl BlockRun {
                 ControlFlow::Break(self.abort(state, "Remaining steps cancelled for review".into()))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::Evidence;
+    use crate::models::Verdict;
+
+    fn uncertain(reason: &str) -> ResultMsg {
+        ResultMsg::Verified(Evidence {
+            observation_id: 1,
+            verdict: Verdict::Uncertain {
+                reason: reason.into(),
+            },
+            elapsed: Duration::ZERO,
+        })
+    }
+
+    #[test]
+    fn transition_steps_remain_clicks_with_the_declared_verification_hint() {
+        let block = ActionBlock::new(vec![
+            ActionBlockStep::Click {
+                target: Target::Query("label: Save report".into()),
+                button: MouseButton::Left,
+                count: 1,
+                modifiers: Vec::new(),
+                transition: true,
+                option: None,
+            },
+            ActionBlockStep::Click {
+                target: Target::Query("label: Report".into()),
+                button: MouseButton::Left,
+                count: 1,
+                modifiers: Vec::new(),
+                transition: false,
+                option: None,
+            },
+        ])
+        .unwrap();
+        let (mut run, _) = BlockRun::start(block, None, 1, false);
+        assert!(run.transition());
+        assert!(matches!(
+            run.next(),
+            Some(super::super::Update::Ready(Action::Click { .. }))
+        ));
+        assert!(!run.transition());
+    }
+
+    fn workflow_scope() -> WorkflowScope {
+        let rect = crate::desktop::Rect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        WorkflowScope {
+            deadline: Instant::now() + Duration::from_secs(30),
+            binding: crate::surface::SurfaceBindingRef {
+                surface_id: 1,
+                binding_generation: 1,
+            },
+            topology: 1,
+            layout: 1,
+            window: crate::desktop::WindowIdentity {
+                id: "1".into(),
+                app: None,
+                process_id: None,
+                lifetime: None,
+            },
+            outer: rect,
+            visible: rect,
+            bounds: rect,
+            monitors: Vec::new(),
+            excluded_apps: Vec::new(),
+            readiness: None,
+        }
+    }
+
+    #[test]
+    fn terminal_inconclusive_verification_completes_only_a_guarded_workflow() {
+        let block = ActionBlock::new(vec![ActionBlockStep::Wait { ms: 1, until: None }]).unwrap();
+        let (mut run, _) = BlockRun::start(block, None, 1, false);
+        let flow = run.advance(
+            Ok(uncertain("Screen changed outside")),
+            SessionState::Running,
+        );
+        assert!(matches!(
+            flow,
+            ControlFlow::Break(ResultMsg::Block(BlockOutcome::Aborted { .. }))
+        ));
+
+        let block = ActionBlock::new(vec![ActionBlockStep::Wait { ms: 1, until: None }]).unwrap();
+        let (mut run, _) = BlockRun::start(block, None, 1, false);
+        run.workflow = Some(Arc::new(workflow_scope()));
+        let flow = run.advance(
+            Ok(uncertain("Screen changed outside")),
+            SessionState::Running,
+        );
+        assert!(matches!(
+            flow,
+            ControlFlow::Break(ResultMsg::Block(BlockOutcome::Completed {
+                completed_steps: 1
+            }))
+        ));
+
+        let block = ActionBlock::new(vec![
+            ActionBlockStep::Wait { ms: 1, until: None },
+            ActionBlockStep::Wait { ms: 1, until: None },
+        ])
+        .unwrap();
+        let (mut run, _) = BlockRun::start(block, None, 2, false);
+        let flow = run.advance(
+            Ok(uncertain("Screen changed outside")),
+            SessionState::Running,
+        );
+        assert!(matches!(
+            flow,
+            ControlFlow::Break(ResultMsg::Block(BlockOutcome::Aborted {
+                completed_steps: 1,
+                planned_steps: 1,
+                ..
+            }))
+        ));
+
+        let block = ActionBlock::new(vec![ActionBlockStep::Wait { ms: 1, until: None }]).unwrap();
+        let (mut run, _) = BlockRun::start(block, None, 3, false);
+        let flow = run.advance(
+            Ok(uncertain("Screen changed outside")),
+            SessionState::Paused,
+        );
+        assert!(matches!(
+            flow,
+            ControlFlow::Break(ResultMsg::Block(BlockOutcome::Aborted { .. }))
+        ));
     }
 }

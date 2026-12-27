@@ -184,6 +184,7 @@ async fn click_and_scroll_in_a_virtual_desktop_gap_do_not_move_or_press() {
             point,
             button: MouseButton::Left,
             count: 1,
+            modifiers: Vec::new(),
         },
         Primitive::Scroll {
             target: point,
@@ -1093,6 +1094,7 @@ mod x11_tests {
                 point: END,
                 button: MouseButton::Left,
                 count: 2,
+                modifiers: Vec::new(),
             },
         )
         .await
@@ -1389,6 +1391,7 @@ mod x11_tests {
                 point: NormPoint::from_pixel(WORKSPACE, x, y).unwrap(),
                 button: MouseButton::Left,
                 count: 1,
+                modifiers: Vec::new(),
             },
         )
         .await

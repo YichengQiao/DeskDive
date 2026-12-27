@@ -52,6 +52,7 @@ fn click(point: NormPoint, count: u8) -> Primitive {
         point,
         count,
         button: MouseButton::Left,
+        modifiers: Vec::new(),
     }
 }
 
@@ -248,6 +249,9 @@ fn clicks(count: u8) -> Action {
         target: query(),
         button: MouseButton::Left,
         count,
+        modifiers: Vec::new(),
+        transition: false,
+        option: None,
     }
 }
 async fn submit(control: &ControlHandle, action: Action) -> Result<ResultMsg, ControlError> {
@@ -615,6 +619,9 @@ async fn sampled_click_requires_the_requested_button() {
                 target: query(),
                 button,
                 count: 1,
+                modifiers: Vec::new(),
+                transition: false,
+                option: None,
             };
             let result = submit(&owner, action).await;
             if button == sampled {
@@ -642,12 +649,6 @@ async fn forbidden_rows_reject_the_entire_batch_before_input() {
     let mut right = row(5, 0.2, false);
     right.state.right = true;
     for (action, bad) in [
-        (
-            Action::Inspect {
-                target: Some(query()),
-            },
-            wheel,
-        ),
         (Action::Move { target: query() }, row(5, 0.3, true)),
         (Action::Move { target: query() }, wheel),
         (clicks(1), right),
@@ -657,6 +658,9 @@ async fn forbidden_rows_reject_the_entire_batch_before_input() {
                 target: query(),
                 button: MouseButton::Right,
                 count: 1,
+                modifiers: Vec::new(),
+                transition: false,
+                option: None,
             },
             row(5, 0.2, true),
         ),
@@ -818,6 +822,9 @@ async fn explicit_targets_bypass_motor_and_query_fallbacks_only_locate() {
                 target: Target::Point(END),
                 button: MouseButton::Left,
                 count: 2,
+                modifiers: Vec::new(),
+                transition: false,
+                option: None,
             },
             click(END, 2),
             false,
@@ -873,11 +880,15 @@ async fn explicit_targets_bypass_motor_and_query_fallbacks_only_locate() {
                 target: query(),
                 button: MouseButton::Middle,
                 count: 1,
+                modifiers: Vec::new(),
+                transition: false,
+                option: None,
             },
             Primitive::Click {
                 point: END,
                 button: MouseButton::Middle,
                 count: 1,
+                modifiers: Vec::new(),
             },
             true,
         ),
@@ -1106,6 +1117,9 @@ async fn reviewed_continuous_action_aborts_if_refreshed_frame_drifts() {
                 target: Target::Query("Delete item".into()),
                 button: MouseButton::Left,
                 count: 1,
+                modifiers: Vec::new(),
+                transition: false,
+                option: None,
             }),
         )
         .await
@@ -1918,6 +1932,9 @@ async fn physical_escape_during_calm_dwell_through_owner_stops_before_first_pres
             target: Target::Point(END),
             button: MouseButton::Left,
             count: 2,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         },
     ));
     let mut distance = 0.;
@@ -1997,6 +2014,9 @@ async fn popup_during_discrete_glide_or_hover_prevents_the_first_button_down() {
                 target: Target::Point(END),
                 button: MouseButton::Left,
                 count: 1,
+                modifiers: Vec::new(),
+                transition: false,
+                option: None,
             },
         ));
         let mut distance = 0.;

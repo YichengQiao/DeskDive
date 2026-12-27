@@ -16,7 +16,12 @@ use tokio::time::{Duration, timeout};
 use tokio_util::sync::CancellationToken;
 
 fn text(value: &str) -> ActionBlockStep {
-    ActionBlockStep::TypeText { text: value.into() }
+    ActionBlockStep::TypeText {
+        text: value.into(),
+        target: None,
+        mode: Default::default(),
+        mechanism: Default::default(),
+    }
 }
 
 fn move_step() -> ActionBlockStep {
@@ -73,8 +78,18 @@ async fn dry_run_previews_without_actuation() {
         target: deskdive::models::Target::Point(NormPoint { x, y: 0.5 }),
         button: MouseButton::Left,
         count: 1,
+        modifiers: Vec::new(),
+        transition: false,
+        option: None,
     };
-    let steps = vec![click(0.), ActionBlockStep::Wait { ms: 60000 }, click(1.)];
+    let steps = vec![
+        click(0.),
+        ActionBlockStep::Wait {
+            ms: 60000,
+            until: None,
+        },
+        click(1.),
+    ];
     assert_eq!(
         submit(&h, steps).await,
         ResultMsg::Block(BlockOutcome::Planned { planned_steps: 3 })
@@ -106,7 +121,11 @@ async fn standard_executes_in_order() {
     assert_eq!(
         submit(
             &h,
-            vec![text("a"), ActionBlockStep::Wait { ms: 1 }, text("b")]
+            vec![
+                text("a"),
+                ActionBlockStep::Wait { ms: 1, until: None },
+                text("b")
+            ]
         )
         .await,
         ResultMsg::Block(BlockOutcome::Completed { completed_steps: 3 })
@@ -179,6 +198,9 @@ async fn popup_during_block_preserves_prior_and_partial_dispatch_receipts() {
                 target: Target::Point(NormPoint { x: 1., y: 0.5 }),
                 button: MouseButton::Left,
                 count: 2,
+                modifiers: Vec::new(),
+                transition: false,
+                option: None,
             },
             text("tail"),
         ];
@@ -409,7 +431,7 @@ async fn check_partial_text(review_policy: ReviewPolicy) {
     let outcome = submit(
         &c,
         vec![
-            ActionBlockStep::Wait { ms: 1 },
+            ActionBlockStep::Wait { ms: 1, until: None },
             text("prefix"),
             text("tail"),
         ],
@@ -841,7 +863,11 @@ async fn progress_and_reset_session_break_the_streak() {
 #[tokio::test]
 async fn step_confirm_also_holds_a_leading_wait() {
     let (io, h) = start(ExecutionMode::StepConfirm, true).await;
-    let message = submit(&h, vec![ActionBlockStep::Wait { ms: 1 }, text("tail")]).await;
+    let message = submit(
+        &h,
+        vec![ActionBlockStep::Wait { ms: 1, until: None }, text("tail")],
+    )
+    .await;
     assert!(matches!(
         message,
         ResultMsg::Block(BlockOutcome::Aborted {
@@ -1000,6 +1026,9 @@ async fn unconfirmed_step_aborts_block_after_counting_landed_click() {
             target: deskdive::models::Target::Query("Save".into()),
             button: MouseButton::Left,
             count: 1,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         };
         let outcome = submit(&h, vec![click, text("never")]).await;
         assert!(matches!(
@@ -1046,7 +1075,14 @@ async fn brain_can_cancel_block_using_starting_observation_after_step_one() {
     let start_status = h.status().await.unwrap();
     let start_env = envelope(&start_status);
     let tx = io.brains.lock().unwrap()[0].1.clone();
-    let block = ActionBlock::new(vec![text("first"), ActionBlockStep::Wait { ms: 2000 }]).unwrap();
+    let block = ActionBlock::new(vec![
+        text("first"),
+        ActionBlockStep::Wait {
+            ms: 2000,
+            until: None,
+        },
+    ])
+    .unwrap();
     tx.unbounded_send(BrainEvent::Update {
         envelope: start_env.clone(),
         update: Update::Block(block),
@@ -1429,9 +1465,13 @@ async fn waits_keep_step_ordinals_and_each_accepted_block_has_its_own_proposal()
     cfg.session_events.enabled = true;
     let c = editor_control(&io, cfg).await;
     for steps in [
-        vec![text("a"), ActionBlockStep::Wait { ms: 1 }, text("b")],
-        vec![ActionBlockStep::Wait { ms: 1 }, text("c")],
-        vec![ActionBlockStep::Wait { ms: 1 }, text("d")],
+        vec![
+            text("a"),
+            ActionBlockStep::Wait { ms: 1, until: None },
+            text("b"),
+        ],
+        vec![ActionBlockStep::Wait { ms: 1, until: None }, text("c")],
+        vec![ActionBlockStep::Wait { ms: 1, until: None }, text("d")],
     ] {
         let result = submit(&c, steps).await;
         assert!(
@@ -1455,7 +1495,10 @@ async fn waits_keep_step_ordinals_and_each_accepted_block_has_its_own_proposal()
 
 #[test]
 fn completed_wait_is_not_actuating_progress_in_a_refused_batch() {
-    let wait = ActionBlockStep::Wait { ms: 10 };
+    let wait = ActionBlockStep::Wait {
+        ms: 10,
+        until: None,
+    };
     let update = Update::Block(ActionBlock::new(vec![wait.clone(), text("a")]).unwrap());
     let read = Update::Block(ActionBlock::new(vec![wait]).unwrap());
     let aborted = ResultMsg::Block(BlockOutcome::Aborted {
@@ -1506,31 +1549,72 @@ async fn headless_confirmation_failure_reports_the_executed_prefix() {
 fn workflow_bounds_do_not_change_legacy_block_limits() {
     let valid =
         |steps, checkpoints| ControlValidation::workflow(&Workflow { steps, checkpoints }).is_ok();
-    for count in [0, 1, 12, 13] {
+    for count in [0, 1, 32, 33] {
         assert_eq!(
             valid(vec![move_step(); count], vec![]),
-            matches!(count, 1 | 12)
+            matches!(count, 1 | 32)
         );
     }
-    for checkpoints in [vec![0], vec![2, 1], vec![1, 1], vec![5], vec![1, 2, 3, 4]] {
+    for checkpoints in [vec![0], vec![2, 1], vec![1, 1], vec![5]] {
         assert!(!valid(vec![move_step(); 5], checkpoints));
     }
+    assert!(!valid(
+        vec![
+            move_step(),
+            move_step(),
+            move_step(),
+            move_step(),
+            move_step(),
+            move_step(),
+            move_step(),
+            move_step(),
+            move_step()
+        ],
+        vec![1, 2, 3, 4, 5, 6, 7, 8]
+    ));
+    assert!(valid(vec![move_step(); 5], vec![1, 2, 3, 4]));
     assert!(valid(vec![move_step(); 4], vec![1, 2, 3]));
-    let wait = |ms| ActionBlockStep::Wait { ms };
+    let wait = |ms| ActionBlockStep::Wait { ms, until: None };
     assert!(!valid(vec![wait(0)], vec![]));
     assert!(valid(
         vec![wait(1000), wait(1000), wait(0), move_step()],
         vec![]
     ));
     assert!(!valid(vec![wait(1001), move_step()], vec![]));
-    assert!(!valid(
-        vec![move_step(), wait(1000), wait(1000), wait(1)],
+    assert!(valid(
+        vec![
+            move_step(),
+            wait(1000),
+            wait(1000),
+            wait(1000),
+            wait(1000),
+            wait(1000),
+            wait(1000),
+            wait(1000),
+            wait(1000),
+            wait(0)
+        ],
         vec![]
     ));
-    for len in [255, 256] {
+    assert!(!valid(
+        vec![
+            move_step(),
+            wait(1000),
+            wait(1000),
+            wait(1000),
+            wait(1000),
+            wait(1000),
+            wait(1000),
+            wait(1000),
+            wait(1000),
+            wait(1)
+        ],
+        vec![]
+    ));
+    for len in [1023, 1024] {
         assert_eq!(
             valid(vec![text(&"字".repeat(len)), text("😀")], vec![]),
-            len == 255
+            len == 1023
         );
     }
     for n in [0, 1, 8, 9] {
@@ -1556,6 +1640,9 @@ fn workflow_bounds_do_not_change_legacy_block_limits() {
             target: target.clone(),
             button: MouseButton::Left,
             count,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         };
         assert_eq!(valid(vec![click.clone()], vec![]), (1..=3).contains(&count));
         assert_eq!(ActionBlock::new(vec![click]).is_ok(), count != 0);

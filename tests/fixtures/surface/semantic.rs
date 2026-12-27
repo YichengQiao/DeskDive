@@ -14,7 +14,7 @@ use deskdive::{
 };
 use futures::{future::BoxFuture, stream::BoxStream};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
 use tokio::sync::Notify;
@@ -26,6 +26,17 @@ pub struct Provider {
     /// 0 = permanent hang, 1 = crash, 2 = snapshot with hostile protected subtree.
     pub snapshot_mode: AtomicU8,
     pub snapshots: AtomicUsize,
+    pub format_visible_from: AtomicUsize,
+    pub format_name: Mutex<String>,
+    pub duplicate_format: AtomicBool,
+    pub protected_format: AtomicBool,
+    pub truncated_snapshot: AtomicBool,
+    pub wrong_window: AtomicBool,
+    pub option_name: Mutex<String>,
+    pub option_disabled: AtomicBool,
+    pub option_duplicate: AtomicBool,
+    pub target_value: Mutex<Option<String>>,
+    pub dialog_visible: AtomicBool,
     /// 0 = protected, 1 = timeout, 2 = clear.
     pub entry_mode: AtomicU8,
     pub entered: Notify,
@@ -40,7 +51,7 @@ impl SemanticProvider for Provider {
         _: SnapshotLimits,
     ) -> BoxFuture<'a, Result<SemanticSnapshot, DesktopError>> {
         Box::pin(async move {
-            self.snapshots.fetch_add(1, Ordering::SeqCst);
+            let count = self.snapshots.fetch_add(1, Ordering::SeqCst) + 1;
             self.entered.notify_one();
             if let Some(config) = &self.snapshot_worker {
                 use deskdive::subprocess::{OsSupervisor, Supervisor};
@@ -58,12 +69,18 @@ impl SemanticProvider for Provider {
             match self.snapshot_mode.load(Ordering::SeqCst) {
                 0 => std::future::pending().await,
                 1 => Err(DesktopError::Backend("fixture worker crashed".into())),
-                _ => Ok(SemanticSnapshot {
-                    binding,
-                    topology_revision,
-                    sampled_mono_us: 1,
-                    window: identity(),
-                    nodes: vec![
+                _ => {
+                    let custom = self.format_name.lock().unwrap().clone();
+                    let name: String = if count >= self.format_visible_from.load(Ordering::SeqCst) {
+                        if custom.is_empty() {
+                            "Format".into()
+                        } else {
+                            custom
+                        }
+                    } else {
+                        "Loading".into()
+                    };
+                    let mut nodes = vec![
                         SemanticNode {
                             id: 1,
                             parent: None,
@@ -71,6 +88,7 @@ impl SemanticProvider for Provider {
                             protected: true,
                             name: Some("fixture private name".into()),
                             bounds: None,
+                            ..Default::default()
                         },
                         SemanticNode {
                             id: 2,
@@ -79,23 +97,125 @@ impl SemanticProvider for Provider {
                             protected: false,
                             name: Some("fixture private descendant".into()),
                             bounds: None,
+                            ..Default::default()
                         },
                         SemanticNode {
                             id: 7,
                             parent: None,
                             role: "button".into(),
-                            protected: false,
-                            name: Some("Format".into()),
+                            protected: self.protected_format.load(Ordering::SeqCst),
+                            name: Some(name.clone()),
                             bounds: Some(Rect {
                                 x: 10,
                                 y: 20,
                                 width: 30,
                                 height: 20,
                             }),
+                            ..Default::default()
                         },
-                    ],
-                    truncated: false,
-                }),
+                    ];
+                    if self.duplicate_format.load(Ordering::SeqCst) {
+                        nodes.push(SemanticNode {
+                            id: 8,
+                            parent: None,
+                            role: "button".into(),
+                            protected: false,
+                            name: Some(name),
+                            bounds: Some(Rect {
+                                x: 60,
+                                y: 20,
+                                width: 30,
+                                height: 20,
+                            }),
+                            ..Default::default()
+                        });
+                    }
+                    let option = self.option_name.lock().unwrap().clone();
+                    if !option.is_empty() {
+                        nodes.push(SemanticNode {
+                            id: 9,
+                            parent: None,
+                            role: "menu item".into(),
+                            protected: false,
+                            name: Some(option.clone()),
+                            bounds: Some(Rect {
+                                x: 200,
+                                y: 40,
+                                width: 80,
+                                height: 20,
+                            }),
+                            enabled: Some(!self.option_disabled.load(Ordering::SeqCst)),
+                            ..Default::default()
+                        });
+                        if self.option_duplicate.load(Ordering::SeqCst) {
+                            nodes.push(SemanticNode {
+                                id: 12,
+                                parent: None,
+                                role: "menu item".into(),
+                                protected: false,
+                                name: Some(option),
+                                bounds: Some(Rect {
+                                    x: 200,
+                                    y: 70,
+                                    width: 80,
+                                    height: 20,
+                                }),
+                                enabled: Some(true),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    if let Some(value) = self.target_value.lock().unwrap().clone() {
+                        nodes.push(SemanticNode {
+                            id: 10,
+                            parent: None,
+                            role: "text field".into(),
+                            protected: false,
+                            name: Some("Field".into()),
+                            value: Some(value),
+                            bounds: Some(Rect {
+                                x: 100,
+                                y: 220,
+                                width: 80,
+                                height: 60,
+                            }),
+                            ..Default::default()
+                        });
+                    }
+                    if self.dialog_visible.load(Ordering::SeqCst) {
+                        nodes.push(SemanticNode {
+                            id: 11,
+                            parent: None,
+                            role: "AXSheet".into(),
+                            protected: false,
+                            name: Some("Confirm".into()),
+                            bounds: Some(Rect {
+                                x: 100,
+                                y: 100,
+                                width: 200,
+                                height: 100,
+                            }),
+                            ..Default::default()
+                        });
+                    }
+                    Ok(SemanticSnapshot {
+                        binding,
+                        topology_revision,
+                        sampled_mono_us: 1,
+                        window: if self.wrong_window.load(Ordering::SeqCst) {
+                            WindowIdentity {
+                                id: "other".into(),
+                                app: Some("Other".into()),
+                                process_id: None,
+                                lifetime: None,
+                            }
+                        } else {
+                            identity()
+                        },
+                        nodes,
+                        truncated: self.truncated_snapshot.load(Ordering::SeqCst),
+                    })
+                }
             }
         })
     }

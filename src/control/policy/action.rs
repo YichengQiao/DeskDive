@@ -20,6 +20,8 @@ pub enum ActionClass {
     FocusWindow,
     LaunchApp,
     OpenUrl,
+    Dialog,
+    File,
     StillExport,
 }
 
@@ -83,7 +85,8 @@ impl PolicyAction {
     /// Use the same entry classifier for direct steps and resolved paste chords.
     pub fn requires_entry_check(&self) -> bool {
         match self {
-            Self::Native(ResolvedStep::Text(_)) | Self::External(SurfaceGesture::Text(_)) => true,
+            Self::Native(ResolvedStep::Text(_) | ResolvedStep::TypeText { .. })
+            | Self::External(SurfaceGesture::Text(_)) => true,
             Self::Native(ResolvedStep::Key { chord })
             | Self::External(SurfaceGesture::Key { chord }) => entry_chord(chord.clone()),
             Self::Hold(hold) | Self::External(SurfaceGesture::Hold(hold)) => {
@@ -121,7 +124,9 @@ impl PolicyAction {
             | Self::Release
             | Self::ReleaseAll
             | Self::HeldInputCleanup => return None,
-            Self::ReadOnly | Self::Native(Step::Wait(_)) => (Effect::ReadOnly, Class::ReadOnly),
+            Self::ReadOnly | Self::Native(Step::Wait(_) | Step::Inspect { .. }) => {
+                (Effect::ReadOnly, Class::ReadOnly)
+            }
             Self::Native(Step::StillExport) => (Effect::StillExport, Class::StillExport),
             Self::Native(Step::Move(_)) => (Effect::DesktopInput, Class::Move),
             Self::Native(Step::Click { .. }) | Self::PressButton { .. } => {
@@ -130,10 +135,14 @@ impl PolicyAction {
             Self::Native(Step::Drag { .. }) => (Effect::DesktopInput, Class::Drag),
             Self::Native(Step::Scroll { .. }) => (Effect::DesktopInput, Class::Scroll),
             Self::Native(Step::Key { .. }) => (Effect::DesktopInput, Class::Key),
-            Self::Native(Step::Text(_)) => (Effect::DesktopInput, Class::Text),
+            Self::Native(Step::Text(_)) | Self::Native(Step::TypeText { .. }) => {
+                (Effect::DesktopInput, Class::Text)
+            }
             Self::Native(Step::FocusWindow(_)) => (Effect::DesktopInput, Class::FocusWindow),
             Self::Native(Step::LaunchApp(_)) => (Effect::DesktopInput, Class::LaunchApp),
             Self::Native(Step::OpenUrl(_)) => (Effect::DesktopInput, Class::OpenUrl),
+            Self::Native(Step::HandleDialog { .. }) => (Effect::DesktopInput, Class::Dialog),
+            Self::Native(Step::ChooseFile { .. }) => (Effect::DesktopInput, Class::File),
             Self::Hold(_) => (Effect::DesktopInput, Class::Hold),
             Self::External(gesture) => (
                 Effect::ExternalInput,

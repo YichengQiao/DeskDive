@@ -502,11 +502,15 @@ impl Work {
         if let Some(bound) = a.bound.get() {
             return Ok(bound.decision());
         }
-        let anchor = match pin.step {
+        let anchor = match &pin.step {
             ResolvedStep::Move(t)
             | ResolvedStep::Click { target: t, .. }
             | ResolvedStep::Scroll { target: t, .. }
             | ResolvedStep::Drag { from: t, .. } => Some(t.point),
+            ResolvedStep::TypeText {
+                target: Some(t), ..
+            }
+            | ResolvedStep::Inspect { target: t } => Some(t.point),
             _ => None,
         };
         let action = if a.effect == Effect::ExternalInput {
@@ -824,14 +828,49 @@ impl Work {
         let at_drop = self.continuous
             && matches!(&live.action,
             PolicyAction::Native(ResolvedStep::Drag { to, .. }) if Some(to.point) == anchor);
-        let source = if at_drop { live.target.anchor } else { anchor };
+        // Compound steps (Select/Fill) dispatch several primitives under
+        // one bound: only the first carries the step anchor, later ones
+        // (type-ahead text, Return) recheck against the bound anchor and
+        // skip the bound-vs-live recheck, since the hit legitimately
+        // changes when their own popup opens. Foreground/scope checks in
+        // check_pins still run for every primitive.
+        let compound = matches!(
+            live.action,
+            PolicyAction::Native(
+                ResolvedStep::TypeText {
+                    target: Some(_),
+                    ..
+                } | ResolvedStep::Click {
+                    option: Some(_),
+                    ..
+                }
+            )
+        );
+        let later_compound =
+            compound && a.progress.lock().unwrap().dispatch != DispatchDisposition::NotDispatched;
+        let source = if at_drop || (compound && !later_compound) {
+            live.target.anchor
+        } else {
+            anchor
+        };
         let (target, destination) = self.policy_target(frame, source, &live.action).await?;
         if self.desktop.binding() != self.binding {
             return Err(a.refuse(RefusalCode::SurfaceRevoked));
         }
-        // Captures used to recheck a pin are not new proposals.
-        live.target.evidence.clone_from(&target.evidence);
-        live.destination = destination;
+        // Later primitives of a compound step run after its own click opened
+        // a popup/menu over the pinned point. Recheck foreground identity and
+        // geometry without requiring the original hit point to remain exposed.
+        let target = if later_compound {
+            let mut check = target.clone();
+            check.anchor = None;
+            check.evidence.hit = None;
+            check
+        } else {
+            // Captures used to recheck a pin are not new proposals.
+            live.target.evidence.clone_from(&target.evidence);
+            live.destination = destination.clone();
+            target
+        };
         if self.binding.kind != SurfaceKind::Native
             && frame.captured_at.elapsed() > EXTERNAL_EVIDENCE_MAX_AGE
         {
@@ -856,7 +895,7 @@ impl Work {
         if live.action.requires_entry_check() {
             live.entry = Some(
                 TextEntryEvidence::with_probe(async {
-                    let current = self.wait(self.desktop.text_entry_evidence()).await?;
+                    let current = self.settled_entry_evidence().await?;
                     Ok::<_, ControlError>(
                         self.policy
                             .entry(&current, target.evidence.foreground.clone()),
@@ -865,13 +904,17 @@ impl Work {
                 .await?,
             );
         }
-        if anchor != live.target.anchor && !self.continuous {
+        if !compound && anchor != live.target.anchor && !self.continuous {
             return Err(a.refuse(RefusalCode::StaleTarget));
         }
-        self.policy
-            .gate
-            .recheck(&mut self.policy.state.lock().unwrap(), bound, &live)
-            .map_err(|code| a.refuse(code))?;
+        if !(compound && anchor.is_none())
+            && let Err(code) =
+                self.policy
+                    .gate
+                    .recheck(&mut self.policy.state.lock().unwrap(), bound, &live)
+        {
+            return Err(a.refuse(code));
+        }
         if at_drop {
             return Ok((drop_target.expect("drag endpoint"), None));
         }
@@ -892,7 +935,10 @@ impl ResolvedAction {
                 target,
                 button,
                 count,
-            } => SurfaceGesture::Click {
+                modifiers,
+                transition,
+                option,
+            } if modifiers.is_empty() && !transition && option.is_none() => SurfaceGesture::Click {
                 point: norm(*target)?,
                 button: *button,
                 count: *count,

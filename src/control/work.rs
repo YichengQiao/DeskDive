@@ -5,7 +5,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     desktop::{FocusMatch, Primitive, TextEntryEvidence, focus::pick_focus_window},
-    models::{Check, Ctx, Decider, Motor, MotorGoal, OsPredicate, Verify, motor::telemetry},
+    models::{
+        Check, Ctx, Decider, LabelQuery, Motor, MotorGoal, OsPredicate, Verify, motor::telemetry,
+        parse_label_query,
+    },
     overlay::{
         ConfirmPreview, HudContext, HudPresentation, PillState, ReviewPrompt, Scene,
         TrustedPresentation,
@@ -13,7 +16,15 @@ use crate::{
 };
 
 use super::owner::session::Location;
+use super::query::{self, LabelMiss, label_bounds};
 use super::*;
+
+#[derive(Debug)]
+enum LabelResolution {
+    Resolved(ResolvedTarget),
+    Missing,
+    Ambiguous,
+}
 
 pub(super) struct SemanticBinding {
     pub source: crate::host::observation::SemanticSource,
@@ -54,6 +65,7 @@ pub(super) struct Work {
     pub(super) review_policy: crate::control::ReviewPolicy,
     pub pacing: ActionPacing,
     pub post_action: PostAction,
+    pub declared_transition: bool,
     pub entry: Option<TextEntryEvidence>,
     pub desktop: Arc<dyn DesktopBackend>,
     pub verify: Arc<dyn Verify>,
@@ -101,6 +113,15 @@ impl VerifyBudget {
     }
 }
 
+struct OptionClick<'a> {
+    target: &'a Target,
+    button: MouseButton,
+    count: u8,
+    modifiers: &'a [crate::models::ClickModifier],
+    transition: bool,
+    option: &'a str,
+}
+
 impl Work {
     // Owner builds fresh work for review and verification. A new model timeout
     // cannot extend the original grant or the accepted workflow.
@@ -108,6 +129,34 @@ impl Work {
         self.attempt
             .as_ref()
             .map_or(self.ctx.deadline, |a| a.deadline.min(self.ctx.deadline))
+    }
+
+    /// Focus evidence can lag the press that moved focus into a field.
+    /// Poll briefly for a conclusive sample; protected and unavailable
+    /// samples stop at once so refusal and platform defaults are unchanged.
+    pub(super) async fn settled_entry_evidence(&self) -> Result<TextEntryEvidence, ControlError> {
+        let settle = Instant::now() + Duration::from_millis(600);
+        let deadline = self
+            .attempt
+            .as_ref()
+            .map_or(settle, |a| settle.min(a.deadline));
+        loop {
+            let current = self.wait(self.desktop.text_entry_evidence()).await?;
+            if matches!(
+                current,
+                TextEntryEvidence::Clear
+                    | TextEntryEvidence::Protected
+                    | TextEntryEvidence::Unavailable
+            ) || Instant::now() >= deadline
+            {
+                return Ok(current);
+            }
+            self.wait(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok::<(), ControlError>(())
+            })
+            .await?;
+        }
     }
 
     /// Node numbers are local to a traversal. They are never motor queries.
@@ -471,10 +520,14 @@ impl Work {
                     point,
                     button,
                     count,
+                    modifiers,
                 } => ResolvedStep::Click {
                     target: target(*point)?,
                     button: *button,
                     count: *count,
+                    modifiers: modifiers.clone(),
+                    transition: false,
+                    option: None,
                 },
                 Primitive::Drag { from, to, .. } => ResolvedStep::Drag {
                     from: target(*from)?,
@@ -488,6 +541,12 @@ impl Work {
                     chord: chord.clone(),
                 },
                 Primitive::Text(text) => ResolvedStep::Text(text.clone()),
+                Primitive::SetValue { value } => ResolvedStep::TypeText {
+                    target: None,
+                    text: value.clone(),
+                    mode: crate::models::TextMode::Append,
+                    mechanism: crate::models::TextMechanism::SetValue,
+                },
                 _ => return Err(a.refuse(RefusalCode::StaleContext)),
             };
             self.evaluate_at_dispatch(frame, step).await?;
@@ -623,29 +682,67 @@ impl Work {
         let step = match update {
             Update::StillExport => ResolvedStep::StillExport,
             Update::Ready(Action::Move { target }) => {
-                ResolvedStep::Move(self.locate(frame, source, target, "move").await?)
+                ResolvedStep::Move(self.step_target(frame, source, target, "move").await?)
             }
             Update::Ready(Action::Click {
                 target,
                 button,
                 count,
+                modifiers,
+                transition,
+                option,
             }) => ResolvedStep::Click {
-                target: self.locate(frame, source, target, "click").await?,
+                target: self.step_target(frame, source, target, "click").await?,
                 button: *button,
                 count: *count,
+                modifiers: modifiers.clone(),
+                transition: *transition,
+                option: option.clone(),
             },
             Update::Ready(Action::Scroll { target, delta }) => ResolvedStep::Scroll {
-                target: self.locate(frame, source, target, "scroll").await?,
+                target: self.step_target(frame, source, target, "scroll").await?,
                 delta: *delta,
             },
             Update::Ready(Action::Drag { from, to }) => ResolvedStep::Drag {
-                from: self.locate(frame, source, from, "drag.from").await?,
-                to: self.locate(frame, source, to, "drag.to").await?,
+                from: self.step_target(frame, source, from, "drag.from").await?,
+                to: self.step_target(frame, source, to, "drag.to").await?,
             },
             Update::Ready(Action::Key { chord }) => ResolvedStep::Key {
                 chord: chord.clone(),
             },
             Update::Ready(Action::Text(text)) => ResolvedStep::Text(text.clone()),
+            Update::Ready(Action::TypeText {
+                text,
+                target,
+                mode,
+                mechanism,
+            }) => ResolvedStep::TypeText {
+                target: match target {
+                    Some(target) => {
+                        Some(self.step_target(frame, source, target, "type_text").await?)
+                    }
+                    None => None,
+                },
+                text: text.clone(),
+                mode: *mode,
+                mechanism: *mechanism,
+            },
+            Update::Ready(Action::Inspect {
+                target: Some(target),
+            }) => ResolvedStep::Inspect {
+                target: self.step_target(frame, source, target, "inspect").await?,
+            },
+            Update::Ready(Action::HandleDialog { action, text }) => ResolvedStep::HandleDialog {
+                action: *action,
+                text: text.clone(),
+            },
+            Update::Ready(Action::ChooseFile { mode, path, paths }) => {
+                let paths = match path {
+                    Some(path) => vec![path.clone()],
+                    None => paths.clone(),
+                };
+                ResolvedStep::ChooseFile { mode: *mode, paths }
+            }
             Update::SemanticAction { intent, target, .. } => {
                 match intent.to_ascii_lowercase().as_str() {
                     "open_url" => ResolvedStep::OpenUrl(target.clone()),
@@ -663,6 +760,9 @@ impl Work {
                             .await?,
                         button: MouseButton::Left,
                         count: 1,
+                        modifiers: Vec::new(),
+                        transition: false,
+                        option: None,
                     },
                     _ => {
                         return Err(ControlError::InvalidRequest(
@@ -689,6 +789,123 @@ impl Work {
         })
     }
 
+    /// Resolve an exact visible label (optionally scoped to one row) against
+    /// a fresh semantic snapshot sampled now. Direct-motor labels cannot rely
+    /// on grounding, and a fresh sample also sees controls such as open menus
+    /// that did not exist in the admission-time tree. Boxed so the retry state
+    /// does not inflate every workflow future on the test/runtime stack.
+    fn label_target<'a>(
+        &'a self,
+        query: &'a LabelQuery,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<LabelResolution, ControlError>> + Send + 'a>>
+    {
+        Box::pin(self.label_target_inner(query))
+    }
+
+    async fn label_target_inner(
+        &self,
+        query: &LabelQuery,
+    ) -> Result<LabelResolution, ControlError> {
+        let deadline = Instant::now() + Duration::from_millis(800);
+        loop {
+            let snapshot = if let Some(binding) = &self.semantic {
+                let sample = binding
+                    .source
+                    .snapshot()
+                    .await
+                    .map_err(ControlError::Desktop)?;
+                if sample.binding != self.binding.reference
+                    || sample.topology_revision != self.topology
+                    || sample.window.id.trim().is_empty()
+                {
+                    return Ok(LabelResolution::Missing);
+                }
+                sample
+            } else {
+                let Some(coordinator) = crate::desktop::semantic::platform(Instant::now()) else {
+                    return Err(ControlError::Desktop(DesktopError::Unavailable(
+                        "label targets require a semantic snapshot provider".into(),
+                    )));
+                };
+                coordinator
+                    .semantic_only(
+                        false,
+                        self.binding,
+                        self.topology,
+                        &[],
+                        crate::desktop::semantic::SnapshotLimits {
+                            nodes: 512,
+                            depth: 32,
+                            string_bytes: 64 * 1024,
+                            timeout: Duration::from_millis(1500),
+                        },
+                    )
+                    .await
+                    .map_err(ControlError::Desktop)?
+                    .ok_or_else(|| {
+                        ControlError::Desktop(DesktopError::Unavailable(
+                            "label targets require a semantic snapshot".into(),
+                        ))
+                    })?
+            };
+            match label_bounds(&snapshot.nodes, query) {
+                Ok(bounds) => {
+                    return Ok(LabelResolution::Resolved(ResolvedTarget {
+                        point: (
+                            bounds.x + (bounds.width / 2) as i32,
+                            bounds.y + (bounds.height / 2) as i32,
+                        ),
+                        bounds: Some(bounds),
+                    }));
+                }
+                Err(LabelMiss::Ambiguous) => return Ok(LabelResolution::Ambiguous),
+                Err(LabelMiss::Missing) => {}
+            }
+            // A newly shown WebView can answer the first AX traversal with only
+            // window chrome. Retry an obviously incomplete cold tree briefly;
+            // a populated tree that lacks the label fails closed at once.
+            if snapshot.nodes.len() >= 64 || Instant::now() >= deadline {
+                return Ok(LabelResolution::Missing);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Target resolution for guarded steps: explicit label queries resolve
+    /// portably through the semantic provider; Click/TypeText also accept a raw
+    /// label query. Everything else keeps the existing locate path.
+    async fn step_target(
+        &self,
+        frame: &Observation,
+        source: Rect,
+        target: &Target,
+        operation: &'static str,
+    ) -> Result<ResolvedTarget, ControlError> {
+        if let Target::Query(query) = target {
+            if let Some(parsed) = parse_label_query(query) {
+                let description = parsed.describe();
+                return match self.label_target(&parsed).await? {
+                    LabelResolution::Resolved(resolved) => Ok(resolved),
+                    LabelResolution::Missing => Err(ControlError::InvalidRequest(format!(
+                        "Label target not found: {description}"
+                    ))),
+                    LabelResolution::Ambiguous => Err(ControlError::InvalidRequest(format!(
+                        "Label target is ambiguous: {description}"
+                    ))),
+                };
+            }
+            if self.semantic.is_some()
+                && matches!(operation, "click" | "type_text")
+                && !crate::models::motor::is_explicit_query(query)
+                && let Ok(LabelResolution::Resolved(resolved)) =
+                    self.label_target(&LabelQuery::Label(query.clone())).await
+            {
+                return Ok(resolved);
+            }
+        }
+        self.locate(frame, source, target, operation).await
+    }
+
     async fn drive_fresh(
         &mut self,
         before: &mut Observation,
@@ -697,7 +914,7 @@ impl Work {
     ) -> Result<(Receipt, Option<Rect>), ControlError> {
         if let Some(pin) = pin {
             let point = |(x, y)| NormPoint::from_pixel(before.bounds, x, y);
-            let primitive = match pin.step {
+            let primitive = match &pin.step {
                 ResolvedStep::Move(target) => Primitive::Move {
                     point: point(target.point)?,
                 },
@@ -705,14 +922,17 @@ impl Work {
                     target,
                     button,
                     count,
+                    modifiers,
+                    ..
                 } => Primitive::Click {
                     point: point(target.point)?,
-                    button,
-                    count,
+                    button: *button,
+                    count: *count,
+                    modifiers: modifiers.clone(),
                 },
                 ResolvedStep::Scroll { target, delta } => Primitive::Scroll {
                     target: point(target.point)?,
-                    delta,
+                    delta: *delta,
                 },
                 ResolvedStep::Drag { from, to } => Primitive::Drag {
                     from: point(from.point)?,
@@ -725,12 +945,12 @@ impl Work {
                     ));
                 }
             };
-            let roi = match pin.step {
+            let roi = match &pin.step {
                 ResolvedStep::Click { target, .. } | ResolvedStep::Scroll { target, .. } => {
-                    motion::target_roi(before.bounds, target, None)
+                    motion::target_roi(before.bounds, *target, None)
                 }
                 ResolvedStep::Drag { from, to } => {
-                    motion::target_roi(before.bounds, from, Some(to))
+                    motion::target_roi(before.bounds, *from, Some(*to))
                 }
                 _ => None,
             };
@@ -856,8 +1076,10 @@ impl Work {
         before_out: Option<&mut Observation>,
     ) -> Result<ResultMsg, ControlError> {
         self.ctx.deadline = self.deadline();
-        let result =
-            telemetry::scope_motion(self.execute_inner(update, instant, pin, before_out)).await;
+        let result = telemetry::scope_motion(Box::pin(
+            self.execute_inner(update, instant, pin, before_out),
+        ))
+        .await;
         if result.is_err()
             && let Some(a) = &self.attempt
             && a.elevated.load(std::sync::atomic::Ordering::Relaxed)
@@ -901,6 +1123,519 @@ impl Work {
         Ok(())
     }
 
+    async fn fresh_semantic_snapshot(
+        &self,
+        frame: Option<&Observation>,
+    ) -> Result<Option<crate::desktop::SemanticSnapshot>, ControlError> {
+        let snapshot = if let Some(binding) = &self.semantic {
+            binding
+                .source
+                .snapshot()
+                .await
+                .map_err(ControlError::Desktop)?
+        } else if let Some(coordinator) = crate::desktop::semantic::platform(Instant::now()) {
+            coordinator
+                .semantic_only(
+                    false,
+                    self.binding,
+                    self.topology,
+                    &[],
+                    crate::desktop::semantic::SnapshotLimits {
+                        nodes: 512,
+                        depth: 32,
+                        string_bytes: 64 * 1024,
+                        timeout: Duration::from_millis(1500),
+                    },
+                )
+                .await
+                .map_err(ControlError::Desktop)?
+                .ok_or_else(|| {
+                    ControlError::Desktop(DesktopError::Unavailable(
+                        "semantic snapshot unavailable".into(),
+                    ))
+                })?
+        } else {
+            return Ok(None);
+        };
+        if snapshot.binding != self.binding.reference
+            || snapshot.topology_revision != self.topology
+            || snapshot.window.id.trim().is_empty()
+        {
+            return Err(ControlError::Desktop(DesktopError::Preflight(
+                RefusalCode::StaleContext,
+            )));
+        }
+        if let Some(frame) = frame
+            && let Some(identity) = self.desktop.window_identity(frame)
+            && snapshot.window != identity
+        {
+            return Err(ControlError::Desktop(DesktopError::Preflight(
+                RefusalCode::StaleTarget,
+            )));
+        }
+        Ok(Some(snapshot))
+    }
+
+    async fn confirm_dialog(&self, before: &Observation) -> Result<bool, ControlError> {
+        let Some(snapshot) = self.fresh_semantic_snapshot(Some(before)).await? else {
+            return Err(ControlError::InvalidRequest(
+                "Dialog mediation requires a semantic snapshot".into(),
+            ));
+        };
+        if snapshot.truncated {
+            return Ok(false);
+        }
+        Ok(query::dialog_present(&snapshot.nodes))
+    }
+
+    async fn option_value(
+        &self,
+        frame: &Observation,
+        point: (i32, i32),
+    ) -> Result<Option<String>, ControlError> {
+        let Some(snapshot) = self.fresh_semantic_snapshot(Some(frame)).await? else {
+            return Ok(None);
+        };
+        Ok(query::node_value_at(&snapshot.nodes, point))
+    }
+
+    async fn confirm_option_value(
+        &self,
+        before: &Observation,
+        point: (i32, i32),
+        option: &str,
+    ) -> Result<(), ControlError> {
+        let expected = option.trim();
+        for attempt in 0..6 {
+            if let Some(value) = self.option_value(before, point).await? {
+                let trimmed = value.trim();
+                if trimmed.is_empty() || trimmed == expected {
+                    return Ok(());
+                }
+                if attempt + 1 < 6 {
+                    self.wait(async {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        Ok::<(), ControlError>(())
+                    })
+                    .await?;
+                    continue;
+                }
+                return Err(ControlError::InvalidRequest(
+                    "Option selection postcondition was not confirmed".into(),
+                ));
+            }
+            if attempt + 1 < 6 {
+                self.wait(async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok::<(), ControlError>(())
+                })
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn execute_click_option(
+        &mut self,
+        before: &mut Observation,
+        click: OptionClick<'_>,
+    ) -> Result<(Receipt, Option<Rect>), ControlError> {
+        let OptionClick {
+            target,
+            button,
+            count,
+            modifiers,
+            transition,
+            option,
+        } = click;
+        if !matches!(button, MouseButton::Left) || count != 1 || !modifiers.is_empty() {
+            return Err(ControlError::InvalidRequest(
+                "Click option requires a plain left single click".into(),
+            ));
+        }
+        let located = self
+            .step_target(before, before.bounds, target, "click")
+            .await?;
+        let roi = motion::target_roi(before.bounds, located, None);
+        let resolved = ResolvedAction {
+            observation_id: before.observation_id,
+            bounds: before.bounds,
+            step: ResolvedStep::Click {
+                target: located,
+                button,
+                count,
+                modifiers: modifiers.to_vec(),
+                transition,
+                option: Some(option.to_owned()),
+            },
+        };
+        if let PolicyDecision::RequireReview { .. } = self.evaluate(before, &resolved).await? {
+            let attempt = self.attempt.as_ref().expect("admitted step");
+            return Err(attempt.refuse(RefusalCode::ConfirmationUnavailable));
+        }
+        self.apply(
+            before,
+            Primitive::Click {
+                point: NormPoint::from_pixel(before.bounds, located.point.0, located.point.1)?,
+                button,
+                count,
+                modifiers: modifiers.to_vec(),
+            },
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let deadline = Instant::now() + Duration::from_millis(450);
+        let choice = loop {
+            let Some(snapshot) = self.fresh_semantic_snapshot(Some(before)).await? else {
+                return Err(ControlError::InvalidRequest(
+                    "Click option selection requires a semantic snapshot".into(),
+                ));
+            };
+            match query::resolve_option(
+                &snapshot.nodes,
+                option,
+                Some(located.point),
+                Some(before.bounds),
+            ) {
+                Ok(choice) => break choice,
+                Err(query::OptionMiss::Ambiguous) => {
+                    return Err(ControlError::InvalidRequest(
+                        "Click option is ambiguous".into(),
+                    ));
+                }
+                Err(query::OptionMiss::Disabled) => {
+                    return Err(ControlError::InvalidRequest(
+                        "Click option is disabled".into(),
+                    ));
+                }
+                Err(query::OptionMiss::Missing) => {}
+            }
+            if Instant::now() >= deadline {
+                return Err(ControlError::InvalidRequest(
+                    "Click option was not found".into(),
+                ));
+            }
+            self.wait(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok::<(), ControlError>(())
+            })
+            .await?;
+        };
+        let evidence = self.settled_entry_evidence().await?;
+        if matches!(evidence, TextEntryEvidence::Protected) {
+            let attempt = self.attempt.as_ref().expect("admitted step");
+            return Err(attempt.refuse(RefusalCode::ProtectedEntry));
+        }
+        self.entry = Some(evidence);
+        let receipt = match choice {
+            query::ResolvedOption::Named(_) => {
+                self.apply(before, Primitive::Text(option.to_owned()))
+                    .await?;
+                let receipt = self
+                    .apply(
+                        before,
+                        Primitive::Key {
+                            chord: vec!["Return".into()],
+                        },
+                    )
+                    .await?;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                receipt
+            }
+            query::ResolvedOption::Index(bounds) => {
+                let point = (
+                    bounds.x + (bounds.width / 2) as i32,
+                    bounds.y + (bounds.height / 2) as i32,
+                );
+                let target = ResolvedTarget {
+                    point,
+                    bounds: Some(bounds),
+                };
+                self.evaluate_at_dispatch(
+                    before,
+                    ResolvedStep::Click {
+                        target,
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: Vec::new(),
+                        transition: false,
+                        option: None,
+                    },
+                )
+                .await?;
+                let receipt = self
+                    .apply(
+                        before,
+                        Primitive::Click {
+                            point: NormPoint::from_pixel(before.bounds, point.0, point.1)?,
+                            button: MouseButton::Left,
+                            count: 1,
+                            modifiers: Vec::new(),
+                        },
+                    )
+                    .await?;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                receipt
+            }
+        };
+        self.confirm_option_value(before, located.point, option)
+            .await?;
+        Ok((receipt, roi))
+    }
+
+    async fn confirm_text_value(
+        &self,
+        before: &Observation,
+        point: (i32, i32),
+        expected: Option<&str>,
+        append: Option<&str>,
+    ) -> Result<(), ControlError> {
+        for attempt in 0..2 {
+            if let Some(value) = self.option_value(before, point).await? {
+                let matches = match (expected, append) {
+                    (Some(expected), _) => value == expected,
+                    (_, Some(text)) => value.ends_with(text),
+                    _ => true,
+                };
+                if matches {
+                    return Ok(());
+                }
+                if attempt == 0 {
+                    self.wait(async {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        Ok::<(), ControlError>(())
+                    })
+                    .await?;
+                    continue;
+                }
+                return Err(ControlError::InvalidRequest(
+                    "Type-text value postcondition was not confirmed".into(),
+                ));
+            }
+            if attempt == 0 {
+                self.wait(async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok::<(), ControlError>(())
+                })
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn execute_type_text(
+        &mut self,
+        before: &mut Observation,
+        target: &Option<Target>,
+        text: &str,
+        mode: crate::models::TextMode,
+        mechanism: crate::models::TextMechanism,
+    ) -> Result<(Receipt, Option<Rect>), ControlError> {
+        use crate::models::{TextMechanism, TextMode};
+        if matches!(mechanism, TextMechanism::SetValue) && target.is_none() {
+            return Err(ControlError::InvalidRequest(
+                "Set-value text needs a target".into(),
+            ));
+        }
+        if matches!(mode, TextMode::Clear) && !text.is_empty() {
+            return Err(ControlError::InvalidRequest(
+                "Clear text mode must not include replacement text".into(),
+            ));
+        }
+        let mut receipt: Option<Receipt> = None;
+        let mut roi = None;
+        let mut located_point = None;
+        let mut existing_value = None;
+        if let Some(target) = target {
+            let located = self
+                .step_target(before, before.bounds, target, "type_text")
+                .await?;
+            located_point = Some(located.point);
+            if matches!(mechanism, TextMechanism::SetValue) && matches!(mode, TextMode::Append) {
+                existing_value = self.option_value(before, located.point).await?;
+                if existing_value.is_none() {
+                    return Err(ControlError::InvalidRequest(
+                        "Set-value append requires a readable target value".into(),
+                    ));
+                }
+            }
+            roi = motion::target_roi(before.bounds, located, None);
+            let resolved = ResolvedAction {
+                observation_id: before.observation_id,
+                bounds: before.bounds,
+                step: ResolvedStep::TypeText {
+                    target: Some(located),
+                    text: text.to_owned(),
+                    mode,
+                    mechanism,
+                },
+            };
+            if let PolicyDecision::RequireReview { .. } = self.evaluate(before, &resolved).await? {
+                let attempt = self.attempt.as_ref().expect("admitted step");
+                return Err(attempt.refuse(RefusalCode::ConfirmationUnavailable));
+            }
+            let click = self
+                .apply(
+                    before,
+                    Primitive::Click {
+                        point: NormPoint::from_pixel(
+                            before.bounds,
+                            located.point.0,
+                            located.point.1,
+                        )?,
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: Vec::new(),
+                    },
+                )
+                .await?;
+            receipt = Some(click);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let evidence = self.settled_entry_evidence().await?;
+            if matches!(evidence, TextEntryEvidence::Protected) {
+                let attempt = self.attempt.as_ref().expect("admitted step");
+                return Err(attempt.refuse(RefusalCode::ProtectedEntry));
+            }
+            self.entry = Some(evidence);
+        } else if matches!(mode, TextMode::Replace | TextMode::Clear) {
+            let evidence = self.settled_entry_evidence().await?;
+            if matches!(evidence, TextEntryEvidence::Protected) {
+                let attempt = self.attempt.as_ref().expect("admitted step");
+                return Err(attempt.refuse(RefusalCode::ProtectedEntry));
+            }
+            self.entry = Some(evidence);
+        }
+        let set_value = if matches!(mechanism, TextMechanism::SetValue) {
+            Some(match mode {
+                TextMode::Clear => String::new(),
+                TextMode::Replace => text.to_owned(),
+                TextMode::Append => {
+                    let mut value = existing_value.clone().unwrap_or_default();
+                    value.push_str(text);
+                    value
+                }
+            })
+        } else {
+            None
+        };
+        let receipt = if let Some(value) = &set_value {
+            self.apply(
+                before,
+                Primitive::SetValue {
+                    value: value.clone(),
+                },
+            )
+            .await?
+        } else {
+            let mut last = receipt;
+            let select_all = self.desktop.select_all_chord();
+            if matches!(mode, TextMode::Replace | TextMode::Clear) {
+                // Clear and replace explicitly select the current value first.
+                last = Some(
+                    self.apply(before, Primitive::Key { chord: select_all })
+                        .await?,
+                );
+            }
+            if matches!(mode, TextMode::Clear) {
+                last = Some(
+                    self.apply(
+                        before,
+                        Primitive::Key {
+                            chord: vec!["Backspace".into()],
+                        },
+                    )
+                    .await?,
+                );
+            } else if !text.is_empty() {
+                last = Some(self.apply(before, Primitive::Text(text.to_owned())).await?);
+            }
+            last.unwrap_or_else(|| {
+                let now = Instant::now();
+                Receipt {
+                    observation_id: before.observation_id,
+                    started_at: now,
+                    completed_at: now,
+                }
+            })
+        };
+        if let Some(point) = located_point {
+            if let Some(value) = &set_value {
+                self.confirm_text_value(before, point, Some(value), None)
+                    .await?;
+            } else {
+                match mode {
+                    TextMode::Clear => {
+                        self.confirm_text_value(before, point, Some(""), None)
+                            .await?;
+                    }
+                    TextMode::Replace => {
+                        self.confirm_text_value(before, point, Some(text), None)
+                            .await?;
+                    }
+                    TextMode::Append => {
+                        self.confirm_text_value(before, point, None, Some(text))
+                            .await?;
+                    }
+                }
+            }
+        }
+        Ok((receipt, roi))
+    }
+
+    async fn inspect_structured(&mut self, target: &Target) -> Result<ResultMsg, ControlError> {
+        let frame = self.capture(self.capture_request.clone()).await?;
+        let snapshot = if let Some(binding) = &self.semantic {
+            let sample = binding
+                .source
+                .snapshot()
+                .await
+                .map_err(ControlError::Desktop)?;
+            if sample.binding != self.binding.reference
+                || sample.topology_revision != self.topology
+                || sample.window.id.trim().is_empty()
+            {
+                return Ok(ResultMsg::Failed(RefusalCode::StaleContext.label().into()));
+            }
+            sample
+        } else if let Some(coordinator) = crate::desktop::semantic::platform(Instant::now()) {
+            coordinator
+                .semantic_only(
+                    false,
+                    self.binding,
+                    self.topology,
+                    &[],
+                    crate::desktop::semantic::SnapshotLimits {
+                        nodes: 512,
+                        depth: 32,
+                        string_bytes: 64 * 1024,
+                        timeout: Duration::from_millis(1500),
+                    },
+                )
+                .await
+                .map_err(ControlError::Desktop)?
+                .ok_or_else(|| {
+                    ControlError::Desktop(DesktopError::Unavailable(
+                        "semantic snapshot unavailable".into(),
+                    ))
+                })?
+        } else {
+            return Ok(ResultMsg::Failed(RefusalCode::StaleContext.label().into()));
+        };
+        let inspection = match query::inspect_target(&snapshot.nodes, target, Some(frame.bounds)) {
+            Ok(inspection) => inspection,
+            Err(LabelMiss::Missing) => {
+                return Ok(ResultMsg::Failed("inspect_target_missing".into()));
+            }
+            Err(LabelMiss::Ambiguous) => {
+                return Ok(ResultMsg::Failed("inspect_target_ambiguous".into()));
+            }
+        };
+        Ok(ResultMsg::Inspected {
+            observation_id: frame.observation_id,
+            inspection: Box::new(inspection),
+        })
+    }
+
     async fn execute_inner(
         &mut self,
         update: Update,
@@ -935,16 +1670,11 @@ impl Work {
                 None,
             ));
         }
-        if matches!(
-            update,
-            Update::Ready(Action::Inspect {
-                target: Some(Target::Node(_))
-            })
-        ) {
-            let frame = self.capture(self.capture_request.clone()).await?;
-            if let Err(code) = self.check_nodes(&update, &frame).await {
-                return Ok(ResultMsg::Failed(code.label().into()));
-            }
+        if let Update::Ready(Action::Inspect {
+            target: Some(target),
+        }) = &update
+        {
+            return self.inspect_structured(target).await;
         }
         if matches!(update, Update::Ready(Action::Inspect { target: None })) {
             let started_at = Instant::now();
@@ -992,6 +1722,13 @@ impl Work {
         let mut resolved_window_id: Option<String> = None;
         let mut grounded = false;
         let mut effect = String::new();
+        let declared_click = matches!(
+            &update,
+            Update::Ready(Action::Click {
+                transition: true,
+                ..
+            })
+        );
         let (receipt, target_roi) = match update {
             Update::SemanticAction {
                 intent,
@@ -1169,6 +1906,9 @@ impl Work {
                             target: Target::Query(query),
                             button: MouseButton::Left,
                             count: 1,
+                            modifiers: Vec::new(),
+                            transition: false,
+                            option: None,
                         })?;
                         grounded = true;
                         self.drive_fresh(&mut before, goal, pin).await?
@@ -1181,6 +1921,113 @@ impl Work {
             }
             Update::Ready(Action::Text(text)) => {
                 (self.apply(&before, Primitive::Text(text)).await?, None)
+            }
+            Update::Ready(Action::Click {
+                target,
+                button,
+                count,
+                modifiers,
+                transition,
+                option: Some(option),
+            }) => {
+                effect = "The requested option was selected.".into();
+                grounded = true;
+                self.execute_click_option(
+                    &mut before,
+                    OptionClick {
+                        target: &target,
+                        button,
+                        count,
+                        modifiers: &modifiers,
+                        transition,
+                        option: &option,
+                    },
+                )
+                .await?
+            }
+            Update::Ready(Action::TypeText {
+                text,
+                target: None,
+                mode: crate::models::TextMode::Append,
+                mechanism: crate::models::TextMechanism::Keyboard,
+            }) => (self.apply(&before, Primitive::Text(text)).await?, None),
+            Update::Ready(Action::TypeText {
+                text,
+                target,
+                mode,
+                mechanism,
+            }) => {
+                effect = "The field was filled.".into();
+                grounded = target.is_some();
+                self.execute_type_text(&mut before, &target, &text, mode, mechanism)
+                    .await?
+            }
+            Update::Ready(Action::HandleDialog { action, text }) => {
+                if !self.confirm_dialog(&before).await? {
+                    return Ok(ResultMsg::Failed(
+                        "No active dialog confirmed in the foreground window".into(),
+                    ));
+                }
+                let started_at = Instant::now();
+                let has_text = text.is_some();
+                let dialog_action = action;
+                self.wait(self.desktop.handle_dialog(
+                    action,
+                    text,
+                    self.ctx.cancellation_token.clone(),
+                ))
+                .await?;
+                if let Some(attempt) = &self.attempt {
+                    attempt.mark(before.observation_id, DispatchDisposition::Dispatched);
+                }
+                let reason = match dialog_action {
+                    crate::control::DialogAction::Accept if has_text => {
+                        "Dialog accept with prompt text dispatched. Outcome unverified."
+                    }
+                    crate::control::DialogAction::Accept => {
+                        "Dialog accept dispatched. Outcome unverified."
+                    }
+                    crate::control::DialogAction::Dismiss => {
+                        "Dialog dismiss dispatched. Outcome unverified."
+                    }
+                };
+                return Ok(ResultMsg::AppliedUnverified {
+                    receipt: Receipt {
+                        observation_id: before.observation_id,
+                        started_at,
+                        completed_at: Instant::now(),
+                    },
+                    reason: reason.into(),
+                });
+            }
+            Update::Ready(Action::ChooseFile { mode, path, paths }) => {
+                if !self.confirm_dialog(&before).await? {
+                    return Ok(ResultMsg::Failed(
+                        "No active file dialog confirmed in the foreground window".into(),
+                    ));
+                }
+                let paths = match path {
+                    Some(path) => vec![path],
+                    None => paths,
+                };
+                let started_at = Instant::now();
+                self.wait(self.desktop.choose_file(
+                    mode,
+                    paths,
+                    self.ctx.cancellation_token.clone(),
+                ))
+                .await?;
+                if let Some(attempt) = &self.attempt {
+                    attempt.mark(before.observation_id, DispatchDisposition::Dispatched);
+                }
+                return Ok(ResultMsg::AppliedUnverified {
+                    receipt: Receipt {
+                        observation_id: before.observation_id,
+                        started_at,
+                        completed_at: Instant::now(),
+                    },
+                    reason: format!("File chooser {mode:?} dispatched. Outcome unverified."),
+                });
             }
             Update::Ready(Action::Scroll {
                 target: Target::Point(target),
@@ -1241,8 +2088,9 @@ impl Work {
                 deadline: self.deadline(),
                 ..self.ctx.clone()
             };
+            let declared = self.declared_transition || declared_click;
             match self.wait(self.verify.assess(ctx, check)).await {
-                Ok(verdict) => verdict,
+                Ok(verdict) => declared_transition_verdict(declared, verdict),
                 Err(error) => {
                     return Ok(ResultMsg::AppliedUnverified {
                         receipt,
@@ -1278,6 +2126,20 @@ impl execution::Attempt {
     }
 }
 
+/// A declared page transition still requires visual evidence that the screen
+/// changed; it only accepts a clear change outside the clicked target region.
+fn declared_transition_verdict(declared: bool, verdict: Verdict) -> Verdict {
+    if declared
+        && let Verdict::Uncertain { reason } = &verdict
+        && reason == "Screen changed outside the target region"
+    {
+        return Verdict::Confirmed {
+            reason: "Declared transition changed the screen".into(),
+        };
+    }
+    verdict
+}
+
 pub(super) fn executed(receipt: Receipt, grounding: Option<Duration>) -> ResultMsg {
     ResultMsg::Executed {
         timings: Timings {
@@ -1299,9 +2161,179 @@ mod tests {
         let at = |seconds| accepted + Duration::from_secs(seconds);
         assert_eq!(Workflow::deadline(accepted, at(7), Some(at(8))), at(7));
         assert_eq!(Workflow::deadline(accepted, at(10), Some(at(8))), at(8));
+        let cap = block::WORKFLOW_DEADLINE_SECS;
         tokio::time::advance(Duration::from_secs(11)).await;
-        assert_eq!(Workflow::deadline(accepted, at(50), None), at(12));
-        assert_eq!(Workflow::deadline(accepted, at(50), Some(at(30))), at(12));
+        assert_eq!(Workflow::deadline(accepted, at(50), None), at(cap));
+        assert_eq!(Workflow::deadline(accepted, at(50), Some(at(cap))), at(cap));
+    }
+
+    fn semantic_node(
+        id: u32,
+        role: &str,
+        name: Option<&str>,
+        bounds: Option<Rect>,
+        protected: bool,
+    ) -> crate::desktop::semantic::SemanticNode {
+        crate::desktop::semantic::SemanticNode {
+            id,
+            parent: None,
+            role: role.into(),
+            protected,
+            name: name.map(str::to_owned),
+            bounds,
+            ..Default::default()
+        }
+    }
+
+    fn bounds(x: i32) -> Rect {
+        Rect {
+            x,
+            y: 10,
+            width: 100,
+            height: 40,
+        }
+    }
+
+    #[test]
+    fn label_resolution_prefers_unique_actionable_controls_and_fails_closed() {
+        let query = LabelQuery::Label("Save changes".into());
+        let label = semantic_node(
+            1,
+            "AXStaticText",
+            Some("Save changes"),
+            Some(bounds(0)),
+            false,
+        );
+        let button = semantic_node(2, "AXButton", Some("Save changes"), Some(bounds(20)), false);
+
+        assert_eq!(
+            label_bounds(&[label.clone(), button.clone()], &query),
+            Ok(bounds(20))
+        );
+        assert_eq!(
+            label_bounds(std::slice::from_ref(&label), &query),
+            Err(LabelMiss::Missing)
+        );
+        assert_eq!(
+            label_bounds(
+                &[
+                    button.clone(),
+                    semantic_node(3, "AXButton", Some("Save changes"), Some(bounds(40)), false),
+                ],
+                &query
+            ),
+            Err(LabelMiss::Ambiguous)
+        );
+        assert_eq!(
+            label_bounds(
+                &[
+                    semantic_node(4, "AXButton", Some("Save changes"), None, false),
+                    semantic_node(5, "AXButton", Some("Save changes"), Some(bounds(60)), true),
+                ],
+                &query
+            ),
+            Err(LabelMiss::Missing)
+        );
+        assert_eq!(
+            label_bounds(
+                &[
+                    label,
+                    semantic_node(6, "AXButton", Some("save changes"), Some(bounds(80)), false),
+                ],
+                &LabelQuery::Label("Save changes".into())
+            ),
+            Ok(bounds(80))
+        );
+    }
+
+    #[test]
+    fn scoped_label_resolution_uses_the_unique_row_and_fails_closed() {
+        let node = |id, role, name, x, y| {
+            semantic_node(
+                id,
+                role,
+                Some(name),
+                Some(Rect {
+                    x,
+                    y,
+                    width: if role == "AXButton" { 80 } else { 90 },
+                    height: if role == "AXButton" { 40 } else { 30 },
+                }),
+                false,
+            )
+        };
+        let queue = [
+            node(1, "AXStaticText", "T-104", 10, 10),
+            node(2, "AXButton", "Edit", 300, 5),
+            node(3, "AXStaticText", "T-205", 10, 70),
+            node(4, "AXButton", "Edit", 300, 65),
+            node(5, "AXStaticText", "T-205", 10, 70),
+            node(6, "AXButton", "Edit", 300, 65),
+        ];
+        let scoped = |label: &str, within: &str| LabelQuery::Scoped {
+            label: label.into(),
+            within: within.into(),
+        };
+        let expected = Rect {
+            x: 300,
+            y: 65,
+            width: 80,
+            height: 40,
+        };
+        assert_eq!(label_bounds(&queue, &scoped("Edit", "T-205")), Ok(expected));
+        assert_eq!(
+            label_bounds(&queue, &scoped("Edit", "T-999")),
+            Err(LabelMiss::Missing)
+        );
+        assert_eq!(
+            label_bounds(
+                &[
+                    node(1, "AXStaticText", "T-205", 10, 10),
+                    node(2, "AXButton", "Edit", 300, 5),
+                    node(3, "AXStaticText", "T-205", 10, 70),
+                    node(4, "AXButton", "Edit", 300, 65),
+                ],
+                &scoped("Edit", "T-205")
+            ),
+            Err(LabelMiss::Ambiguous)
+        );
+        assert_eq!(
+            label_bounds(
+                &[
+                    node(1, "AXStaticText", "T-205", 10, 10),
+                    node(2, "AXButton", "Edit", 300, 5),
+                    node(3, "AXButton", "Edit", 300, 25),
+                ],
+                &scoped("Edit", "T-205")
+            ),
+            Err(LabelMiss::Ambiguous)
+        );
+    }
+
+    #[test]
+    fn declared_transitions_only_accept_a_clear_screen_change() {
+        let outside = Verdict::Uncertain {
+            reason: "Screen changed outside the target region".into(),
+        };
+        assert_eq!(declared_transition_verdict(false, outside.clone()), outside);
+        assert!(matches!(
+            declared_transition_verdict(true, outside),
+            Verdict::Confirmed { reason } if reason == "Declared transition changed the screen"
+        ));
+        let unchanged = Verdict::Uncertain {
+            reason: "No visible change at the target or elsewhere".into(),
+        };
+        assert_eq!(
+            declared_transition_verdict(true, unchanged.clone()),
+            unchanged
+        );
+        let contradicted = Verdict::Contradicted {
+            reason: "Region did not change".into(),
+        };
+        assert_eq!(
+            declared_transition_verdict(true, contradicted.clone()),
+            contradicted
+        );
     }
 
     #[test]

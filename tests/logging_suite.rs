@@ -529,6 +529,7 @@ fn debug_sensitive_types() {
         protected: false,
         name: Some(PRIVATE.into()),
         bounds: Some(bounds),
+        ..Default::default()
     };
     let snapshot = SemanticSnapshot {
         binding: frame.metadata.binding,

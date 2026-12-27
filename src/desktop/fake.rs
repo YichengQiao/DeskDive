@@ -23,6 +23,9 @@ struct State {
     pointer: (i32, i32),
     buttons: [bool; 2],
     recorded: Vec<Primitive>,
+    set_values: Vec<String>,
+    dialogs: Vec<(crate::control::DialogAction, Option<String>)>,
+    files: Vec<(crate::control::FileChoiceMode, Vec<String>)>,
     #[cfg(test)]
     text_units: std::collections::VecDeque<TextUnit>,
 }
@@ -77,6 +80,9 @@ impl FakeDesktop {
                 pointer: (desktop.x, desktop.y),
                 buttons: [false; 2],
                 recorded: Vec::new(),
+                set_values: Vec::new(),
+                dialogs: Vec::new(),
+                files: Vec::new(),
                 #[cfg(test)]
                 text_units: Default::default(),
             })),
@@ -116,6 +122,18 @@ impl FakeDesktop {
     /// All actionable slots, including those whose pixels have been evicted.
     pub fn observation_metadata(&self) -> Vec<ObservationMeta> {
         self.core.metadata()
+    }
+
+    pub fn set_values(&self) -> Vec<String> {
+        self.state.lock().unwrap().set_values.clone()
+    }
+
+    pub fn dialogs(&self) -> Vec<(crate::control::DialogAction, Option<String>)> {
+        self.state.lock().unwrap().dialogs.clone()
+    }
+
+    pub fn chosen_files(&self) -> Vec<(crate::control::FileChoiceMode, Vec<String>)> {
+        self.state.lock().unwrap().files.clone()
     }
 
     /// Only observations whose original raster remains resident.
@@ -382,6 +400,34 @@ impl Driver for FakeDesktop {
 
     fn record(&self, primitive: Primitive) {
         self.state.lock().unwrap().recorded.push(primitive);
+    }
+
+    async fn set_value(&self, value: &str, edge: &Action<'_, Self>) -> Result<(), DesktopError> {
+        edge.check()?;
+        edge.preflight().await?;
+        self.state.lock().unwrap().set_values.push(value.to_owned());
+        edge.dispatched();
+        Ok(())
+    }
+
+    async fn handle_dialog(
+        &self,
+        action: crate::control::DialogAction,
+        text: Option<String>,
+        _cancel: CancellationToken,
+    ) -> Result<(), DesktopError> {
+        self.state.lock().unwrap().dialogs.push((action, text));
+        Ok(())
+    }
+
+    async fn choose_file(
+        &self,
+        mode: crate::control::FileChoiceMode,
+        paths: Vec<String>,
+        _cancel: CancellationToken,
+    ) -> Result<(), DesktopError> {
+        self.state.lock().unwrap().files.push((mode, paths));
+        Ok(())
     }
 
     async fn list_windows(&self) -> Result<Option<Vec<FocusCandidate>>, DesktopError> {

@@ -18,7 +18,10 @@ use deskdive::{
         SessionState,
     },
     daemon::{DaemonServer, LocalIpcClient, spawn_ipc_server},
-    desktop::{FakeDesktop, InputKind, MonitorInfo, ObservationViewport, Primitive, Rect},
+    desktop::{
+        FakeDesktop, InputKind, MonitorInfo, MouseButton, NormPoint, ObservationViewport,
+        Primitive, Rect, WindowGeometry, WindowIdentity,
+    },
     host::{Host, HostCapabilities, IpcHost, LocalHost},
     mcp::{Dispatcher, serve_rw, serve_rw_attached, serve_rw_over_ipc},
     overlay::{FakeOverlay, NoopOverlay, PillState},
@@ -99,6 +102,13 @@ fn parse_frames(output: &[u8]) -> Vec<Value> {
             frame
         })
         .collect()
+}
+
+fn result_data(result: &Value) -> Value {
+    if let Some(data) = result.get("structuredContent") {
+        return data.clone();
+    }
+    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
 #[tokio::test]
@@ -518,17 +528,20 @@ async fn handshake_and_tool_discovery_are_one_frame_per_request_and_silent_for_n
                     json!(["automatic", "client_managed"])
                 );
                 assert_eq!(properties["post_action"]["default"], "automatic");
-                assert_eq!(properties["return_observation"]["default"], false);
+                assert_eq!(properties["return_observation"]["default"], true);
                 assert_eq!(properties["request_id"]["type"], "string");
                 assert!(properties["coordinates"].is_object());
                 for action in [
                     "text",
                     "key",
                     "click",
+                    "type_text",
                     "move",
                     "drag",
                     "scroll",
                     "inspect",
+                    "handle_dialog",
+                    "choose_file",
                     "wait",
                     "circle",
                     "box",
@@ -544,6 +557,110 @@ async fn handshake_and_tool_discovery_are_one_frame_per_request_and_silent_for_n
                         "missing action {action}"
                     );
                 }
+                for removed in ["select", "fill"] {
+                    assert!(
+                        properties["action"]["properties"].get(removed).is_none(),
+                        "stale action {removed}"
+                    );
+                }
+                let actions = &properties["action"]["properties"];
+                assert!(actions["click"]["properties"]["modifiers"].is_object());
+                assert!(actions["click"]["properties"]["transition"].is_object());
+                assert!(actions["click"]["properties"]["option"].is_object());
+                assert!(actions["type_text"]["properties"]["target"].is_object());
+                assert_eq!(
+                    actions["type_text"]["properties"]["mode"]["enum"],
+                    json!(["append", "replace", "clear"])
+                );
+                assert_eq!(
+                    actions["type_text"]["properties"]["mechanism"]["enum"],
+                    json!(["keyboard", "set_value"])
+                );
+                assert!(actions["inspect"]["properties"]["target"].is_object());
+                assert_eq!(
+                    actions["handle_dialog"]["properties"]["action"]["enum"],
+                    json!(["accept", "dismiss"])
+                );
+                assert!(actions["choose_file"]["properties"]["path"].is_object());
+                let workflow = &properties["workflow"];
+                assert_eq!(workflow["properties"]["steps"]["maxItems"], 32);
+                assert_eq!(workflow["properties"]["checkpoints"]["maxItems"], 7);
+                for step in [
+                    "move",
+                    "click",
+                    "drag",
+                    "scroll",
+                    "type_text",
+                    "press_key",
+                    "wait",
+                ] {
+                    assert!(
+                        workflow["properties"]["steps"]["items"]["properties"][step].is_object(),
+                        "missing workflow step {step}"
+                    );
+                }
+                let steps = &workflow["properties"]["steps"]["items"]["properties"];
+                for removed in ["select", "fill", "transition", "wait_for"] {
+                    assert!(
+                        steps.get(removed).is_none(),
+                        "stale workflow step {removed}"
+                    );
+                }
+                assert!(steps["click"]["properties"]["modifiers"].is_object());
+                assert!(steps["click"]["properties"]["transition"].is_object());
+                assert!(steps["click"]["properties"]["option"].is_object());
+                assert_eq!(steps["click"]["properties"]["count"]["maximum"], 3);
+                assert!(steps["type_text"]["properties"]["target"].is_object());
+                assert!(steps["type_text"]["properties"]["mode"].is_object());
+                assert!(steps["type_text"]["properties"]["mechanism"].is_object());
+                assert_eq!(
+                    steps["wait"]["properties"]["until"]["properties"]["condition"]["enum"],
+                    json!([
+                        "exists",
+                        "absent",
+                        "enabled",
+                        "disabled",
+                        "checked",
+                        "unchecked",
+                        "selected",
+                        "unselected",
+                        "expanded",
+                        "collapsed",
+                        "focused",
+                        "unfocused",
+                        "value",
+                        "stable"
+                    ])
+                );
+                let target_props = &steps["drag"]["properties"]["from"]["properties"];
+                for field in [
+                    "label", "within", "role", "name", "value", "nth", "state", "row", "column",
+                    "anchor", "relation",
+                ] {
+                    assert!(
+                        target_props[field].is_object(),
+                        "missing target field {field}"
+                    );
+                }
+                assert_eq!(
+                    target_props["state"]["enum"],
+                    json!([
+                        "enabled",
+                        "disabled",
+                        "checked",
+                        "unchecked",
+                        "selected",
+                        "unselected",
+                        "expanded",
+                        "collapsed",
+                        "focused",
+                        "unfocused"
+                    ])
+                );
+                assert_eq!(
+                    target_props["relation"]["enum"],
+                    json!(["above", "below", "left", "right", "same_row", "same_column"])
+                );
             } else {
                 assert!(properties.get("post_action").is_none());
                 assert!(properties.get("return_observation").is_none());
@@ -2144,6 +2261,7 @@ async fn semantic_only_negotiation_never_falls_back_to_images_or_replaces_a_crop
                                     protected: false,
                                     name: Some("Draft".into()),
                                     bounds: None,
+                                    ..Default::default()
                                 }],
                                 truncated: false,
                             },
@@ -2644,7 +2762,7 @@ async fn a_returned_post_frame_is_the_next_implicit_action_target() {
                 .unwrap();
         let id = meta["observation"]["observation_id"].as_u64().unwrap();
         assert_eq!(id, 2);
-        let click = &replies[2]["result"]["structuredContent"];
+        let click = result_data(&replies[2]["result"]);
         assert_eq!(click["status"], "executed", "{click}");
         assert_eq!(click["observation_id"], id);
         assert_eq!(io.applied.lock().unwrap()[1].0, id);
@@ -2666,7 +2784,7 @@ async fn unconfirmed_keyboard_actions_keep_the_dispatch_observation_and_forbid_r
                 ],
             )
             .await;
-            let data = &replies[1]["result"]["structuredContent"];
+            let data = result_data(&replies[1]["result"]);
             assert_eq!(data["status"], "applied_unverified", "{data}");
             assert_eq!(data["retryable"], false);
             let applied = io.applied.lock().unwrap();
@@ -2706,18 +2824,25 @@ async fn correlated_mcp_actions_replay_the_original_source_and_reject_changed_pa
             call(7, "session_status", json!({"get_result":"1"})),
         ];
         let replies = exchange_on(&control, remote, &requests).await;
-        let applied = &replies[1]["result"];
-        assert_eq!(
-            applied["structuredContent"]["status"], "applied_unverified",
-            "{applied}"
-        );
-        assert_eq!(applied["structuredContent"]["observation_id"], 1);
+        let applied = result_data(&replies[1]["result"]);
+        assert_eq!(applied["status"], "applied_unverified", "{applied}");
+        assert_eq!(applied["observation_id"], 1);
         let fresh: Value =
             serde_json::from_str(replies[3]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert!(fresh["observation_id"].as_u64().unwrap() > 1);
+        let mut receipt = applied.clone();
+        if let Some(receipt) = receipt.as_object_mut() {
+            receipt.remove("observation");
+            receipt.remove("active_window");
+        }
         for index in [2, 4, 6] {
-            assert_eq!(&replies[index]["result"], applied);
+            let mut replay = result_data(&replies[index]["result"]);
+            if let Some(replay) = replay.as_object_mut() {
+                replay.remove("observation");
+                replay.remove("active_window");
+            }
+            assert_eq!(replay, receipt);
         }
         assert_eq!(replies[5]["result"]["isError"], true);
         assert_eq!(
@@ -2998,7 +3123,7 @@ async fn implicit_mcp_actions_use_the_client_capture_during_model_dialogue() {
     let client_id = meta["observation_id"].as_u64().unwrap();
     assert_ne!(model_id, client_id);
     assert_eq!(
-        messages[1]["result"]["structuredContent"]["status"],
+        result_data(&messages[1]["result"])["status"],
         "applied_unverified"
     );
     assert_eq!(
@@ -3042,7 +3167,7 @@ async fn observe_returns_a_jpeg_and_an_envelope_that_fences_act_and_annotate() {
     );
     assert_eq!(replies[1]["result"]["structuredContent"]["status"], "nack");
     assert_eq!(
-        replies[2]["result"]["structuredContent"]["status"],
+        result_data(&replies[2]["result"])["status"],
         "applied_unverified"
     );
     assert_eq!(
@@ -3568,7 +3693,7 @@ async fn partial_holds_and_uncertain_writes_keep_receipts_even_when_cleanup_fail
             ))
             .await
             .unwrap();
-        let data = &result["result"]["structuredContent"];
+        let data = result_data(&result["result"]);
         assert_eq!(data["status"], "applied_unverified", "{result}");
         assert_eq!(data["retryable"], false);
         assert!(data["observation_id"].is_number());
@@ -3584,7 +3709,11 @@ async fn partial_holds_and_uncertain_writes_keep_receipts_even_when_cleanup_fail
             ))
             .await
             .unwrap();
-        assert_eq!(lookup["result"], result["result"]);
+        let mut expected = data;
+        if let Some(expected) = expected.as_object_mut() {
+            expected.remove("observation_error");
+        }
+        assert_eq!(result_data(&lookup["result"]), expected);
         assert!(desktop.held_inputs().unwrap().clear());
         assert_eq!(
             desktop
@@ -4006,7 +4135,7 @@ async fn invalid_roi_on_another_monitor_keeps_the_last_visible_action_frame() {
         &replies[2]["result"]["structuredContent"]["observation_id"],
         id
     );
-    let receipt = &replies[3]["result"]["structuredContent"];
+    let receipt = result_data(&replies[3]["result"]);
     assert_eq!(receipt["status"], "applied_unverified");
     assert_eq!(&receipt["observation_id"], id);
     assert_eq!(desktop.recorded(), vec![Primitive::Text("seen".into())]);
@@ -4366,7 +4495,8 @@ async fn pointer_actions_map_a_point_in_the_observed_monitor_frame() {
     )
     .await;
     assert_eq!(
-        moved[0]["result"]["structuredContent"]["status"], "executed",
+        result_data(&moved[0]["result"])["status"],
+        "executed",
         "{moved:?}"
     );
     let after_move = pointer().await;
@@ -4384,7 +4514,8 @@ async fn pointer_actions_map_a_point_in_the_observed_monitor_frame() {
         )],
     )
     .await;
-    let status = &clicked[0]["result"]["structuredContent"]["status"];
+    let clicked_data = result_data(&clicked[0]["result"]);
+    let status = &clicked_data["status"];
     assert!(status == "executed" || status == "verified", "{clicked:?}");
     let after_click = pointer().await;
     assert_eq!(after_click, (100, 50), "click maps on monitor A");
@@ -5672,6 +5803,1002 @@ async fn workflow_images_are_ordered_and_only_the_terminal_frame_binds_the_next_
 }
 
 #[tokio::test]
+async fn workflow_drag_uses_the_guarded_drag_path_and_continues() {
+    for same_window in [true, false] {
+        let io = Arc::new(Harness::default());
+        let hit = |id: &str| WindowIdentity {
+            id: id.into(),
+            app: Some("Editor".into()),
+            process_id: None,
+            lifetime: None,
+        };
+        io.hits.lock().unwrap().extend([
+            ((140, 250), hit("0")),
+            ((459, 250), hit(if same_window { "0" } else { "1" })),
+        ]);
+        let control = io.start().await;
+        let host = LocalHost::new(control.clone());
+        let dispatcher = Dispatcher::new(&host);
+        dispatcher
+            .dispatch(call(1, "desktop_observe", json!({})))
+            .await
+            .unwrap();
+        let result = dispatcher
+            .dispatch(workflow_request(
+                json!([
+                    {"drag":{"from":{"point":{"x":0.25,"y":0.5}},"to":{"point":{"x":0.75,"y":0.5}}}},
+                    {"press_key":{"chord":["a"]}}
+                ]),
+                json!([]),
+                false,
+            ))
+            .await
+            .unwrap();
+        let outcome = &result["result"]["structuredContent"]["outcome"];
+        if same_window {
+            assert_eq!(outcome["completed_steps"], 2, "{result}");
+            let applied = io.applied.lock().unwrap();
+            assert!(
+                matches!(
+                    &applied[0],
+                    (
+                        _,
+                        Primitive::Drag {
+                            from,
+                            to,
+                            button: MouseButton::Left
+                        }
+                    ) if *from == NormPoint { x: 0.25, y: 0.5 }
+                        && *to == NormPoint { x: 0.75, y: 0.5 }
+                ),
+                "{applied:?}"
+            );
+            assert!(matches!(applied.last(), Some((_, Primitive::Key { .. }))));
+            let probes = io.probes.lock().unwrap();
+            assert!(probes.contains(&Some((140, 250))), "{probes:?}");
+            assert!(probes.contains(&Some((459, 250))), "{probes:?}");
+        } else {
+            assert_eq!(outcome["status"], "aborted", "{result}");
+            assert_eq!(outcome["completed_steps"], 0, "{result}");
+            assert!(io.applied.lock().unwrap().is_empty());
+        }
+        dispatcher.retire().await;
+        control.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn workflow_transition_option_and_type_text_execute_as_guarded_steps() {
+    let io = Arc::new(Harness::default());
+    let hit = WindowIdentity {
+        id: "0".into(),
+        app: Some("Editor".into()),
+        process_id: None,
+        lifetime: None,
+    };
+    io.hits
+        .lock()
+        .unwrap()
+        .extend([((300, 250), hit.clone()), ((140, 250), hit)]);
+    let control = io.start().await;
+    let provider = Arc::new(semantic_fixture::Provider::default());
+    provider.snapshot_mode.store(2, Ordering::SeqCst);
+    *provider.option_name.lock().unwrap() = "North".into();
+    let host = LocalHost::new(control.clone()).with_semantic_provider(provider);
+    let dispatcher = Dispatcher::new(&host);
+    for args in [json!({}), json!({"include_image":false})] {
+        dispatcher
+            .dispatch(call(1, "desktop_observe", args))
+            .await
+            .unwrap();
+    }
+    let result = dispatcher
+        .dispatch(workflow_request(
+            json!([
+                {"click":{"target":{"point":{"x":0.5,"y":0.5}},"transition":true}},
+                {"wait":{"ms":50}},
+                {"click":{"target":{"point":{"x":0.25,"y":0.5}},"option":"North"}},
+                {"type_text":{"target":{"point":{"x":0.5,"y":0.5}},"text":"hello"}}
+            ]),
+            json!([]),
+            false,
+        ))
+        .await
+        .unwrap();
+    let outcome = &result["result"]["structuredContent"]["outcome"];
+    assert_eq!(outcome["completed_steps"], 4, "{result}");
+    {
+        let applied = io.applied.lock().unwrap();
+        assert_eq!(applied.len(), 6, "{applied:?}");
+        assert!(matches!(applied[0].1, Primitive::Click { .. }));
+        assert!(matches!(applied[1].1, Primitive::Click { .. }));
+        assert!(matches!(&applied[2].1, Primitive::Text(text) if text == "North"));
+        assert!(matches!(&applied[3].1, Primitive::Key { chord } if chord == &["Return"]));
+        assert!(matches!(applied[4].1, Primitive::Click { .. }));
+        assert!(matches!(&applied[5].1, Primitive::Text(text) if text == "hello"));
+    }
+    dispatcher.retire().await;
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn workflow_option_and_type_text_refuse_protected_entry_before_typing() {
+    for (option, step) in [
+        (
+            true,
+            json!({"click":{"target":{"point":{"x":0.25,"y":0.5}},"option":"secret-option"}}),
+        ),
+        (
+            false,
+            json!({"type_text":{"target":{"point":{"x":0.25,"y":0.5}},"text":"secret-value","mode":"replace"}}),
+        ),
+    ] {
+        let io = Arc::new(Harness {
+            entry: Some(deskdive::desktop::TextEntryEvidence::Protected),
+            ..Default::default()
+        });
+        io.hits.lock().unwrap().insert(
+            (140, 250),
+            WindowIdentity {
+                id: "0".into(),
+                app: Some("Editor".into()),
+                process_id: None,
+                lifetime: None,
+            },
+        );
+        let control = io.start().await;
+        let provider = Arc::new(semantic_fixture::Provider::default());
+        provider.snapshot_mode.store(2, Ordering::SeqCst);
+        if option {
+            *provider.option_name.lock().unwrap() = "secret-option".into();
+        }
+        let host = LocalHost::new(control.clone()).with_semantic_provider(provider);
+        let dispatcher = Dispatcher::new(&host);
+        for args in [json!({}), json!({"include_image":false})] {
+            dispatcher
+                .dispatch(call(1, "desktop_observe", args))
+                .await
+                .unwrap();
+        }
+        let result = dispatcher
+            .dispatch(workflow_request(
+                json!([step, {"press_key":{"chord":["a"]}}]),
+                json!([]),
+                false,
+            ))
+            .await
+            .unwrap();
+        let outcome = &result["result"]["structuredContent"]["outcome"];
+        assert_eq!(outcome["reason"], "protected_entry", "{result}");
+        assert_eq!(outcome["completed_steps"], 0, "{result}");
+        assert!(!result.to_string().contains("secret-"));
+        {
+            let applied = io.applied.lock().unwrap();
+            assert!(
+                applied
+                    .iter()
+                    .all(|(_, p)| matches!(p, Primitive::Click { .. }))
+            );
+            assert_eq!(applied.len(), usize::from(option), "{applied:?}");
+        }
+        dispatcher.retire().await;
+        control.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn workflow_wait_for_checks_fresh_semantics_before_dispatching_the_tail() {
+    for (label, expected_steps) in [("Format", 3), ("fixture private name", 1), ("Missing", 1)] {
+        let io = Arc::new(Harness::default());
+        io.hits.lock().unwrap().insert(
+            (25, 30),
+            WindowIdentity {
+                id: "0".into(),
+                app: Some("Editor".into()),
+                process_id: None,
+                lifetime: None,
+            },
+        );
+        let control = io.start().await;
+        let provider = Arc::new(semantic_fixture::Provider::default());
+        provider.snapshot_mode.store(2, Ordering::SeqCst);
+        provider.format_visible_from.store(3, Ordering::SeqCst);
+        let host = LocalHost::new(control.clone()).with_semantic_provider(provider.clone());
+        let dispatcher = Dispatcher::new(&host);
+        for args in [json!({}), json!({"include_image":false})] {
+            let observed = dispatcher
+                .dispatch(call(1, "desktop_observe", args))
+                .await
+                .unwrap();
+            assert!(observed["result"].is_object(), "{observed}");
+        }
+        let response = dispatcher
+            .dispatch(workflow_request(
+                json!([
+                    {"press_key":{"chord":["Down"]}},
+                    {"wait":{"ms":200,"until":{"target":{"label":label},"condition":"exists"}}},
+                    {"press_key":{"chord":["a"]}}
+                ]),
+                json!([]),
+                false,
+            ))
+            .await
+            .unwrap();
+        let outcome = &response["result"]["structuredContent"]["outcome"];
+        assert_eq!(outcome["completed_steps"], expected_steps, "{response}");
+        assert_eq!(response["result"]["isError"], expected_steps == 1);
+        assert!(provider.snapshots.load(Ordering::SeqCst) >= 3);
+        let acts = io.applied.lock().unwrap().len();
+        assert_eq!(acts, if expected_steps == 3 { 2 } else { 1 });
+        dispatcher.retire().await;
+        control.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn workflow_wait_for_without_semantic_context_refuses_before_any_input() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let host = LocalHost::new(control.clone());
+    let dispatcher = Dispatcher::new(&host);
+    dispatcher
+        .dispatch(call(1, "desktop_observe", json!({})))
+        .await
+        .unwrap();
+    let response = dispatcher
+        .dispatch(workflow_request(
+            json!([
+                {"press_key":{"chord":["Down"]}},
+                {"wait":{"ms":200,"until":{"target":{"label":"Format"},"condition":"exists"}}}
+            ]),
+            json!([]),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        response["result"]["structuredContent"]["state"]["refused"], "stale_context",
+        "{response}"
+    );
+    assert!(io.applied.lock().unwrap().is_empty());
+    dispatcher.retire().await;
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn workflow_wait_for_wrong_window_readiness_refuses_before_any_input() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let provider = Arc::new(semantic_fixture::Provider::default());
+    provider.snapshot_mode.store(2, Ordering::SeqCst);
+    provider.wrong_window.store(true, Ordering::SeqCst);
+    let host = LocalHost::new(control.clone()).with_semantic_provider(provider.clone());
+    let dispatcher = Dispatcher::new(&host);
+    for args in [json!({}), json!({"include_image":false})] {
+        let observed = dispatcher
+            .dispatch(call(1, "desktop_observe", args))
+            .await
+            .unwrap();
+        assert!(observed["result"].is_object(), "{observed}");
+    }
+    let response = dispatcher
+        .dispatch(workflow_request(
+            json!([
+                {"press_key":{"chord":["Down"]}},
+                {"wait":{"ms":200,"until":{"target":{"label":"Format"},"condition":"exists"}}}
+            ]),
+            json!([]),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        response["result"]["structuredContent"]["state"]["refused"], "stale_context",
+        "{response}"
+    );
+    assert!(io.applied.lock().unwrap().is_empty());
+    dispatcher.retire().await;
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn workflow_wait_until_requires_unique_visible_untruncated_target() {
+    let editor = || WindowIdentity {
+        id: "0".into(),
+        app: Some("Editor".into()),
+        process_id: None,
+        lifetime: None,
+    };
+    for case in [
+        "exact",
+        "case_mismatch",
+        "padded_label",
+        "padded_node",
+        "duplicate",
+        "protected",
+        "truncated",
+        "clipped",
+        "occluded",
+    ] {
+        let io = Arc::new(Harness::default());
+        io.hits.lock().unwrap().insert((25, 30), editor());
+        let control = io.start().await;
+        let provider = Arc::new(semantic_fixture::Provider::default());
+        provider.snapshot_mode.store(2, Ordering::SeqCst);
+        provider.format_visible_from.store(3, Ordering::SeqCst);
+        let label = match case {
+            "exact" => "Format",
+            "case_mismatch" => "format",
+            "padded_label" => " Format ",
+            "padded_node" => {
+                *provider.format_name.lock().unwrap() = " Format ".into();
+                "Format"
+            }
+            "duplicate" => {
+                provider.duplicate_format.store(true, Ordering::SeqCst);
+                "Format"
+            }
+            "protected" => {
+                provider.protected_format.store(true, Ordering::SeqCst);
+                "Format"
+            }
+            "truncated" => {
+                provider.truncated_snapshot.store(true, Ordering::SeqCst);
+                "Format"
+            }
+            "clipped" => {
+                for id in 1..=32 {
+                    io.geometry.lock().unwrap().insert(
+                        id,
+                        WindowGeometry {
+                            outer_bounds: Rect {
+                                x: -20,
+                                y: 10,
+                                width: 640,
+                                height: 480,
+                            },
+                            visible_frame_bounds: Some(Rect {
+                                x: 0,
+                                y: 0,
+                                width: 20,
+                                height: 20,
+                            }),
+                        },
+                    );
+                }
+                "Format"
+            }
+            "occluded" => {
+                io.hits.lock().unwrap().insert(
+                    (25, 30),
+                    WindowIdentity {
+                        id: "other".into(),
+                        app: Some("Other".into()),
+                        process_id: None,
+                        lifetime: None,
+                    },
+                );
+                "Format"
+            }
+            _ => unreachable!(),
+        };
+        let host = LocalHost::new(control.clone()).with_semantic_provider(provider.clone());
+        let dispatcher = Dispatcher::new(&host);
+        for args in [json!({}), json!({"include_image":false})] {
+            let observed = dispatcher
+                .dispatch(call(1, "desktop_observe", args))
+                .await
+                .unwrap();
+            assert!(observed["result"].is_object(), "{observed}");
+        }
+        let response = dispatcher
+            .dispatch(workflow_request(
+                json!([
+                    {"press_key":{"chord":["Down"]}},
+                    {"wait":{"ms":200,"until":{"target":{"label":label},"condition":"exists"}}},
+                    {"press_key":{"chord":["a"]}}
+                ]),
+                json!([]),
+                false,
+            ))
+            .await
+            .unwrap();
+        let outcome = &response["result"]["structuredContent"]["outcome"];
+        let expected = if matches!(
+            case,
+            "duplicate" | "protected" | "truncated" | "clipped" | "occluded"
+        ) {
+            1
+        } else {
+            3
+        };
+        assert_eq!(outcome["completed_steps"], expected, "{case}: {response}");
+        assert_eq!(
+            response["result"]["isError"],
+            expected == 1,
+            "{case}: {response}"
+        );
+        if expected == 1 {
+            assert_eq!(outcome["status"], "aborted", "{case}: {response}");
+            assert_eq!(
+                outcome["reason"], "Workflow wait condition not confirmed",
+                "{case}: {response}"
+            );
+        }
+        {
+            let applied = io.applied.lock().unwrap();
+            assert_eq!(applied.len(), if expected == 3 { 2 } else { 1 }, "{case}");
+            if expected == 3 {
+                assert!(
+                    applied
+                        .iter()
+                        .all(|(_, primitive)| matches!(primitive, Primitive::Key { .. })),
+                    "{case}: {applied:?}"
+                );
+            }
+        }
+        dispatcher.retire().await;
+        control.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn workflow_wait_for_refuses_semantic_readiness_from_another_connection() {
+    let io = Arc::new(Harness::default());
+    io.hits.lock().unwrap().insert(
+        (25, 30),
+        WindowIdentity {
+            id: "0".into(),
+            app: Some("Editor".into()),
+            process_id: None,
+            lifetime: None,
+        },
+    );
+    let control = io.start().await;
+    let provider = Arc::new(semantic_fixture::Provider::default());
+    provider.snapshot_mode.store(2, Ordering::SeqCst);
+    let host = LocalHost::new(control.clone()).with_semantic_provider(provider);
+    let first = Dispatcher::new(&host);
+    for args in [json!({}), json!({"include_image":false})] {
+        let observed = first
+            .dispatch(call(1, "desktop_observe", args))
+            .await
+            .unwrap();
+        assert!(observed["result"].is_object(), "{observed}");
+    }
+    let second = Dispatcher::new(&host);
+    second
+        .dispatch(call(1, "desktop_observe", json!({})))
+        .await
+        .unwrap();
+    let response = second
+        .dispatch(workflow_request(
+            json!([
+                {"press_key":{"chord":["Down"]}},
+                {"wait":{"ms":200,"until":{"target":{"label":"Format"},"condition":"exists"}}}
+            ]),
+            json!([]),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        response["result"]["structuredContent"]["state"]["refused"], "stale_context",
+        "{response}"
+    );
+    assert!(io.applied.lock().unwrap().is_empty());
+    second.retire().await;
+    first.retire().await;
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn workflow_wait_for_accepts_semantic_before_full_image() {
+    for semantic_first in [false, true] {
+        let io = Arc::new(Harness::default());
+        io.hits.lock().unwrap().insert(
+            (25, 30),
+            WindowIdentity {
+                id: "0".into(),
+                app: Some("Editor".into()),
+                process_id: None,
+                lifetime: None,
+            },
+        );
+        let control = io.start().await;
+        let provider = Arc::new(semantic_fixture::Provider::default());
+        provider.snapshot_mode.store(2, Ordering::SeqCst);
+        provider.format_visible_from.store(2, Ordering::SeqCst);
+        let host = LocalHost::new(control.clone()).with_semantic_provider(provider);
+        let dispatcher = Dispatcher::new(&host);
+        let observations = if semantic_first {
+            [json!({"include_image":false}), json!({})]
+        } else {
+            [json!({}), json!({"include_image":false})]
+        };
+        for args in observations {
+            let observed = dispatcher
+                .dispatch(call(1, "desktop_observe", args))
+                .await
+                .unwrap();
+            assert!(observed["result"].is_object(), "{observed}");
+        }
+        let response = dispatcher
+            .dispatch(workflow_request(
+                json!([
+                    {"press_key":{"chord":["Down"]}},
+                    {"wait":{"ms":200,"until":{"target":{"label":"Format"},"condition":"exists"}}},
+                    {"press_key":{"chord":["a"]}}
+                ]),
+                json!([]),
+                false,
+            ))
+            .await
+            .unwrap();
+        let outcome = &response["result"]["structuredContent"]["outcome"];
+        assert_eq!(
+            outcome["completed_steps"], 3,
+            "semantic_first={semantic_first}: {response}"
+        );
+        assert_eq!(io.applied.lock().unwrap().len(), 2);
+        dispatcher.retire().await;
+        control.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn workflow_interrupted_drag_releases_inputs_and_cancels_the_tail() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
+    use tokio::time::{Duration, timeout};
+
+    let io = Arc::new(Harness::default());
+    io.stall_drag.store(true, Ordering::Relaxed);
+    let hit = WindowIdentity {
+        id: "0".into(),
+        app: Some("Editor".into()),
+        process_id: None,
+        lifetime: None,
+    };
+    io.hits
+        .lock()
+        .unwrap()
+        .extend([((140, 250), hit.clone()), ((459, 250), hit)]);
+    let control = io.start().await;
+    let (client, server) = duplex(4096);
+    let (reader, writer) = tokio::io::split(server);
+    let task = tokio::spawn(serve_rw(control.clone(), BufReader::new(reader), writer));
+    let (client_read, mut client_write) = tokio::io::split(client);
+    let mut lines = BufReader::new(client_read).lines();
+    client_write
+        .write_all(format!("{}\n", call(1, "desktop_observe", json!({}))).as_bytes())
+        .await
+        .unwrap();
+    let observed: Value = serde_json::from_str(
+        &timeout(Duration::from_secs(1), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(observed["result"].is_object(), "{observed}");
+    let workflow = workflow_request(
+        json!([
+            {"drag":{"from":{"point":{"x":0.25,"y":0.5}},"to":{"point":{"x":0.75,"y":0.5}}}},
+            {"press_key":{"chord":["a"]}}
+        ]),
+        json!([]),
+        false,
+    );
+    client_write
+        .write_all(format!("{workflow}\n").as_bytes())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(1), async {
+        while !io.trace.lock().unwrap().contains(&"holding") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    client_write
+        .write_all(format!("{}\n", call(3, "session_stop", json!({}))).as_bytes())
+        .await
+        .unwrap();
+    let mut responses = Vec::new();
+    for _ in 0..2 {
+        let line = timeout(Duration::from_secs(1), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        responses.push(serde_json::from_str::<Value>(&line).unwrap());
+    }
+    responses.sort_by_key(|r| r["id"].as_u64().unwrap());
+    let outcome = &responses[0]["result"]["structuredContent"]["outcome"];
+    assert_eq!(
+        responses[0]["result"]["isError"], true,
+        "{:?}",
+        responses[0]
+    );
+    assert_eq!(outcome["status"], "aborted", "{:?}", responses[0]);
+    assert_eq!(outcome["completed_steps"], 0, "{:?}", responses[0]);
+    assert_eq!(outcome["planned_steps"], 2, "{:?}", responses[0]);
+    assert_eq!(outcome["state"], "terminated", "{:?}", responses[0]);
+    assert_eq!(outcome["reason"], "surface_revoked", "{:?}", responses[0]);
+    assert_eq!(
+        responses[1]["result"]["structuredContent"]["state"], "terminated",
+        "{:?}",
+        responses[1]
+    );
+    assert!(io.applied.lock().unwrap().is_empty());
+    {
+        let trace = io.trace.lock().unwrap();
+        assert!(trace.contains(&"holding"), "{trace:?}");
+        assert!(trace.contains(&"release"), "{trace:?}");
+    }
+    drop(client_write);
+    drop(lines);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn standalone_inspect_returns_structured_state_without_mutation() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let provider = Arc::new(semantic_fixture::Provider::default());
+    provider.snapshot_mode.store(2, Ordering::SeqCst);
+    *provider.target_value.lock().unwrap() = Some("draft".into());
+    let host = LocalHost::new(control.clone()).with_semantic_provider(provider);
+    let dispatcher = Dispatcher::new(&host);
+    for args in [json!({}), json!({"include_image":false})] {
+        dispatcher
+            .dispatch(call(1, "desktop_observe", args))
+            .await
+            .unwrap();
+    }
+    let result = dispatcher
+        .dispatch(call(
+            3,
+            "desktop_act",
+            json!({"action":{"inspect":{"target":{"label":"Field"}}}}),
+        ))
+        .await
+        .unwrap();
+    let data = &result["result"]["structuredContent"];
+    assert_eq!(data["status"], "inspected", "{result}");
+    assert_eq!(data["inspection"]["role"], "text field", "{result}");
+    assert_eq!(data["inspection"]["name"], "Field", "{result}");
+    assert_eq!(data["inspection"]["value"], "draft", "{result}");
+    assert!(
+        data["inspection"]["bounds"]["width"].is_number(),
+        "{result}"
+    );
+    assert!(io.applied.lock().unwrap().is_empty());
+    dispatcher.retire().await;
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn standalone_dialog_and_file_require_a_confirmed_dialog_and_record_receipts() {
+    let io = Arc::new(Harness::default());
+    let mut cfg = config();
+    cfg.review_policy = ReviewPolicy::Unattended;
+    let control = io.start_with_config(cfg).await;
+    let provider = Arc::new(semantic_fixture::Provider::default());
+    provider.snapshot_mode.store(2, Ordering::SeqCst);
+    provider.dialog_visible.store(true, Ordering::SeqCst);
+    let host = LocalHost::new(control.clone()).with_semantic_provider(provider);
+    let dispatcher = Dispatcher::new(&host);
+    for args in [json!({}), json!({"include_image":false})] {
+        dispatcher
+            .dispatch(call(1, "desktop_observe", args))
+            .await
+            .unwrap();
+    }
+    let accepted = dispatcher
+        .dispatch(call(
+            4,
+            "desktop_act",
+            json!({"action":{"handle_dialog":{"action":"accept","text":"ok"}}}),
+        ))
+        .await
+        .unwrap();
+    let data = &accepted["result"]["structuredContent"];
+    assert_eq!(data["status"], "applied_unverified", "{accepted}");
+    assert!(
+        data["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Dialog accept with prompt text")
+    );
+    assert_eq!(
+        io.dialogs.lock().unwrap().as_slice(),
+        &[(deskdive::control::DialogAction::Accept, Some("ok".into()))]
+    );
+
+    for args in [json!({}), json!({"include_image":false})] {
+        dispatcher
+            .dispatch(call(1, "desktop_observe", args))
+            .await
+            .unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.txt");
+    let chosen = dispatcher
+        .dispatch(call(
+            5,
+            "desktop_act",
+            json!({"action":{"choose_file":{"mode":"save","path":path.to_string_lossy()}}}),
+        ))
+        .await
+        .unwrap();
+    let data = &chosen["result"]["structuredContent"];
+    assert_eq!(data["status"], "applied_unverified", "{chosen}");
+    assert!(
+        data["reason"]
+            .as_str()
+            .unwrap()
+            .contains("File chooser Save dispatched")
+    );
+    assert_eq!(
+        io.chosen_files.lock().unwrap().as_slice(),
+        &[(
+            deskdive::control::FileChoiceMode::Save,
+            vec![path.to_string_lossy().to_string()]
+        )]
+    );
+    dispatcher.retire().await;
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn standalone_dialog_refuses_when_no_foreground_dialog_is_confirmed() {
+    let io = Arc::new(Harness::default());
+    let mut cfg = config();
+    cfg.review_policy = ReviewPolicy::Unattended;
+    let control = io.start_with_config(cfg).await;
+    let provider = Arc::new(semantic_fixture::Provider::default());
+    provider.snapshot_mode.store(2, Ordering::SeqCst);
+    let host = LocalHost::new(control.clone()).with_semantic_provider(provider);
+    let dispatcher = Dispatcher::new(&host);
+    for args in [json!({}), json!({"include_image":false})] {
+        dispatcher
+            .dispatch(call(1, "desktop_observe", args))
+            .await
+            .unwrap();
+    }
+    let refused = dispatcher
+        .dispatch(call(
+            3,
+            "desktop_act",
+            json!({"action":{"handle_dialog":{"action":"accept"}}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(
+        refused["result"]["structuredContent"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("No active dialog"),
+        "{refused}"
+    );
+    assert!(io.dialogs.lock().unwrap().is_empty());
+    dispatcher.retire().await;
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn workflow_click_option_fails_closed_for_missing_disabled_and_ambiguous_options() {
+    for (case, reason) in [
+        ("missing", "Click option was not found"),
+        ("disabled", "Click option is disabled"),
+        ("ambiguous", "Click option is ambiguous"),
+    ] {
+        let io = Arc::new(Harness::default());
+        io.hits.lock().unwrap().insert(
+            (140, 250),
+            WindowIdentity {
+                id: "0".into(),
+                app: Some("Editor".into()),
+                process_id: None,
+                lifetime: None,
+            },
+        );
+        let control = io.start().await;
+        let provider = Arc::new(semantic_fixture::Provider::default());
+        provider.snapshot_mode.store(2, Ordering::SeqCst);
+        if case != "missing" {
+            *provider.option_name.lock().unwrap() = "North".into();
+        }
+        provider
+            .option_disabled
+            .store(case == "disabled", Ordering::SeqCst);
+        provider
+            .option_duplicate
+            .store(case == "ambiguous", Ordering::SeqCst);
+        let host = LocalHost::new(control.clone()).with_semantic_provider(provider);
+        let dispatcher = Dispatcher::new(&host);
+        for args in [json!({}), json!({"include_image":false})] {
+            dispatcher
+                .dispatch(call(1, "desktop_observe", args))
+                .await
+                .unwrap();
+        }
+        let response = dispatcher
+            .dispatch(workflow_request(
+                json!([
+                    {"click":{"target":{"point":{"x":0.25,"y":0.5}},"option":"North"}},
+                    {"press_key":{"chord":["a"]}}
+                ]),
+                json!([]),
+                false,
+            ))
+            .await
+            .unwrap();
+        let outcome = &response["result"]["structuredContent"]["outcome"];
+        assert_eq!(outcome["completed_steps"], 0, "{case}: {response}");
+        assert!(
+            outcome["reason"].as_str().unwrap().contains(reason),
+            "{case}: {response}"
+        );
+        dispatcher.retire().await;
+        control.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn workflow_type_text_clear_replace_and_set_value_are_explicit() {
+    let io = Arc::new(Harness::default());
+    io.hits.lock().unwrap().insert(
+        (140, 250),
+        WindowIdentity {
+            id: "0".into(),
+            app: Some("Editor".into()),
+            process_id: None,
+            lifetime: None,
+        },
+    );
+    let control = io.start().await;
+    let provider = Arc::new(semantic_fixture::Provider::default());
+    provider.snapshot_mode.store(2, Ordering::SeqCst);
+    let host = LocalHost::new(control.clone()).with_semantic_provider(provider);
+    let dispatcher = Dispatcher::new(&host);
+    for args in [json!({}), json!({"include_image":false})] {
+        dispatcher
+            .dispatch(call(1, "desktop_observe", args))
+            .await
+            .unwrap();
+    }
+    let response = dispatcher
+        .dispatch(workflow_request(
+            json!([
+                {"type_text":{"target":{"point":{"x":0.25,"y":0.5}},"text":"hello","mode":"replace"}},
+                {"type_text":{"target":{"point":{"x":0.25,"y":0.5}},"text":"","mode":"clear"}}
+            ]),
+            json!([]),
+            false,
+        ))
+        .await
+        .unwrap();
+    let outcome = &response["result"]["structuredContent"]["outcome"];
+    assert_eq!(outcome["completed_steps"], 2, "{response}");
+    let applied = io.applied.lock().unwrap().clone();
+    assert!(
+        applied
+            .iter()
+            .any(|(_, p)| matches!(p, Primitive::Key { chord } if chord.iter().any(|k| k.eq_ignore_ascii_case("a"))))
+    );
+    assert!(
+        applied
+            .iter()
+            .any(|(_, p)| matches!(p, Primitive::Key { chord } if chord == &["Backspace"]))
+    );
+    assert!(
+        applied
+            .iter()
+            .any(|(_, p)| matches!(p, Primitive::Text(text) if text == "hello"))
+    );
+    dispatcher.retire().await;
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn workflow_type_text_set_value_uses_accessibility_write_and_checks_value() {
+    let io = Arc::new(Harness::default());
+    io.hits.lock().unwrap().insert(
+        (140, 250),
+        WindowIdentity {
+            id: "0".into(),
+            app: Some("Editor".into()),
+            process_id: None,
+            lifetime: None,
+        },
+    );
+    let control = io.start().await;
+    let provider = Arc::new(semantic_fixture::Provider::default());
+    provider.snapshot_mode.store(2, Ordering::SeqCst);
+    *provider.target_value.lock().unwrap() = Some("draft".into());
+    let host = LocalHost::new(control.clone()).with_semantic_provider(provider);
+    let dispatcher = Dispatcher::new(&host);
+    for args in [json!({}), json!({"include_image":false})] {
+        dispatcher
+            .dispatch(call(1, "desktop_observe", args))
+            .await
+            .unwrap();
+    }
+    let response = dispatcher
+        .dispatch(workflow_request(
+            json!([
+                {"type_text":{"target":{"label":"Field"},"text":"draft","mode":"replace","mechanism":"set_value"}}
+            ]),
+            json!([]),
+            false,
+        ))
+        .await
+        .unwrap();
+    let outcome = &response["result"]["structuredContent"]["outcome"];
+    assert_eq!(outcome["completed_steps"], 1, "{response}");
+    assert!(
+        io.applied
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, p)| { matches!(p, Primitive::SetValue { value } if value == "draft") })
+    );
+    dispatcher.retire().await;
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn workflow_wait_until_stable_requires_the_quiet_window() {
+    let io = Arc::new(Harness::default());
+    io.hits.lock().unwrap().insert(
+        (25, 30),
+        WindowIdentity {
+            id: "0".into(),
+            app: Some("Editor".into()),
+            process_id: None,
+            lifetime: None,
+        },
+    );
+    let control = io.start().await;
+    let provider = Arc::new(semantic_fixture::Provider::default());
+    provider.snapshot_mode.store(2, Ordering::SeqCst);
+    provider.format_visible_from.store(1, Ordering::SeqCst);
+    let host = LocalHost::new(control.clone()).with_semantic_provider(provider);
+    let dispatcher = Dispatcher::new(&host);
+    for args in [json!({}), json!({"include_image":false})] {
+        dispatcher
+            .dispatch(call(1, "desktop_observe", args))
+            .await
+            .unwrap();
+    }
+    let started = std::time::Instant::now();
+    let response = dispatcher
+        .dispatch(workflow_request(
+            json!([
+                {"press_key":{"chord":["Down"]}},
+                {"wait":{"ms":400,"until":{"target":{"label":"Format"},"condition":"stable"}}},
+                {"press_key":{"chord":["a"]}}
+            ]),
+            json!([]),
+            false,
+        ))
+        .await
+        .unwrap();
+    let outcome = &response["result"]["structuredContent"]["outcome"];
+    assert_eq!(outcome["completed_steps"], 3, "{response}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(150),
+        "{response}"
+    );
+    dispatcher.retire().await;
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn workflow_rejects_open_objects_and_ambiguous_arguments_before_dispatch() {
     let step = json!({"move":{"target":{"point":{"x":0.5,"y":0.5}}}});
     let workflow = json!({"steps":[step]});
@@ -5687,8 +6814,39 @@ async fn workflow_rejects_open_objects_and_ambiguous_arguments_before_dispatch()
         json!({"workflow":{"steps":[step],"unknown":true},"request_id":"1"}),
         json!({"workflow":{"steps":[{"move":{"target":{"point":{"x":0.5,"y":0.5,"extra":1}}}}]},"request_id":"1"}),
         json!({"workflow":{"steps":[{"drag":{"from":{},"to":{}}}]},"request_id":"1"}),
+        json!({"update":{"block":[{"drag":{"from":{"point":{"x":0.2,"y":0.2}},"to":{"point":{"x":0.8,"y":0.8}}}}]}}),
+        json!({"update":{"block":[{"wait":{"ms":5,"until":{"target":{"label":"Ready"},"condition":"exists"}}}]}}),
+        json!({"update":{"block":[{"wait":{"ms":5,"until":{"target":{"label":"Ready"},"condition":"exists"}}},{"press_key":{"chord":["a"]}}]}}),
+        json!({"update":{"block":[{"wait_for":{"label":"Ready","ms":100}}]}}),
+        json!({"workflow":{"steps":[step,{"wait":{"ms":100,"until":{"target":{"label":"   "},"condition":"exists"}}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,{"wait":{"ms":100,"until":{"target":{"label":"x".repeat(1025)},"condition":"exists"}}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,{"wait":{"ms":0,"until":{"target":{"label":"Ready"},"condition":"exists"}}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,{"wait":{"ms":1001,"until":{"target":{"label":"Ready"},"condition":"exists"}}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,{"wait":{"ms":100,"until":{"target":{"label":"Ready"},"condition":"value"}}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,{"wait":{"ms":100,"until":{"target":{"label":"Ready"},"condition":"exists","value":"x"}}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,{"click":{"target":{"point":{"x":0.5,"y":0.5}},"option":"   "}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,{"click":{"target":{"point":{"x":0.5,"y":0.5}},"button":"right","option":"North"}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,{"click":{"target":{"point":{"x":0.5,"y":0.5}},"count":2,"option":"North"}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,{"click":{"target":{"point":{"x":0.5,"y":0.5}},"modifiers":["shift"],"option":"North"}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,{"click":{"target":{"point":{"x":0.5,"y":0.5}},"button":"left","count":4,"transition":true}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,{"click":{"target":{"point":{"x":0.5,"y":0.5}},"option":"x".repeat(1025)}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,{"type_text":{"text":"x","mode":"clear"}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,{"type_text":{"text":"x","mechanism":"set_value"}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,{"inspect":{}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,{"handle_dialog":{"action":"accept"}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,{"choose_file":{"path":"/tmp/x"}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,{"wait":{"ms":1000}},{"wait":{"ms":1000}},{"wait":{"ms":1000}},{"wait":{"ms":1000}},{"wait":{"ms":1000}},{"wait":{"ms":1000}},{"wait":{"ms":1000}},{"wait":{"ms":1000}},{"wait":{"ms":1,"until":{"target":{"label":"Ready"},"condition":"exists"}}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[step,{"wait":{"ms":1000,"until":{"target":{"label":"Ready"},"condition":"exists"}}},{"wait":{"ms":1000,"until":{"target":{"label":"Ready"},"condition":"exists"}}},{"wait":{"ms":1000,"until":{"target":{"label":"Ready"},"condition":"exists"}}},{"wait":{"ms":1000,"until":{"target":{"label":"Ready"},"condition":"exists"}}},{"wait":{"ms":1000,"until":{"target":{"label":"Ready"},"condition":"exists"}}},{"wait":{"ms":1000,"until":{"target":{"label":"Ready"},"condition":"exists"}}},{"wait":{"ms":1000,"until":{"target":{"label":"Ready"},"condition":"exists"}}},{"wait":{"ms":1000,"until":{"target":{"label":"Ready"},"condition":"exists"}}},{"wait":{"ms":1,"until":{"target":{"label":"Ready"},"condition":"exists"}}}]},"request_id":"1"}),
         json!({"workflow":{"steps":[step],"checkpoints":[1]},"request_id":"1"}),
         json!({"workflow":{"steps":[{"wait":{"ms":0}}]},"request_id":"1"}),
+        json!({"workflow":{"steps":[{"wait":{"ms":100,"until":{"target":{"label":"Ready"},"condition":"exists"}}}]},"request_id":"1"}),
+        json!({"action":{"handle_dialog":{"action":"dismiss","text":"no"}}}),
+        json!({"action":{"choose_file":{"path":"/System/Library/CoreServices/x"}}}),
+        json!({"action":{"choose_file":{"path":"C:\\Windows\\System32\\config\\SAM"}}}),
+        json!({"action":{"choose_file":{"path":"C:\\Users\\a\\.ssh\\id_rsa"}}}),
+        json!({"action":{"choose_file":{"path":"C:\\Users\\a\\..\\..\\Windows\\System32\\config\\SAM"}}}),
+        json!({"action":{"choose_file":{"path":"/tmp/../System/Library/CoreServices/x"}}}),
+        json!({"action":{"choose_file":{"path":"/tmp/ok","paths":["/tmp/also"]}}}),
     ] {
         requests.push(call(requests.len() as i64, "desktop_act", args));
     }
@@ -5724,9 +6882,9 @@ async fn workflow_deadline_includes_review_and_cancellation_preserves_the_wait_p
     );
     assert_eq!(
         io.last_review().deadline,
-        accepted + Duration::from_secs(12)
+        accepted + Duration::from_secs(30)
     );
-    tokio::time::advance(Duration::from_secs(12)).await;
+    tokio::time::advance(Duration::from_secs(30)).await;
     let lookup = call(3, "session_status", json!({"get_result":"1"}));
     let done = dispatcher.dispatch(lookup.clone()).await.unwrap();
     let outcome = &done["result"]["structuredContent"]["outcome"];

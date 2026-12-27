@@ -90,13 +90,21 @@ fn wayland_permits(proof: crate::desktop::WaylandEvidence, action: &ExternalActi
             | Action::Drag { .. }
             | Action::Scroll { .. } => pointer,
             Action::Key { .. } | Action::Text(_) => keyboard,
+            Action::TypeText {
+                target: Some(_), ..
+            } => pointer && keyboard,
+            Action::TypeText { target: None, .. } => keyboard,
             _ => true,
         },
         ExternalAction::Update(Update::Block(block)) => {
             block.steps().iter().all(|step| match step {
                 ActionBlockStep::Move { .. }
                 | ActionBlockStep::Click { .. }
+                | ActionBlockStep::Drag { .. }
                 | ActionBlockStep::Scroll { .. } => pointer,
+                ActionBlockStep::TypeText {
+                    target: Some(_), ..
+                } => pointer && keyboard,
                 ActionBlockStep::PressKey { .. } | ActionBlockStep::TypeText { .. } => keyboard,
                 ActionBlockStep::Wait { .. } => true,
             })
@@ -665,7 +673,12 @@ impl Owner {
         })
     }
 
-    fn workflow_scope(&self, accepted: Instant) -> Result<block::WorkflowScope, RefusalCode> {
+    fn workflow_scope(
+        &mut self,
+        accepted: Instant,
+        client: ClientId,
+        workflow: &Workflow,
+    ) -> Result<block::WorkflowScope, RefusalCode> {
         if self.config.execution_mode == ExecutionMode::Guide
             || self.binding.kind != SurfaceKind::Native
             || self.desktop.binding() != self.binding
@@ -675,6 +688,26 @@ impl Owner {
         {
             return Err(InputUnavailable);
         }
+        let readiness = if workflow.steps.iter().any(|step| {
+            matches!(
+                step,
+                super::block::ActionBlockStep::Wait { until: Some(_), .. }
+            )
+        }) {
+            let access = self.observation_access(client).map_err(|_| StaleContext)?;
+            Some(
+                self.remote
+                    .semantic
+                    .as_ref()
+                    .filter(|semantic| {
+                        semantic.source.client == client && semantic.source.access == access
+                    })
+                    .cloned()
+                    .ok_or(StaleContext)?,
+            )
+        } else {
+            None
+        };
         let frame = self.client_observation.as_ref().ok_or(StaleContext)?;
         let (view, _) = self.remote.view.as_ref().ok_or(StaleContext)?;
         if (view.crop.width, view.crop.height) != view.source_raster
@@ -688,9 +721,21 @@ impl Owner {
             .window_identity(frame)
             .filter(|w| !w.id.trim().is_empty())
             .ok_or(RefusalCode::PreflightUnavailable)?;
-        let outer = execution::window_geometry(self.desktop.as_ref(), frame)
-            .ok_or(RefusalCode::PreflightUnavailable)?
-            .outer_bounds;
+        let frame_geometry = execution::window_geometry(self.desktop.as_ref(), frame)
+            .ok_or(RefusalCode::PreflightUnavailable)?;
+        let outer = frame_geometry.outer_bounds;
+        let visible = frame_geometry.visible_frame_bounds.unwrap_or(outer);
+        if readiness.as_ref().is_some_and(|semantic| {
+            semantic.sample.window != window
+                || semantic.sample.binding != self.binding.reference
+                || semantic.sample.topology_revision != self.topology
+                || semantic
+                    .geometry
+                    .as_ref()
+                    .is_some_and(|geometry| geometry != &frame_geometry)
+        }) {
+            return Err(StaleContext);
+        }
         let mut deadline = accepted + Duration::from_secs(block::WORKFLOW_DEADLINE_SECS);
         if let Some(turn) = &self.turn {
             deadline = deadline.min(turn.deadline);
@@ -705,9 +750,11 @@ impl Owner {
             layout: view.layout_revision,
             window,
             outer,
+            visible,
             bounds: frame.bounds,
             monitors: frame.monitors.clone(),
             excluded_apps: self.config.privacy.excluded_apps.clone(),
+            readiness,
         })
     }
 
@@ -729,7 +776,9 @@ impl Owner {
         };
         match req.action {
             ExternalAction::Update(mut u) => {
-                if !effect(&u).is_actuation()
+                let read_only_action =
+                    matches!(&u, Update::Ready(Action::Inspect { .. } | Action::Wait(_)));
+                if (!effect(&u).is_actuation() && !read_only_action)
                     || req.options.validate(Some(GrantOwner::Mcp), &u).is_err()
                 {
                     return Err(InputUnavailable);
@@ -746,6 +795,13 @@ impl Owner {
                         | Action::Scroll {
                             target: Target::Point(p),
                             ..
+                        }
+                        | Action::Inspect {
+                            target: Some(Target::Point(p)),
+                        }
+                        | Action::TypeText {
+                            target: Some(Target::Point(p)),
+                            ..
                         },
                     ) => point(p)?,
                     Update::Ready(Action::Drag {
@@ -755,7 +811,14 @@ impl Owner {
                         point(p)?;
                         point(q)?;
                     }
-                    Update::Ready(Action::Key { .. } | Action::Text(_)) => {}
+                    Update::Ready(
+                        Action::Key { .. }
+                        | Action::Text(_)
+                        | Action::TypeText { .. }
+                        | Action::Inspect { .. }
+                        | Action::HandleDialog { .. }
+                        | Action::ChooseFile { .. },
+                    ) => {}
                     _ if self.binding.kind != SurfaceKind::Native
                         || req.coordinates != CoordinateSpace::SourceNormalized =>
                     {
@@ -1077,8 +1140,8 @@ impl Owner {
                     {
                         return Err(InputUnavailable);
                     }
-                    let scope = if matches!(action, ExternalAction::Workflow(_)) {
-                        Some(self.workflow_scope(now)?)
+                    let scope = if let ExternalAction::Workflow(workflow) = &action {
+                        Some(self.workflow_scope(now, client, workflow)?)
                     } else {
                         None
                     };
@@ -1464,7 +1527,12 @@ fn wayland_host_negotiates_pointer_keyboard_and_exclusion_independently() {
         let typing = ExternalAction::Update(Update::Ready(Action::Text("a".into())));
         let block = ActionBlock::new(vec![
             ActionBlockStep::Move { target: point },
-            ActionBlockStep::TypeText { text: "a".into() },
+            ActionBlockStep::TypeText {
+                text: "a".into(),
+                target: None,
+                mode: Default::default(),
+                mechanism: Default::default(),
+            },
         ])
         .unwrap();
         assert_eq!(wayland_permits(desktop.0, &movement), expected_pointer);
@@ -1520,6 +1588,9 @@ async fn first_step_partial_or_uncertain_refusal_keeps_a_sanitized_block_receipt
         };
         let block = ActionBlock::new(vec![ActionBlockStep::TypeText {
             text: "secret".into(),
+            target: None,
+            mode: Default::default(),
+            mechanism: Default::default(),
         }])
         .unwrap();
         let (run, first) = block::BlockRun::start(block, None, 1, false);

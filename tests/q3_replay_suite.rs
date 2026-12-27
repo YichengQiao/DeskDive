@@ -512,9 +512,24 @@ async fn q3_tier1_paired_30x7_sparse_streaming_and_frame_gate() {
         })
         .await;
     let block = ActionBlock::new(vec![
-        ActionBlockStep::TypeText { text: "a".into() },
-        ActionBlockStep::TypeText { text: "b".into() },
-        ActionBlockStep::TypeText { text: "c".into() },
+        ActionBlockStep::TypeText {
+            text: "a".into(),
+            target: None,
+            mode: Default::default(),
+            mechanism: Default::default(),
+        },
+        ActionBlockStep::TypeText {
+            text: "b".into(),
+            target: None,
+            mode: Default::default(),
+            mechanism: Default::default(),
+        },
+        ActionBlockStep::TypeText {
+            text: "c".into(),
+            target: None,
+            mode: Default::default(),
+            mechanism: Default::default(),
+        },
     ])
     .unwrap();
     let outcome = control
@@ -607,6 +622,9 @@ async fn q3_tier1_100_interruption_races_and_playback_cut() {
             target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
             button: MouseButton::Left,
             count: 1,
+            modifiers: Vec::new(),
+            transition: false,
+            option: None,
         });
         let submit_handle = control.clone();
         let mut submit_task = tokio::spawn(async move { submit_handle.submit(env, click).await });

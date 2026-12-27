@@ -1245,6 +1245,7 @@ mod x11 {
                 point: pointer,
                 button: MouseButton::Left,
                 count: 1,
+                modifiers: Vec::new(),
             },
             ActionPacing::Calm,
             cancel.clone(),

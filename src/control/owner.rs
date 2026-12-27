@@ -53,8 +53,12 @@ impl block::WorkflowScope {
                 .unwrap_or(self.topology)
                 != self.layout
             || desktop.window_identity(frame).as_ref() != Some(&self.window)
-            || execution::window_geometry(desktop, frame).map(|g| g.outer_bounds)
-                != Some(self.outer)
+            || execution::window_geometry(desktop, frame).map(|g| {
+                (
+                    g.outer_bounds,
+                    g.visible_frame_bounds.unwrap_or(g.outer_bounds),
+                )
+            }) != Some((self.outer, self.visible))
         {
             return Err(DesktopError::Preflight(RefusalCode::StaleTarget));
         }
@@ -99,6 +103,137 @@ impl block::WorkflowScope {
             .await?;
         }
         Ok(())
+    }
+
+    async fn wait_for_predicate(
+        &self,
+        work: &Work,
+        predicate: &crate::models::Predicate,
+        duration: Duration,
+    ) -> Result<ResultMsg, ControlError> {
+        let source = &self
+            .readiness
+            .as_ref()
+            .ok_or(DesktopError::Preflight(RefusalCode::StaleContext))?
+            .source;
+        let started_at = Instant::now();
+        let matched = work
+            .wait(async {
+                let poll = async {
+                    let mut stable: Option<(String, tokio::time::Instant)> = None;
+                    loop {
+                        let sample = source.snapshot().await?;
+                        if sample.window != self.window
+                            || sample.binding != self.binding
+                            || sample.topology_revision != self.topology
+                        {
+                            return Err(DesktopError::Preflight(RefusalCode::StaleTarget));
+                        }
+                        if !sample.truncated {
+                            if predicate.condition == crate::models::PredicateCondition::Stable {
+                                let signature = super::query::predicate_signature(
+                                    &sample.nodes,
+                                    predicate,
+                                    Some(self.bounds),
+                                );
+                                let visible = super::query::target_bounds(
+                                    &sample.nodes,
+                                    &predicate.target,
+                                    Some(self.bounds),
+                                )
+                                .ok()
+                                .and_then(|bounds| self.visible_label_point(bounds));
+                                if let (Some(signature), Some(point)) = (signature, visible) {
+                                    let hit = work
+                                        .hit_window(point, &self.window)
+                                        .await
+                                        .map_err(DesktopError::Preflight)?;
+                                    if hit.as_ref() == Some(&self.window) {
+                                        let quiet = Duration::from_millis(
+                                            super::block::WORKFLOW_STABLE_QUIET_MS,
+                                        );
+                                        match stable.as_mut() {
+                                            Some((previous, since)) if previous == &signature => {
+                                                if since.elapsed() >= quiet {
+                                                    return Ok(());
+                                                }
+                                            }
+                                            _ => {
+                                                stable =
+                                                    Some((signature, tokio::time::Instant::now()));
+                                            }
+                                        }
+                                    } else {
+                                        stable = None;
+                                    }
+                                } else {
+                                    stable = None;
+                                }
+                            } else if super::query::evaluate_predicate(
+                                &sample.nodes,
+                                predicate,
+                                Some(self.bounds),
+                            ) {
+                                if predicate.condition == crate::models::PredicateCondition::Absent
+                                {
+                                    return Ok(());
+                                }
+                                if let Ok(bounds) = super::query::target_bounds(
+                                    &sample.nodes,
+                                    &predicate.target,
+                                    Some(self.bounds),
+                                ) && let Some(point) = self.visible_label_point(bounds)
+                                {
+                                    let hit = work
+                                        .hit_window(point, &self.window)
+                                        .await
+                                        .map_err(DesktopError::Preflight)?;
+                                    if hit.as_ref() == Some(&self.window) {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                };
+                match tokio::time::timeout(duration, poll).await {
+                    Ok(result) => result.map(|()| true),
+                    Err(_) => Ok(false),
+                }
+            })
+            .await?;
+        if !matched {
+            return Ok(ResultMsg::Failed(
+                "Workflow wait condition not confirmed".into(),
+            ));
+        }
+        Ok(work::executed(
+            Receipt {
+                observation_id: work.last.as_ref().map_or(0, |frame| frame.observation_id),
+                started_at,
+                completed_at: Instant::now(),
+            },
+            None,
+        ))
+    }
+
+    fn visible_label_point(&self, bounds: crate::desktop::Rect) -> Option<(i32, i32)> {
+        if bounds.width == 0 || bounds.height == 0 {
+            return None;
+        }
+        let within = |outer: crate::desktop::Rect| {
+            let right = |rect: crate::desktop::Rect| i64::from(rect.x) + i64::from(rect.width);
+            let bottom = |rect: crate::desktop::Rect| i64::from(rect.y) + i64::from(rect.height);
+            i64::from(bounds.x) >= i64::from(outer.x)
+                && i64::from(bounds.y) >= i64::from(outer.y)
+                && right(bounds) <= right(outer)
+                && bottom(bounds) <= bottom(outer)
+        };
+        if !within(self.visible) || !within(self.bounds) {
+            return None;
+        }
+        (NormPoint { x: 0.5, y: 0.5 }).to_pixel(bounds).ok()
     }
 }
 
@@ -1970,13 +2105,17 @@ impl Owner {
             binding: self.binding,
             topology: self.topology,
             semantic: match &self.attempt {
-                Some(attempt) => attempt.semantic.clone(),
+                Some(attempt) => attempt
+                    .semantic
+                    .clone()
+                    .or_else(|| self.remote.semantic.clone()),
                 None => self.remote.semantic.clone(),
             },
             policy: self.policy.clone(),
             review_policy: self.config.review_policy,
             pacing: self.config.pacing,
             post_action: PostAction::Automatic,
+            declared_transition: self.block.as_ref().is_some_and(block::BlockRun::transition),
             entry: None,
             verify: self.models.verify.clone(),
             motor: self.models.motor.clone(),
@@ -2100,7 +2239,10 @@ impl Owner {
             || (self.reconcile_after.is_some() && !can_recapture)
             || self.binding.kind == SurfaceKind::ExternalCapture
             || (self.binding.kind != SurfaceKind::Native
-                && matches!(update, Update::Ready(Action::Text(_)))
+                && matches!(
+                    update,
+                    Update::Ready(Action::Text(_) | Action::TypeText { .. })
+                )
                 && !self
                     .config
                     .surface
@@ -2619,9 +2761,17 @@ impl Owner {
         }
         let mut work = self.work_for(&reply);
         let instant = self.instant_turn;
-        let keyboard = matches!(update, Update::Ready(Action::Key { .. } | Action::Text(_)));
+        let keyboard = matches!(
+            update,
+            Update::Ready(Action::Key { .. } | Action::Text(_) | Action::TypeText { .. })
+        );
         let in_block = self.block.is_some();
         let scope = self.workflow();
+        let wait_predicate = self
+            .block
+            .as_ref()
+            .and_then(block::BlockRun::wait_predicate)
+            .cloned();
         let wants_image = approval.is_none()
             && (self
                 .block
@@ -2689,6 +2839,15 @@ impl Owner {
                     }).await;
                     work.last = None;
                     result?
+                } else if let (
+                    Some(scope),
+                    Some(predicate),
+                    Update::Ready(Action::Wait(duration)),
+                ) = (&scope, wait_predicate.as_ref(), &update)
+                {
+                    scope
+                        .wait_for_predicate(&work, predicate, *duration)
+                        .await?
                 } else {
                     match work.execute(update, instant, pin.as_ref(), before.as_mut()).await {
                         Ok(result) => result,

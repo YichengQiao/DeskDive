@@ -432,6 +432,9 @@ async fn client_managed_review_keeps_its_pin_and_deadline_after_the_caller_leave
                     target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
                     button: MouseButton::Left,
                     count: 1,
+                    modifiers: Vec::new(),
+                    transition: false,
+                    option: None,
                 }),
                 SubmitOptions {
                     post_action: PostAction::ClientManaged,
