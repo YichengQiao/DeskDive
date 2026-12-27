@@ -2157,6 +2157,42 @@ fn new_provider_form_requires_explicit_model_for_generic_protocols() {
 }
 
 #[test]
+fn qwen_endpoint_follows_region_unless_explicitly_set() {
+    use deskdive::models::{CapabilityRole, Catalog};
+    let beijing = "wss://example.cn-beijing.maas.aliyuncs.com";
+    let singapore = "wss://example.ap-southeast-1.maas.aliyuncs.com";
+    for (stored, typed, expected) in [
+        ("", "", None),
+        ("", beijing, Some(beijing)),
+        (beijing, "", Some(beijing)),
+    ] {
+        let endpoint = if stored.is_empty() {
+            String::new()
+        } else {
+            format!("endpoint='{stored}'")
+        };
+        let (_root, path, mut app) = fixture(&format!(
+            "brain='studio'\n[providers.studio]\nkind='qwen-omni-realtime'\nworkspace_id='example'\n{endpoint}\n"
+        ));
+        keys(&mut app, &[Char('2'), Char('e'), Down, Down, Enter]);
+        type_text(&mut app, typed);
+        keys(
+            &mut app,
+            &[Enter, Down, Down, Enter, Down, Enter, End, Enter],
+        );
+        assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+        let cfg = AppConfig::from_file(&path).unwrap();
+        let provider = &cfg.providers["studio"];
+        assert_eq!(provider.region, Some(QwenRegion::Singapore));
+        assert_eq!(provider.endpoint.as_deref(), expected);
+        let route = Catalog
+            .resolve_provider("studio", provider, CapabilityRole::Brain)
+            .unwrap();
+        assert_eq!(route.endpoint.as_str(), expected.unwrap_or(singapore));
+    }
+}
+
+#[test]
 fn visiting_model_id_does_not_pin_a_preset_when_changing_protocol() {
     let (_root, path, mut app) =
         fixture("brain='studio'\n[providers.studio]\nkind='deepseek-chat'\n");
