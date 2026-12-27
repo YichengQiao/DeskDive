@@ -278,9 +278,23 @@ impl Console {
     }
 
     pub(super) fn foreground_view(&self, page: &mut Page, status: &DaemonStatus) {
-        let Some(view) = shell(status) else { return };
+        let view = shell(status);
         let ui = page.ui;
         let body = &mut page.body;
+        // active_route describes the local Brain, even when an agent is selected.
+        if view.is_none_or(|s| s.selected.is_none()) {
+            body.push(format!(
+                "{}   {}",
+                ui.text(K::LiveActiveRoute),
+                ui.safe(
+                    status
+                        .active_route
+                        .as_deref()
+                        .unwrap_or(ui.text(K::PanelRouteNone))
+                )
+            ));
+        }
+        let Some(view) = view else { return };
         let dest = ui.text(target_key(target(view)));
         if let Some(i) = self.prompt.picker {
             body.heading(ui.text(K::ShellDestination));

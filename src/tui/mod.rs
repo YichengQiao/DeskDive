@@ -908,16 +908,6 @@ impl Console {
                 }
             }
             body.blank();
-            body.push(format!(
-                "{}   {}",
-                t(K::LiveActiveRoute),
-                ui.safe(
-                    status
-                        .active_route
-                        .as_deref()
-                        .unwrap_or(t(K::PanelRouteNone))
-                )
-            ));
             self.foreground_view(page, status);
             let body = &mut page.body;
             body.push(t(if s.muted {

@@ -521,6 +521,36 @@ fn live_supervision_discloses_hud_availability_and_acknowledged_frame_sharing_in
 }
 
 #[test]
+fn live_shows_the_selected_agent_instead_of_the_inactive_brain_route() {
+    use deskdive::daemon::ShellStatus;
+
+    let (_dir, _path, mut app) = fixture("[shells.work]\nkind='agy'\ndesktop='off'\n");
+    connected(&mut app, uuid::Uuid::new_v4(), 1, Locale::En);
+    let mut status = app.status.clone().unwrap();
+    status.shell_v1 = true;
+    for route in [None, Some("Studio / model".to_owned())] {
+        status.active_route = route;
+        status.shell = Some(ShellStatus {
+            selected: Some("work".into()),
+            phase: "idle".into(),
+            attachment: "none".into(),
+            error: None,
+        });
+        app.receive(&StatusCurrent, Ok(Status(status.clone())));
+        let screen = draw(&app, 100, 32);
+        assert!(screen.contains("Agent shell / work"));
+        assert!(!screen.contains("Active route"));
+        assert!(!screen.contains("No model bound") && !screen.contains("Studio / model"));
+
+        status.shell.as_mut().unwrap().selected = None;
+        app.receive(&StatusCurrent, Ok(Status(status.clone())));
+        let screen = draw(&app, 100, 32);
+        assert!(screen.contains("Local brain") && screen.contains("Active route"));
+        assert!(screen.contains(status.active_route.as_deref().unwrap_or("No model bound")));
+    }
+}
+
+#[test]
 fn live_selection_waits_for_authority_and_submits_only_one_correlated_shell_prompt() {
     use deskdive::daemon::{ShellRequest, ShellStatus};
     let (_root, _path, mut app) =
