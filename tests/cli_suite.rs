@@ -3173,6 +3173,74 @@ async fn attached_mcp_hud_auto_reports_resident_visibility_without_changing_tool
 
 #[cfg(unix)]
 #[tokio::test]
+async fn attached_prompt_preserves_terminal_outcome_when_status_refresh_fails() {
+    use deskdive::{
+        control::CommandOutcome::*,
+        daemon::{IpcRequest, IpcResponse},
+    };
+
+    let nonce = uuid::Uuid::new_v4();
+    let status = IpcResponse::Status(serde_json::from_value(serde_json::json!({
+        "session":{"state":"ready","session_id":"active","generation_id":1,"scene_revision":0,"next_seq":1},
+        "instance":{"pid":1,"nonce":nonce,"protocol_version":2},
+        "prompt_report":true
+    })).unwrap());
+    for (outcome, stdin, success, notice) in [
+        (Completed, "", true, "status unavailable"),
+        (Completed, "\n/quit\n", true, "status unavailable"),
+        (Completed, "second\n", false, "status unavailable"),
+        (Planned, "", true, "Planned"),
+        (AppliedUnverified, "", true, "Applied without verification"),
+        (Failed, "", false, "Command failed"),
+        (Cancelled, "", false, "Command cancelled"),
+    ] {
+        let answer = outcome == Completed;
+        let output = ipc_session(
+            "run",
+            &["--headless", "--prompt", "hello"],
+            [
+                (IpcRequest::StatusCurrent, status.clone()),
+                (IpcRequest::StatusCurrent, status.clone()),
+                (
+                    IpcRequest::PromptWithReport {
+                        text: "hello".into(),
+                        nonce,
+                    },
+                    IpcResponse::PromptReport {
+                        outcome,
+                        failure: None,
+                        text: answer.then(|| "answer".into()),
+                    },
+                ),
+                (
+                    IpcRequest::StatusCurrent,
+                    IpcResponse::Error {
+                        code: "invalid_request".into(),
+                        message: "REFRESH_CANARY".into(),
+                    },
+                ),
+            ],
+            stdin.as_bytes(),
+            0o600,
+        )
+        .await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{outcome:?} {stdin:?} {stderr}"
+        );
+        assert_eq!(output.stdout, if answer { &b"answer\n"[..] } else { b"" });
+        assert!(stderr.contains(notice), "{stderr}");
+        assert!(!stderr.contains("REFRESH_CANARY"), "{stderr}");
+        if stdin == "second\n" {
+            assert!(stderr.contains("not sent"), "{stderr}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn attached_prompt_permission_denied_preserves_the_ipc_error() {
     use deskdive::daemon::{IpcRequest, IpcResponse};
 

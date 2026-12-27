@@ -466,6 +466,7 @@ pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Erro
     let mut lines = console()?;
     let mut first = prompt;
     let mut supports_shell = show_attached(host).await?;
+    let mut refresh_failed = false;
     loop {
         let line = match first.take() {
             Some(prompt) => prompt,
@@ -478,6 +479,9 @@ pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Erro
             "" => continue,
             "/quit" => return Ok(()),
             text if text.eq_ignore_ascii_case("quit") => return Ok(()),
+            _ if refresh_failed => {
+                return Err("Command not sent. Reconnect to the daemon first.".into());
+            }
             "/stop" => return Ok(host.stop().await?),
             "/pause" => host.pause().await?,
             "/resume" => {
@@ -563,7 +567,17 @@ pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Erro
                     }
                     Some(CommandOutcome::Completed) | None => {}
                 }
-                supports_shell = status?;
+                match status {
+                    Ok(shell) => supports_shell = shell,
+                    Err(_) if outcome.is_some() => {
+                        // EOF and quit preserve the result. Never use stale status for another line.
+                        refresh_failed = true;
+                        Stderr::default().line(
+                            "Command outcome confirmed, but daemon status unavailable. Reconnect before sending another command.",
+                        );
+                    }
+                    Err(error) => return Err(error),
+                }
                 continue;
             }
         }
