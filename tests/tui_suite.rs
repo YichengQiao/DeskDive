@@ -1450,6 +1450,21 @@ fn switching_a_gemini_live_provider_keeps_its_voice_only_while_the_protocol_supp
 }
 
 #[test]
+fn existing_quoted_provider_name_survives_a_timeout_edit() {
+    let (_dir, path, mut app) = fixture(
+        "brain='模型.本地'\n[providers.'模型.本地']\nkind='ollama'\nmodel='abc' # keep model\n",
+    );
+    keys(&mut app, &[Char('2'), Char('e'), End, Up, Up, Enter]);
+    type_text(&mut app, "37");
+    keys(&mut app, &[Enter, End, Enter]);
+    assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+    let saved = AppConfig::from_file(&path).unwrap();
+    assert_eq!(saved.routing.brain.provider(), "模型.本地");
+    assert_eq!(saved.providers["模型.本地"].timeout_secs, Some(37));
+    assert!(fs::read_to_string(path).unwrap().contains("# keep model"));
+}
+
+#[test]
 fn provider_timeout_is_positive_or_inherited_and_saves_through_the_model_editor() {
     let (_dir, path, mut app) = fixture(
         "brain='studio'\n[providers.studio]\nkind='ollama'\nmodel='abc' # model\nvision_max_edge=900\ntimeout_secs=42 # timeout\n[control]\nmodel_timeout_secs=87 # global\n",

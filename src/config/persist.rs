@@ -102,20 +102,26 @@ fn save_document(path: &Path, mut doc: DocumentMut, kind: io::ErrorKind) -> io::
     Ok(updated)
 }
 
-fn valid_provider_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+fn valid_provider_reference(name: &str) -> bool {
+    !name.trim().is_empty()
         && !matches!(name, "disabled" | "passthrough" | "local" | "direct" | "os")
         && !looks_secret(name)
+}
+
+// A configured TOML key may be quoted. Only new names need the editor's ASCII syntax.
+pub(crate) fn valid_provider_name(name: &str, original: Option<&str>) -> bool {
+    valid_provider_reference(name)
+        && (original == Some(name)
+            || name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
 }
 
 fn set_route(routing: &mut dyn TableLike, role: &str, route: &RoleRoute) -> io::Result<()> {
     let mut next = match route {
         RoleRoute::Named(name) => Value::from(name.as_str()),
         RoleRoute::WithModel { provider, model } => {
-            if !valid_provider_name(provider) || model.trim().is_empty() {
+            if !valid_provider_reference(provider) || model.trim().is_empty() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
             if let Some(table) = routing.get_mut(role).and_then(Item::as_table_like_mut) {
@@ -212,7 +218,7 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
 
     match edit {
         ModelEdit::Add { name, provider } => {
-            if !valid_provider_name(&name) {
+            if !valid_provider_name(&name, None) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "Invalid provider name",
@@ -251,7 +257,7 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
                     "Provider does not exist",
                 ));
             }
-            if !valid_provider_name(&name)
+            if !valid_provider_name(&name, Some(&original))
                 || (original != name && current.providers.contains_key(&name))
             {
                 return Err(io::Error::new(

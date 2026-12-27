@@ -925,6 +925,43 @@ fn legacy_profiles_keep_the_v1_value_limits() {
 }
 
 #[test]
+fn existing_quoted_provider_name_allows_role_overrides_without_allowing_new_names() {
+    use deskdive::config::RoleRoute;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(&path, "version=1\n[routing]\nbrain='模型.本地'\n[providers.'模型.本地']\nkind='ollama'\nmodel='abc'\n").unwrap();
+    let route = RoleRoute::WithModel {
+        provider: "模型.本地".into(),
+        model: "override".into(),
+    };
+    let updated = save_model_edit(
+        &path,
+        ModelEdit::Bind {
+            role: "brain".into(),
+            route: route.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(updated.routing.brain, route);
+    let before = fs::read(&path).unwrap();
+    let provider = updated.providers["模型.本地"].clone();
+    for edit in [
+        ModelEdit::Add {
+            name: "新的".into(),
+            provider: provider.clone(),
+        },
+        ModelEdit::Edit {
+            original: "模型.本地".into(),
+            name: "新的".into(),
+            provider,
+        },
+    ] {
+        assert!(save_model_edit(&path, edit).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
 fn legacy_file_round_trips_without_an_edit() {
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("legacy.toml");

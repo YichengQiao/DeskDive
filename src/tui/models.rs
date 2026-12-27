@@ -3,7 +3,8 @@ use super::*;
 use crate::{
     config::{
         ModelEdit, PROVIDER_KINDS, ProbeStage, ProbeStatus, ProviderConfig, ProviderProbeResult,
-        RoleRoute, SecretValue, effective_model_id, persist::save_model_edit,
+        RoleRoute, SecretValue, effective_model_id,
+        persist::{save_model_edit, valid_provider_name},
     },
     models::{CapabilityRole as Role, Catalog, ModelError, WireProtocol},
 };
@@ -414,13 +415,7 @@ impl ProviderForm {
         self.selected = index(&self.fields(), &key)
     }
     fn validate(&mut self, cfg: &AppConfig) -> Result<(), K> {
-        if self.name.is_empty()
-            || builtin(&self.name).is_some()
-            || !self
-                .name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        {
+        if !valid_provider_name(&self.name, self.original.as_deref()) {
             self.select(K::ModelsName);
             return Err(K::ModelsRequired);
         }
