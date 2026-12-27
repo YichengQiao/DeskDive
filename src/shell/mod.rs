@@ -1,7 +1,9 @@
 //! Foreground agent transport contracts. A run owns one process and one prompt.
 mod acp;
 mod command;
+mod model;
 mod ndjson;
+pub(crate) use model::available_models;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -98,6 +100,7 @@ impl ShellDriver for Driver {
             ShellTransport::AcpStdio => Self::Acp(acp::Acp::new(
                 profile.kind,
                 descriptor.attachment_timing,
+                profile.model.take(),
                 run,
                 &spec.cwd,
             )?),
@@ -220,6 +223,7 @@ pub(crate) enum ShellFailure {
     ShellTimeout,
     ShellResumeUnavailable,
     ShellResumeLimit,
+    ShellModelUnavailable,
     ShellProtocolUnsupported,
     ShellProtocolError,
     ShellApprovalRequired,
@@ -238,6 +242,7 @@ impl ShellFailure {
             Self::ShellTimeout => "shell_timeout",
             Self::ShellResumeUnavailable => "shell_resume_unavailable",
             Self::ShellResumeLimit => "shell_resume_limit",
+            Self::ShellModelUnavailable => "shell_model_unavailable",
             Self::ShellProtocolUnsupported => "shell_protocol_unsupported",
             Self::ShellProtocolError => "shell_protocol_error",
             Self::ShellApprovalRequired => "shell_approval_required",

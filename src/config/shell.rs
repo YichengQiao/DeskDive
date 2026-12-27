@@ -58,6 +58,8 @@ pub(crate) enum TextInput {
 #[serde(deny_unknown_fields)]
 pub struct ShellProfile {
     pub(crate) kind: ShellKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
     desktop: Desktop,
     pub(crate) transport: Option<ShellTransport>,
     pub(crate) executable: Option<PathBuf>,
@@ -74,10 +76,19 @@ impl std::fmt::Debug for ShellProfile {
     }
 }
 
+pub(crate) fn valid_model_id(id: &str) -> bool {
+    (1..=160).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-:/@+".contains(&c))
+        && !super::looks_secret(id)
+}
+
 impl ShellProfile {
     pub(crate) fn builtin(kind: ShellKind, desktop: bool) -> Self {
         Self {
             kind,
+            model: None,
             desktop: if desktop {
                 Desktop::Required
             } else {
@@ -96,6 +107,13 @@ impl ShellProfile {
 
     pub(crate) fn descriptor(&self) -> Result<ShellDescriptor, &'static str> {
         let mut descriptor = *shell_descriptor(self.kind).ok_or("Unknown agent")?;
+        if let Some(id) = &self.model
+            && (self.kind == ShellKind::Custom
+                || descriptor.transport != ShellTransport::AcpStdio
+                || !valid_model_id(id))
+        {
+            return Err("A model ID requires a built-in ACP agent and a valid model identifier");
+        }
         if self.kind != ShellKind::Custom {
             if self.transport.is_some()
                 || self.executable.is_some()

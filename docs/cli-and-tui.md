@@ -123,7 +123,9 @@ When an action requires local approval while trusted confirmation is unavailable
 
 ## 4. Foreground agent sessions
 
-In first-run setup, **Agent shell** checks the built-in executable names on `PATH` without starting an agent. The list shows each program with **Without DeskDive tools** first. Choose **Require DeskDive tools** to require a fresh desktop attachment. Cline only supports the first option. The agent retains its own permissions in either case. Discovery does not verify sign-in or model availability. Select the model in the CLI itself.
+In first-run setup, **Agent shell** checks the built-in executable names on `PATH` without starting an agent. The list shows each program with **Without DeskDive tools** first. Choose **Require DeskDive tools** to require a fresh desktop attachment. Cline only supports the first option. The agent retains its own permissions in either case. Discovery does not verify sign-in or model availability. By default the CLI chooses its model.
+
+For a built-in ACP agent, press `m` on the last setup screen to run the selected CLI and list models. DeskDive asks for [session options](https://agentclientprotocol.com/protocol/v1/session-config-options) in the current directory. It sends no prompt, creates no session and supplies no desktop tools. Press `Esc` to cancel. Choose a model ID or keep the default, then press `Enter` on the final screen to save. If the CLI cannot list models before a session starts, keep the default and configure the model in the CLI.
 
 Finishing setup saves one profile and makes it the prompt destination at startup. For an existing configuration, edit [the settings file](./configuration.md#foreground-destination-and-local-aliases). In the Live view, press `t` to choose the local Brain or a configured profile and `e` to enter a prompt. Wait for the Owner to confirm the selection. The HUD also lets you switch between the local Brain and the selected agent. Changes apply to this session while idle. Use `routing.prompt_target` to set the startup destination.
 

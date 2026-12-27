@@ -1370,6 +1370,7 @@ async fn run_console(
         wizard.locale = hud.locale;
         let mut checks = FuturesUnordered::new();
         let mut scans = FuturesUnordered::new();
+        let mut model_queries = FuturesUnordered::new();
         loop {
             terminal.draw(|frame| wizard.render(frame, ""))?;
             tokio::select! {
@@ -1381,6 +1382,7 @@ async fn run_console(
                     };
                     match wizard.handle(k){
                         WizardAction::Continue=>{}
+                        WizardAction::FindModels(kind)=>model_queries.push(crate::shell::available_models(kind)),
                         WizardAction::FindAgents=>{
                             if scans.is_empty() {
                                 scans.push(tokio::task::spawn_blocking(crate::shell::installed_agents));
@@ -1399,7 +1401,9 @@ async fn run_console(
                             }
                         }
                     }
+                    if !wizard.querying_models() { model_queries.clear(); }
                 }
+                Some(result)=model_queries.next(),if !model_queries.is_empty()=>wizard.models_found(result),
                 Some(result)=scans.next(),if !scans.is_empty()=>wizard.agents_found(result.unwrap_or_default()),
                 Some(result)=checks.next(),if !checks.is_empty()=>wizard.checks.finish(false,result),
             }

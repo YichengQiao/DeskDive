@@ -6,7 +6,8 @@ use crate::{
     connect::{
         CODEX_ENV_VARS, HostKind,
         descriptor::{
-            SHELL_DESCRIPTORS, ShellDescriptor, ShellKind, codex_registration, host_descriptor,
+            SHELL_DESCRIPTORS, ShellDescriptor, ShellKind, ShellTransport, codex_registration,
+            host_descriptor, shell_descriptor,
         },
     },
     private_fs,
@@ -389,6 +390,26 @@ fn isolate(kind: ShellKind, home: &Path, cwd: &Path, use_env_home: bool) -> Resu
         }
     }
     Ok(())
+}
+
+pub(super) fn model_probe(kind: ShellKind) -> Result<SpawnSpec, ShellError> {
+    let d = shell_descriptor(kind).ok_or(ShellNotFound)?;
+    if kind == ShellKind::Custom || d.transport != ShellTransport::AcpStdio {
+        return Err(ShellProtocolUnsupported.into());
+    }
+    let cwd = env::current_dir()
+        .and_then(|p| p.canonicalize())
+        .map_err(|_| ShellNotFound)?;
+    let home = env::home_dir().ok_or(ShellAttachFailed)?;
+    isolate(kind, &home, &cwd, true)?;
+    let mut args = d.args.iter().map(OsString::from).collect();
+    Ok(SpawnSpec {
+        program: resolve(d.executable, &mut args)?,
+        args,
+        env: environment(d),
+        cwd,
+        transport: d.transport,
+    })
 }
 
 pub(super) fn prepare(

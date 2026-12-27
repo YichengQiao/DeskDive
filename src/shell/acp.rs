@@ -13,6 +13,7 @@ pub(super) struct Acp {
     kind: ShellKind,
     phase: ShellPhase,
     setup: Value,
+    model: Option<String>,
     prompt: String,
     session: Option<String>,
     resumable: bool,
@@ -26,6 +27,7 @@ impl Acp {
     pub(super) fn new(
         kind: ShellKind,
         timing: AttachmentTiming,
+        model: Option<String>,
         run: &ShellRun,
         cwd: &Path,
     ) -> Result<Self, ShellError> {
@@ -37,6 +39,7 @@ impl Acp {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             kind,
+            model,
             phase: ShellPhase::Starting,
             setup: json!({"cwd":cwd,"mcpServers":servers}),
             prompt: run.prompt.clone(),
@@ -81,6 +84,12 @@ impl Acp {
                 || gemini_load_allowed(&result["agentInfo"]["version"]));
         self.resumable = resume || load;
         let mut setup = self.setup.take();
+        if let Some(id) = &self.model {
+            if !super::model::supports_options(result) {
+                return Err(ShellModelUnavailable.into());
+            }
+            setup["configOptions"] = json!([{"configId":"model","value":id}]);
+        }
         let (phase, method) = if let Some(id) = &self.session {
             setup["sessionId"] = id.clone().into();
             if resume {
@@ -173,6 +182,17 @@ impl Acp {
             .into());
         }
         if let Some(method) = frame["method"].as_str() {
+            let params = &frame["params"];
+            if self.opened
+                && method == "session/update"
+                && frame.get("id").is_none()
+                && params["sessionId"].as_str() == self.session.as_deref()
+                && params["update"]["sessionUpdate"] == "config_option_update"
+                && let Some(id) = &self.model
+                && !super::model::confirmed(&params["update"], id)
+            {
+                return Err(ShellModelUnavailable.into());
+            }
             self.incoming(method, &frame, emit);
             return Ok(());
         }
@@ -203,6 +223,13 @@ impl Acp {
                     && id.as_str() != self.session.as_deref()
                 {
                     return Err(ShellResumeUnavailable.into());
+                }
+                // The agent may ignore an initial value. Never send the prompt
+                // to a fallback model when a profile explicitly selected one.
+                if let Some(id) = &self.model
+                    && !super::model::confirmed(result, id)
+                {
+                    return Err(ShellModelUnavailable.into());
                 }
                 self.opened = true;
                 self.prompt_when_ready(false, emit);

@@ -28,6 +28,7 @@ pub(crate) fn target(status: &ShellStatus) -> PromptTarget {
 pub(crate) fn shell_notice(status: &ShellStatus) -> MsgKey {
     use MsgKey::*;
     match status.error.as_deref() {
+        Some("shell_model_unavailable") => SetupNoModels,
         Some("shell_timeout") => TuiTimedOut,
         Some("shell_busy") => TuiBusy,
         Some("shell_interrupted") => ActivityCancelled,

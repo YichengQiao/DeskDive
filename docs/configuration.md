@@ -305,7 +305,9 @@ macos = "com.microsoft.VSCode"
 "clear my annotations" = { action = "clear" }
 ```
 
-Profile and app IDs use 1 to 48 ASCII letters, digits, underscores or hyphens. Built-in agents use fixed launch settings. A custom profile uses `kind = "custom"`, an absolute `executable` and an `argv` array. For Agent Client Protocol use `transport = "acp"`. For one-shot text use `transport = "text"` and `desktop = "off"`. Prefer stdin. `input = "argument"` requires one whole `"{prompt}"` element and can expose the prompt in process listings. Keep credentials, environment overrides and shell commands out of profiles.
+Profile and app IDs use 1 to 48 ASCII letters, digits, underscores or hyphens. Built-in agents use fixed launch settings. For built-in ACP agents that advertise `sessionCapabilities.options` and expose a `model` selector, you can add `model = "provider/model-id"` to the profile. Use the exact ID from the agent. IDs accept 1 to 160 ASCII letters, digits or characters from `._-:/@+`. DeskDive rejects values that look like credentials. When starting or continuing a session, DeskDive stops before sending your prompt if the agent cannot confirm the chosen model. Omit `model` to use the agent's own settings.
+
+A custom profile uses `kind = "custom"`, an absolute `executable` and an `argv` array. For Agent Client Protocol use `transport = "acp"`. For one-shot text use `transport = "text"` and `desktop = "off"`. Prefer stdin. `input = "argument"` requires one whole `"{prompt}"` element and can expose the prompt in process listings. Keep credentials, environment overrides and shell commands out of profiles.
 
 `desktop = "required"` needs a fresh attachment to the current Owner. `"off"` omits DeskDive desktop access. The agent retains its own local permissions. Replace nonempty legacy `[uplinks]` definitions manually before loading. An empty table is accepted and omitted on save.
 

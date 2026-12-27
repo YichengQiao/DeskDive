@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     config::{PromptTarget, ShellProfile},
-    connect::descriptor::{McpDelivery, ShellDescriptor},
+    connect::descriptor::{McpDelivery, ShellDescriptor, ShellKind, ShellTransport},
 };
 use models::{FormEvent, ProviderForm, credential};
 use std::{fs, io::Write};
@@ -127,6 +127,13 @@ pub enum Step {
 struct Agents {
     choices: Vec<(&'static ShellDescriptor, bool)>,
     selected: usize,
+    model: Option<String>,
+    picker: Option<ModelPicker>,
+}
+
+enum ModelPicker {
+    Loading,
+    Choices { ids: Vec<String>, selected: usize },
 }
 
 impl Agents {
@@ -166,6 +173,7 @@ pub enum WizardAction {
     Continue,
     SelfCheck,
     FindAgents,
+    FindModels(ShellKind),
     Save,
     Quit,
 }
@@ -202,6 +210,30 @@ impl Wizard {
             if d.mcp != McpDelivery::None {
                 agents.choices.push((d, true));
             }
+        }
+    }
+
+    pub(super) fn querying_models(&self) -> bool {
+        matches!(
+            self.agents.as_ref().and_then(|a| a.picker.as_ref()),
+            Some(ModelPicker::Loading)
+        )
+    }
+
+    pub(super) fn models_found(&mut self, result: Option<Vec<String>>) {
+        if !self.querying_models() {
+            return;
+        }
+        let agents = self.agents.as_mut().unwrap();
+        if let Some(ids) = result {
+            let selected = ids
+                .iter()
+                .position(|id| Some(id) == agents.model.as_ref())
+                .map_or(0, |i| i + 1);
+            agents.picker = Some(ModelPicker::Choices { ids, selected });
+        } else {
+            agents.picker = None;
+            self.notice = Some(K::SetupNoModels);
         }
     }
 
@@ -269,7 +301,11 @@ impl Wizard {
                         if key == Enter {
                             self.step = Step::Mode;
                         } else {
+                            let previous = agents.choices[agents.selected].0.kind;
                             navigate(key, &mut agents.selected, agents.choices.len(), page);
+                            if previous != agents.choices[agents.selected].0.kind {
+                                agents.model = None;
+                            }
                         }
                     }
                 } else if let Some(i) = &mut self.custom {
@@ -299,6 +335,26 @@ impl Wizard {
                 }
             }
             Step::Mode => {
+                if let Some(agents) = &mut self.agents {
+                    if let Some(picker) = &mut agents.picker {
+                        if key == Esc {
+                            agents.picker = None;
+                        } else if let ModelPicker::Choices { ids, selected } = picker {
+                            if key == Enter {
+                                agents.model = selected.checked_sub(1).map(|i| ids[i].clone());
+                                agents.picker = None;
+                            } else {
+                                navigate(key, selected, ids.len() + 1, page);
+                            }
+                        }
+                        return Continue;
+                    }
+                    let d = agents.choices[agents.selected].0;
+                    if key == Char('m') && d.transport == ShellTransport::AcpStdio {
+                        agents.picker = Some(ModelPicker::Loading);
+                        return FindModels(d.kind);
+                    }
+                }
                 if key == Esc {
                     self.step = Step::Model
                 } else if key == Char('c') {
@@ -351,8 +407,9 @@ impl Wizard {
                 .choices
                 .get(agents.selected)
                 .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-            cfg.shells
-                .insert(d.id.into(), ShellProfile::builtin(d.kind, desktop));
+            let mut profile = ShellProfile::builtin(d.kind, desktop);
+            profile.model.clone_from(&agents.model);
+            cfg.shells.insert(d.id.into(), profile);
             cfg.shell.selected = Some(d.id.into());
             cfg.routing.prompt_target = PromptTarget::AgentShell;
         } else if self.presets[self.selected] != Preset::Skip {
@@ -383,13 +440,16 @@ impl Wizard {
         let ui = self.display.ui(self.locale);
         let t = |k| ui.text(k);
         let mut page = Page::new(ui, frame.area().width);
-        match self.step {
-            Step::Language => page.menu(
+        match (
+            self.step,
+            self.agents.as_ref().and_then(|a| a.picker.as_ref()),
+        ) {
+            (Step::Language, _) => page.menu(
                 K::SetupStep1,
                 Locale::ALL.map(|l| ui.language(l).into()),
                 index(&Locale::ALL, &self.locale),
             ),
-            Step::Model => {
+            (Step::Model, _) => {
                 if let Some(form) = &self.form {
                     form.render(&mut page)
                 } else if let Some(agents) = &self.agents {
@@ -424,14 +484,35 @@ impl Wizard {
                     )
                 }
             }
-            Step::Mode => {
+            (Step::Mode, Some(picker)) => match picker {
+                ModelPicker::Loading => {
+                    page.body.heading(t(K::ModelsModelId));
+                    page.body.push(t(K::StatusRunning));
+                    page.hints.push(BACK);
+                }
+                ModelPicker::Choices { ids, selected } => {
+                    page.menu(
+                        K::ModelsModelId,
+                        std::iter::once(t(K::TuiDefault).to_owned())
+                            .chain(ids.iter().map(|id| ui.safe(id))),
+                        *selected,
+                    );
+                }
+            },
+            (Step::Mode, None) => {
                 page.body.heading(t(K::SetupStep3));
                 page.body.blank();
                 if let Some(agents) = &self.agents {
                     let (d, desktop) = agents.choices[agents.selected];
                     page.body.push(Agents::label(ui, d, desktop));
-                    page.body
-                        .push(format!("{} / {}", t(K::ModelsModelId), t(K::TuiDefault)));
+                    page.body.push(format!(
+                        "{} / {}",
+                        t(K::ModelsModelId),
+                        agents.model.as_deref().unwrap_or(t(K::TuiDefault))
+                    ));
+                    if d.transport == ShellTransport::AcpStdio {
+                        page.body.push(format!("[m] {}", t(K::SetupQueryModels)));
+                    }
                     page.body.push(t(K::ShellScopeDisclosure));
                 } else {
                     page.body.push(self.form.as_ref().map_or_else(
@@ -548,5 +629,42 @@ mod agent_tests {
             .unwrap();
         assert!(cfg.shells.is_empty() && cfg.shell.selected.is_none());
         assert_eq!(cfg.routing.prompt_target, PromptTarget::LocalBrain);
+    }
+
+    #[test]
+    fn model_selection_is_optional_cancellable_and_scoped_to_one_agent() {
+        let descriptor = |kind| SHELL_DESCRIPTORS.iter().find(|d| d.kind == kind).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = picker(dir.path());
+        w.agents_found(vec![
+            descriptor(ShellKind::Agy),
+            descriptor(ShellKind::Claude),
+        ]);
+        w.handle(Enter);
+        assert_eq!(
+            w.handle(Char('m')),
+            WizardAction::FindModels(ShellKind::Agy)
+        );
+        w.handle(Esc);
+        w.models_found(Some(vec!["stale".into()]));
+        assert!(w.agents.as_ref().unwrap().picker.is_none());
+        w.handle(Char('m'));
+        w.models_found(None);
+        assert_eq!(w.notice, Some(K::SetupNoModels));
+        w.handle(Char('m'));
+        w.models_found(Some(vec!["a".into(), "provider/b".into()]));
+        w.handle(End);
+        w.handle(Enter);
+        assert_eq!(w.handle(Enter), WizardAction::Save);
+        let path = dir.path().join("settings.toml");
+        w.save(&path, &EnvFileStore::new(dir.path().join("env")))
+            .unwrap();
+        let cfg = detect_config(&path).unwrap().unwrap();
+        assert_eq!(cfg.shells["agy"].model.as_deref(), Some("provider/b"));
+        for key in [Esc, End, Enter] {
+            w.handle(key);
+        }
+        assert!(w.agents.as_ref().unwrap().model.is_none());
+        assert_eq!(w.handle(Char('m')), WizardAction::Continue);
     }
 }

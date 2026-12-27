@@ -61,12 +61,21 @@ fn writes(events: &[ShellEffect]) -> Vec<Value> {
 }
 
 fn acp_run(kind: ShellKind, timing: AttachmentTiming, resume: bool) -> Driver {
+    acp_profile(kind, timing, resume, None)
+}
+
+fn acp_profile(
+    kind: ShellKind,
+    timing: AttachmentTiming,
+    resume: bool,
+    model: Option<String>,
+) -> Driver {
     let cwd = std::env::current_dir().unwrap();
     let mut run = invocation(&cwd, timing != AttachmentTiming::None);
     if resume {
         run.resume = Some(ResumeHandle("session-X".into()));
     }
-    let mut driver = Driver::Acp(acp::Acp::new(kind, timing, &run, &cwd).unwrap());
+    let mut driver = Driver::Acp(acp::Acp::new(kind, timing, model, &run, &cwd).unwrap());
     let init = writes(&tick(&mut driver, WireInput::Started).unwrap());
     assert_eq!(
         init[0],
@@ -976,4 +985,96 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"session-Y"}' \
                 .any(|(key, _)| key.to_str().unwrap().starts_with("DESKDIVE_"))
         );
     }
+}
+
+fn model_init(caps: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":caps}})
+}
+
+fn model_reply(value: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"session-X","configOptions":[
+        {"id":"model","type":"select","category":"model","currentValue":value}
+    ]}})
+}
+
+#[test]
+fn explicit_model_is_requested_and_confirmed_on_new_resume_and_load() {
+    for method in ["session/new", "session/resume", "session/load"] {
+        let mut d = acp_profile(
+            ShellKind::Agy,
+            AttachmentTiming::None,
+            method != "session/new",
+            Some("provider/b".into()),
+        );
+        let mut caps = json!({"sessionCapabilities":{"options":{}},"loadSession":true});
+        if method == "session/resume" {
+            caps["sessionCapabilities"]["resume"] = json!({});
+        }
+        let sent = writes(&feed(&mut d, model_init(caps)).unwrap());
+        assert_eq!(sent[0]["method"], method);
+        assert_eq!(
+            sent[0]["params"]["configOptions"],
+            json!([{"configId":"model","value":"provider/b"}])
+        );
+        let mut out = feed(&mut d, model_reply(json!("provider/b"))).unwrap();
+        if let Driver::Acp(acp) = &mut d {
+            acp.prompt_when_ready(true, &mut |e| out.push(e));
+        }
+        let sent = writes(&out);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["method"], "session/prompt");
+    }
+}
+
+#[test]
+fn unavailable_or_changed_model_blocks_prompt_but_default_stays_compatible() {
+    let pinned = || {
+        acp_profile(
+            ShellKind::Agy,
+            AttachmentTiming::None,
+            false,
+            Some("provider/b".into()),
+        )
+    };
+    let init = model_init(json!({"sessionCapabilities":{"options":{}}}));
+    let mut default = acp_run(ShellKind::Agy, AttachmentTiming::None, false);
+    assert!(
+        writes(&feed(&mut default, init.clone()).unwrap())[0]["params"]
+            .get("configOptions")
+            .is_none()
+    );
+    let reject = |d: &mut Driver, frame: Value| {
+        let mut out = Vec::new();
+        let err = d
+            .advance(
+                WireInput::Record(&serde_json::to_vec(&frame).unwrap()),
+                &mut |e| out.push(e),
+            )
+            .unwrap_err();
+        assert_eq!(err.0, ShellFailure::ShellModelUnavailable);
+        assert!(writes(&out).is_empty());
+    };
+    reject(&mut pinned(), model_init(json!({})));
+    for reply in [
+        json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"session-X"}}),
+        model_reply(json!("other")),
+    ] {
+        let mut d = pinned();
+        feed(&mut d, init.clone()).unwrap();
+        reject(&mut d, reply);
+    }
+    let mut d = acp_profile(
+        ShellKind::Agy,
+        AttachmentTiming::EarlyBeforePrompt,
+        false,
+        Some("provider/b".into()),
+    );
+    feed(&mut d, init).unwrap();
+    assert!(writes(&feed(&mut d, model_reply(json!("provider/b"))).unwrap()).is_empty());
+    reject(
+        &mut d,
+        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-X","update":{
+            "sessionUpdate":"config_option_update","configOptions":model_reply(json!("other"))["result"]["configOptions"]
+        }}}),
+    );
 }
