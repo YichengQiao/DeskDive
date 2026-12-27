@@ -484,7 +484,13 @@ impl ProviderForm {
             Input::Edit(e) => match key {
                 Esc => self.input = Input::Browse,
                 Enter => {
-                    let raw = e.value.trim();
+                    // An existing quoted TOML key can include surrounding whitespace.
+                    let raw = if field == K::ModelsName && self.original.as_ref() == Some(&e.value)
+                    {
+                        e.value.as_str()
+                    } else {
+                        e.value.trim()
+                    };
                     let value = (!raw.is_empty()).then(|| raw.to_owned());
                     match field {
                         K::ModelsName => self.name = value.ok_or(K::ModelsRequired)?,

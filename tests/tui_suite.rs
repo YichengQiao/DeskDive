@@ -1450,6 +1450,22 @@ fn switching_a_gemini_live_provider_keeps_its_voice_only_while_the_protocol_supp
 }
 
 #[test]
+fn confirming_an_unchanged_quoted_name_does_not_rename_the_provider() {
+    let (_dir, path, mut app) =
+        fixture("brain=' local-model '\n[providers.' local-model ']\nkind='ollama'\nmodel='abc'\n");
+    keys(
+        &mut app,
+        &[Char('2'), Char('e'), Enter, Enter, End, Up, Up, Enter],
+    );
+    type_text(&mut app, "37");
+    keys(&mut app, &[Enter, End, Enter]);
+    assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+    let saved = AppConfig::from_file(&path).unwrap();
+    assert_eq!(saved.routing.brain.provider(), " local-model ");
+    assert_eq!(saved.providers[" local-model "].timeout_secs, Some(37));
+}
+
+#[test]
 fn existing_quoted_provider_name_survives_a_timeout_edit() {
     let (_dir, path, mut app) = fixture(
         "brain='模型.本地'\n[providers.'模型.本地']\nkind='ollama'\nmodel='abc' # keep model\n",
