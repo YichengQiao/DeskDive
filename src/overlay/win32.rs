@@ -521,13 +521,75 @@ impl Drop for Layer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExclusionStatus {
+    Inactive,
+    Current,
+    AffinityLost,
+    TopologyChanged,
+}
+
+fn exclusion_status(
+    exclusion: Exclusion,
+    affinity_intact: bool,
+    proven_revision: Option<u64>,
+    live_revision: Option<u64>,
+) -> ExclusionStatus {
+    if exclusion != Exclusion::All {
+        return ExclusionStatus::Inactive;
+    }
+    if !affinity_intact {
+        return ExclusionStatus::AffinityLost;
+    }
+    match (proven_revision, live_revision) {
+        (Some(proven), Some(live)) if proven == live && live as usize != 0 => {
+            ExclusionStatus::Current
+        }
+        _ => ExclusionStatus::TopologyChanged,
+    }
+}
+
+fn can_reprove_exclusion(
+    face: FaceKind,
+    editing: bool,
+    has_canvas_upload: bool,
+    has_damage: bool,
+    canvas_uploaded: bool,
+) -> bool {
+    face != FaceKind::Trusted && !editing && (has_canvas_upload || !has_damage || !canvas_uploaded)
+}
+
+fn clear_proof_props(layers: &[HWND; 3]) {
+    for &hwnd in layers {
+        unsafe {
+            RemovePropW(hwnd, PIXEL_PROOF);
+            RemovePropW(hwnd, WGC_DISPLAYS);
+        }
+    }
+}
+
 // A non-black backing distinguishes actual exclusion from black masking.
 // Test the three real layered HWNDs before they contain any trusted pixels.
 // A GDI read alone is not proof for a WGC monitor.
-fn verify_exclusion(mut layers: [&mut Layer; 3]) -> ResultOf<bool> {
+fn verify_exclusion(mut layers: [&mut Layer; 3]) -> ResultOf<Option<u64>> {
     let guard = reserve_clean_capture().map_err(backend)?;
     let (monitors, revision) =
         enumerate_topology().map_err(|e| OverlayError::Unavailable(e.to_string()))?;
+    let hwnds = [layers[0].hwnd, layers[1].hwnd, layers[2].hwnd];
+    // Re-verification can run after a topology change while layers are visible.
+    // Hide all three first so none can occlude the 3x1 calibration backing.
+    for layer in &layers {
+        unsafe { ShowWindow(layer.hwnd, SW_HIDE) };
+    }
+    if revision as usize == 0 {
+        for layer in &mut layers {
+            layer.dib = None;
+            layer.bounds = None;
+        }
+        clear_proof_props(&hwnds);
+        flush()?;
+        return Ok(None);
+    }
     let mut verified = 0usize;
     let mut backing = Layer::new(WS_DISABLED)?;
     let mut marker = Pixmap::new(3, 1).unwrap();
@@ -597,7 +659,10 @@ fn verify_exclusion(mut layers: [&mut Layer; 3]) -> ResultOf<bool> {
                 unsafe { ShowWindow(layer.hwnd, SW_HIDE) };
             }
         }
-        Ok(true)
+        Ok(enumerate_topology()
+            .map_err(|e| OverlayError::Unavailable(e.to_string()))?
+            .1
+            == revision)
     })();
     // On every exit, withdraw even a partially painted calibration. Never
     // remap a probe pixel when the first real draw omits the canvas.
@@ -607,20 +672,30 @@ fn verify_exclusion(mut layers: [&mut Layer; 3]) -> ResultOf<bool> {
         layer.bounds = None;
     }
     drop(backing);
+    if !matches!(result, Ok(true)) {
+        clear_proof_props(&hwnds);
+    }
     flush()?;
     if !result? {
-        return Ok(false);
+        return Ok(None);
     }
-    for layer in layers {
+    for &hwnd in &hwnds {
         unsafe {
-            if SetPropW(layer.hwnd, PIXEL_PROOF, revision as usize as _) == 0
-                || verified != 0 && SetPropW(layer.hwnd, WGC_DISPLAYS, verified as _) == 0
-            {
-                return Err(backend(io::Error::last_os_error()));
+            let proof_ok = SetPropW(hwnd, PIXEL_PROOF, revision as usize as _) != 0;
+            let wgc_ok = if verified != 0 {
+                SetPropW(hwnd, WGC_DISPLAYS, verified as _) != 0
+            } else {
+                RemovePropW(hwnd, WGC_DISPLAYS);
+                true
+            };
+            if !proof_ok || !wgc_ok {
+                let error = backend(io::Error::last_os_error());
+                clear_proof_props(&hwnds);
+                return Err(error);
             }
         }
     }
-    Ok(true)
+    Ok(Some(revision))
 }
 
 // Retry only a complete affinity failure. A mixed readback or failed pixel
@@ -638,14 +713,14 @@ fn retry_unprotected<T>(
     (original, initial)
 }
 
-fn protected_layers() -> ResultOf<(Layer, Layer, Layer)> {
+fn protected_layers() -> ResultOf<(Layer, Layer, Layer, Option<u64>)> {
     let mut canvas = Layer::create(WS_DISABLED, true)?;
     let mut pill = Layer::create(0, true)?;
     let mut panel = Layer::create(0, true)?;
-    if !verify_exclusion([&mut canvas, &mut pill, &mut panel])? {
+    let Some(revision) = verify_exclusion([&mut canvas, &mut pill, &mut panel])? else {
         return Err(OverlayError::Unavailable("HUD pixels not excluded".into()));
-    }
-    Ok((canvas, pill, panel))
+    };
+    Ok((canvas, pill, panel, Some(revision)))
 }
 
 pub(super) struct Windows {
@@ -659,6 +734,7 @@ pub(super) struct Windows {
     panel_visible: bool,
     wake: Arc<Mutex<isize>>,
     exclusion: Exclusion,
+    proof_revision: Option<u64>,
     visible: bool,
     target: Option<HWND>,
     pixels: PhysicalPixels,
@@ -685,12 +761,21 @@ impl Windows {
         let mut canvas = Layer::new(WS_DISABLED)?;
         let mut pill = Layer::new(0)?;
         let mut panel = Layer::new(0)?;
+        let mut proof_revision = None;
         let exclusion = Exclusion::verify(
             [canvas.hwnd, pill.hwnd, panel.hwnd].map(exclude_from_capture),
-            || verify_exclusion([&mut canvas, &mut pill, &mut panel]).unwrap_or(false),
+            || {
+                proof_revision = verify_exclusion([&mut canvas, &mut pill, &mut panel])
+                    .ok()
+                    .flatten();
+                proof_revision.is_some()
+            },
         );
-        let ((canvas, pill, panel), exclusion) =
-            retry_unprotected((canvas, pill, panel), exclusion, protected_layers);
+        let ((canvas, pill, panel, proof_revision), exclusion) = retry_unprotected(
+            (canvas, pill, panel, proof_revision),
+            exclusion,
+            protected_layers,
+        );
         for hwnd in [pill.hwnd, panel.hwnd] {
             if unsafe { SetPropW(hwnd, PILL_PROPERTY, hwnd) } == 0 {
                 return Err(backend(io::Error::last_os_error()));
@@ -713,19 +798,116 @@ impl Windows {
             panel,
             panel_visible: false,
             exclusion,
+            proof_revision,
             visible: false,
             target: None,
             pixels,
         })
     }
 
+    fn layer_hwnds(&self) -> [HWND; 3] {
+        [self.canvas.hwnd, self.pill.hwnd, self.panel.hwnd]
+    }
+
+    fn layers_excluded(&self) -> bool {
+        self.layer_hwnds().into_iter().all(capture_excluded)
+    }
+
+    fn stamped_proof(&self) -> Option<u64> {
+        let revision = self.proof_revision?;
+        let expected = revision as usize;
+        (expected != 0
+            && self
+                .layer_hwnds()
+                .into_iter()
+                .all(|hwnd| unsafe { GetPropW(hwnd, PIXEL_PROOF) as usize == expected }))
+        .then_some(revision)
+    }
+
+    fn exclusion_status(&self) -> ExclusionStatus {
+        if self.exclusion != Exclusion::All {
+            return ExclusionStatus::Inactive;
+        }
+        let live_revision = enumerate_topology().ok().map(|(_, rev)| rev);
+        exclusion_status(
+            self.exclusion,
+            self.layers_excluded(),
+            self.stamped_proof(),
+            live_revision,
+        )
+    }
+
+    fn revoke_exclusion(&mut self) -> ResultOf<()> {
+        // A failed readback or probe revokes the original pixel proof. Remain on
+        // full-HUD hiding until a new set of windows passes the probe.
+        self.exclusion = Exclusion::Mixed;
+        self.proof_revision = None;
+        clear_proof_props(&self.layer_hwnds());
+        if let Some(bounds) = self.workspace {
+            hud_snapshot::update(bounds, self.exclusion, None, None, false, None);
+        }
+        if self.visible && self.capture_guard.is_none() {
+            self.capture_guard = Some(reserve_clean_capture().map_err(backend)?);
+        }
+        Ok(())
+    }
+
+    fn reprove_exclusion_with(
+        &mut self,
+        probe: impl FnOnce([&mut Layer; 3]) -> ResultOf<Option<u64>>,
+    ) -> ResultOf<bool> {
+        if let Some(passive) = &self.passive
+            && self.visible
+        {
+            unsafe { ShowWindow(passive.hwnd, SW_HIDE) };
+            flush()?;
+        }
+        let result = probe([&mut self.canvas, &mut self.pill, &mut self.panel]);
+        // The probe hides all three protected layers and clears their DIBs.
+        self.panel_visible = false;
+        match result {
+            Ok(Some(revision)) => {
+                self.proof_revision = Some(revision);
+                if self.passive.is_none() {
+                    self.capture_guard = None;
+                }
+                Ok(true)
+            }
+            Ok(None) | Err(_) => {
+                self.revoke_exclusion()?;
+                Ok(false)
+            }
+        }
+    }
+
     fn draw_layers(&mut self, u: DrawUpdate<'_>, annotations: Option<&Pixmap>) -> ResultOf<()> {
-        self.refresh_exclusion()?;
+        let mut status = self.refresh_exclusion()?;
+        let mut reprobed = false;
+        if status == ExclusionStatus::TopologyChanged
+            && can_reprove_exclusion(
+                u.face,
+                self.target.is_some(),
+                u.canvas.is_some(),
+                u.damage.is_some(),
+                self.canvas.bounds.is_some(),
+            )
+        {
+            reprobed = true;
+            status = if self.reprove_exclusion_with(verify_exclusion)? {
+                ExclusionStatus::Current
+            } else {
+                ExclusionStatus::Inactive
+            };
+        }
         let Some(pixels) = annotations else {
             self.withdraw_annotations()?;
-            return self.draw_update(u);
+            self.draw_update(u)?;
+            if reprobed && self.visible {
+                flush()?;
+            }
+            return Ok(());
         };
-        if self.exclusion != Exclusion::All
+        if status != ExclusionStatus::Current
             || u.face == FaceKind::Trusted
             || hud_snapshot::clean_recording()
         {
@@ -747,8 +929,10 @@ impl Windows {
                 .draw(pixels, workspace, None)?;
         }
         self.draw_update(u)?;
-        if self.visible && self.capture_guard.is_none() {
-            self.capture_guard = Some(reserve_clean_capture().map_err(backend)?);
+        if self.visible && (reprobed || self.capture_guard.is_none()) {
+            if self.capture_guard.is_none() {
+                self.capture_guard = Some(reserve_clean_capture().map_err(backend)?);
+            }
             unsafe { ShowWindow(self.passive.as_ref().unwrap().hwnd, SW_SHOWNOACTIVATE) };
             flush()?;
         }
@@ -758,26 +942,20 @@ impl Windows {
     fn withdraw_annotations(&mut self) -> ResultOf<()> {
         if self.passive.take().is_some() && self.visible {
             flush()?;
-            if self.exclusion == Exclusion::All {
+            if self.exclusion_status() == ExclusionStatus::Current {
                 self.capture_guard = None;
             }
         }
         Ok(())
     }
 
-    fn refresh_exclusion(&mut self) -> ResultOf<()> {
-        if self.exclusion == Exclusion::All && !self.capture_excluded()? {
-            // A failed readback revokes the original pixel proof. Remain on
-            // full-HUD hiding until a new set of windows passes the probe.
-            self.exclusion = Exclusion::Mixed;
-            if let Some(bounds) = self.workspace {
-                hud_snapshot::update(bounds, self.exclusion, None, None, false, None);
-            }
-            if self.visible && self.capture_guard.is_none() {
-                self.capture_guard = Some(reserve_clean_capture().map_err(backend)?);
-            }
+    fn refresh_exclusion(&mut self) -> ResultOf<ExclusionStatus> {
+        let status = self.exclusion_status();
+        if status == ExclusionStatus::AffinityLost {
+            self.revoke_exclusion()?;
+            return Ok(ExclusionStatus::Inactive);
         }
-        Ok(())
+        Ok(status)
     }
 
     fn upload_canvas(
@@ -953,10 +1131,14 @@ impl Surfaces for Windows {
             self.panel.passthrough(true)?;
         }
         let had_canvas = self.canvas.bounds.is_some();
+        let show_pill = self.visible && self.pill.bounds.is_none();
         self.upload_canvas(u.canvas, u.workspace, u.damage)?;
         if u.pill_dirty || pill_changed {
             self.pill
                 .chrome(u.pill, u.pill_bounds, u.pill_damage, u.pill_input)?;
+            if show_pill {
+                unsafe { ShowWindow(self.pill.hwnd, SW_SHOWNOACTIVATE) };
+            }
         }
         match u.panel {
             Some((image, bounds)) if u.panel_dirty || !self.panel_visible || panel_changed => {
@@ -1024,10 +1206,7 @@ impl Surfaces for Windows {
     }
 
     fn capture_excluded(&self) -> Result<bool, OverlayError> {
-        Ok(self.exclusion == Exclusion::All
-            && [self.canvas.hwnd, self.pill.hwnd, self.panel.hwnd]
-                .into_iter()
-                .all(capture_excluded))
+        Ok(self.exclusion_status() == ExclusionStatus::Current)
     }
 
     fn workspace(&self) -> Result<Rect, OverlayError> {
@@ -1076,16 +1255,16 @@ impl Surfaces for Windows {
             self.capture_guard = None;
             return Ok(());
         }
-        self.refresh_exclusion()?;
-        let declined = self.passive.is_some()
-            && (self.exclusion != Exclusion::All || hud_snapshot::clean_recording());
+        let status = self.refresh_exclusion()?;
+        let excluded = status == ExclusionStatus::Current;
+        let declined = self.passive.is_some() && (!excluded || hud_snapshot::clean_recording());
         if declined {
             self.passive = None;
             if let Some(region) = &mut self.live_region {
                 region.update(self.canvas.hwnd, Some(String::new()), false);
             }
         }
-        if self.passive.is_some() || self.exclusion != Exclusion::All {
+        if self.passive.is_some() || !excluded {
             self.capture_guard = Some(reserve_clean_capture().map_err(backend)?);
         }
         self.show_layers(SW_SHOWNOACTIVATE);
@@ -1313,12 +1492,195 @@ mod tests {
         assert!(
             verify_exclusion([&mut windows.canvas, &mut windows.pill, &mut windows.panel,])
                 .unwrap()
+                .is_some()
         );
 
         // Simulate one unprotected surface. No trusted content is painted.
         windows.panel = Layer::new(0).unwrap();
         windows.refresh_exclusion().unwrap();
         assert_eq!(windows.capture_strategy().unwrap(), CaptureStrategy::Hide);
+    }
+
+    #[test]
+    fn exclusion_status_distinguishes_current_stale_topology_and_lost_affinity() {
+        for inactive in [Exclusion::None, Exclusion::Mixed, Exclusion::TrustedOnly] {
+            assert_eq!(
+                exclusion_status(inactive, true, Some(42), Some(42)),
+                ExclusionStatus::Inactive
+            );
+        }
+        assert_eq!(
+            exclusion_status(Exclusion::All, false, Some(42), Some(42)),
+            ExclusionStatus::AffinityLost
+        );
+        assert_eq!(
+            exclusion_status(Exclusion::All, true, Some(42), Some(42)),
+            ExclusionStatus::Current
+        );
+        for (proven, live) in [
+            (Some(42), Some(99)),
+            (None, Some(42)),
+            (Some(42), None),
+            (Some(0), Some(0)),
+        ] {
+            assert_eq!(
+                exclusion_status(Exclusion::All, true, proven, live),
+                ExclusionStatus::TopologyChanged
+            );
+        }
+    }
+
+    #[test]
+    fn reprobe_eligibility_skips_trusted_editing_and_partial_canvas_updates() {
+        // Skip trusted faces, active editor focus, and pill-only updates while a
+        // canvas DIB is still live (since verify_exclusion clears canvas DIBs).
+        for (face, editing, canvas_upload, damage, uploaded, expected) in [
+            (FaceKind::Trusted, false, true, false, false, false),
+            (FaceKind::Pill, true, true, false, false, false),
+            (FaceKind::Pill, false, false, true, true, false),
+            (FaceKind::Pill, false, true, true, true, true),
+            (FaceKind::Pill, false, false, false, true, true),
+            (FaceKind::Companion, false, false, true, false, true),
+        ] {
+            assert_eq!(
+                can_reprove_exclusion(face, editing, canvas_upload, damage, uploaded),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn reprove_updates_or_revokes_exclusion_state_and_proof_props() {
+        let mut windows = Windows::new().unwrap();
+        let (_, live_rev) = enumerate_topology().unwrap();
+        let stale = if live_rev == 1 { 2 } else { 1 };
+        let hwnds = windows.layer_hwnds();
+
+        // Simulate an exclusion proof from an earlier topology revision.
+        windows.exclusion = Exclusion::All;
+        windows.proof_revision = Some(stale);
+        windows.panel_visible = true;
+        for hwnd in hwnds {
+            unsafe {
+                assert_ne!(SetPropW(hwnd, PIXEL_PROOF, stale as usize as _), 0);
+                assert_ne!(SetPropW(hwnd, WGC_DISPLAYS, 1usize as _), 0);
+            }
+        }
+        assert_eq!(windows.stamped_proof(), Some(stale));
+        assert_eq!(windows.capture_strategy().unwrap(), CaptureStrategy::Hide);
+
+        // Successful re-verification refreshes proof_revision and clears panel_visible.
+        assert!(
+            windows
+                .reprove_exclusion_with(|layers| {
+                    for layer in layers {
+                        unsafe {
+                            assert_ne!(
+                                SetPropW(layer.hwnd, PIXEL_PROOF, live_rev as usize as _),
+                                0
+                            );
+                        }
+                    }
+                    Ok(Some(live_rev))
+                })
+                .unwrap()
+        );
+        assert_eq!(windows.exclusion, Exclusion::All);
+        assert_eq!(windows.proof_revision, Some(live_rev));
+        assert_eq!(windows.stamped_proof(), Some(live_rev));
+        assert!(!windows.panel_visible);
+        assert!(windows.capture_guard.is_none());
+
+        // Failed re-verification revokes exclusion to Mixed and removes all proof props.
+        assert!(!windows.reprove_exclusion_with(|_| Ok(None)).unwrap());
+        assert_eq!(windows.exclusion, Exclusion::Mixed);
+        assert_eq!(windows.proof_revision, None);
+        assert_eq!(windows.stamped_proof(), None);
+        assert_eq!(windows.capture_strategy().unwrap(), CaptureStrategy::Hide);
+        for hwnd in hwnds {
+            unsafe {
+                assert!(GetPropW(hwnd, PIXEL_PROOF).is_null());
+                assert!(GetPropW(hwnd, WGC_DISPLAYS).is_null());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop supporting capture exclusion"]
+    fn stale_pixel_proof_hides_capture_and_recovers_on_redraw() {
+        let mut windows = Windows::new().unwrap();
+        let (_, live_rev) = enumerate_topology().unwrap();
+        let stale = if live_rev == 1 { 2 } else { 1 };
+        assert_eq!(windows.capture_strategy().unwrap(), CaptureStrategy::Native);
+        assert_eq!(windows.proof_revision, Some(live_rev));
+
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 16,
+        };
+        let pixels = Pixmap::new(bounds.width, bounds.height).unwrap();
+        let make_update = |face| DrawUpdate {
+            canvas: None,
+            recording_canvas: None,
+            recording_tiles: None,
+            pill: &pixels,
+            panel: Some((&pixels, bounds)),
+            panel_dirty: true,
+            workspace: bounds,
+            pill_bounds: bounds,
+            damage: None,
+            pill_dirty: true,
+            pill_damage: None,
+            dock_id: "",
+            face,
+            pill_input: None,
+            panel_input: None,
+        };
+        windows
+            .draw_layers(make_update(FaceKind::Pill), None)
+            .unwrap();
+        windows.set_visible(true).unwrap();
+        assert_ne!(unsafe { IsWindowVisible(windows.pill.hwnd) }, 0);
+        assert_ne!(unsafe { IsWindowVisible(windows.panel.hwnd) }, 0);
+
+        // Simulate a display/DPI/work-area topology change leaving PIXEL_PROOF stale.
+        windows.proof_revision = Some(stale);
+        for hwnd in windows.layer_hwnds() {
+            unsafe {
+                assert_ne!(SetPropW(hwnd, PIXEL_PROOF, stale as usize as _), 0);
+            }
+        }
+        assert_eq!(windows.capture_strategy().unwrap(), CaptureStrategy::Hide);
+        assert_eq!(
+            windows.refresh_exclusion().unwrap(),
+            ExclusionStatus::TopologyChanged
+        );
+        assert_eq!(windows.exclusion, Exclusion::All);
+
+        // Trusted face must defer re-verification and stay on CaptureStrategy::Hide.
+        windows
+            .draw_layers(make_update(FaceKind::Trusted), None)
+            .unwrap();
+        assert_eq!(windows.proof_revision, Some(stale));
+        assert_eq!(windows.capture_strategy().unwrap(), CaptureStrategy::Hide);
+
+        // Normal redraw re-verifies PIXEL_PROOF for the live topology and re-shows layers.
+        windows
+            .draw_layers(make_update(FaceKind::Pill), None)
+            .unwrap();
+        assert_eq!(windows.exclusion, Exclusion::All);
+        assert_eq!(windows.proof_revision, Some(live_rev));
+        assert_eq!(windows.capture_strategy().unwrap(), CaptureStrategy::Native);
+        for hwnd in windows.layer_hwnds() {
+            assert_eq!(
+                unsafe { GetPropW(hwnd, PIXEL_PROOF) } as usize,
+                live_rev as usize
+            );
+        }
+        assert_ne!(unsafe { IsWindowVisible(windows.pill.hwnd) }, 0);
+        assert_ne!(unsafe { IsWindowVisible(windows.panel.hwnd) }, 0);
     }
 
     #[tokio::test]
