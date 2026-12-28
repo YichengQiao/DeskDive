@@ -886,6 +886,28 @@ printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}' '{"type":"turn.
     }
 
     #[tokio::test]
+    async fn screenshot_sized_records_are_accepted_only_on_ndjson() {
+        let Some(root) = isolated("screenshot_sized_records_are_accepted_only_on_ndjson") else {
+            return;
+        };
+        let agent = script(&root, "claude", "cat > /dev/null\ncat records");
+        let echo = json!({"type":"user","message":{"content":[
+            {"type":"tool_result","content":"A".repeat(512 * 1024)}
+        ]}});
+        let result =
+            json!({"type":"result","subtype":"success","session_id":"session-Y","result":"done"});
+        fs::write(root.join("records"), format!("{echo}\n{result}\n")).unwrap();
+        let run = || invocation(&root, false);
+        let reply = Turn::start(run(), profile("claude", false), LIMIT)
+            .result()
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "done");
+        let text = Turn::start(run(), custom(&agent, "text", false), LIMIT);
+        assert_eq!(text.result().await.unwrap_err(), ShellProtocolError);
+    }
+
+    #[tokio::test]
     async fn claude_private_file_removed_on_all_exits_and_ambient_desktop_off_refused() {
         let Some(root) =
             isolated("claude_private_file_removed_on_all_exits_and_ambient_desktop_off_refused")

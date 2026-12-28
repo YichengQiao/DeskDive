@@ -3,15 +3,24 @@
 use super::*;
 use std::{ops::Range, path::Path, process::ExitStatus, sync::mpsc::SyncSender};
 
-pub(crate) struct ShellLimits;
+pub(crate) struct ShellLimits {
+    stdout_record: usize,
+    stdout: usize,
+}
 
 impl ShellLimits {
     pub(crate) const SETUP: Duration = Duration::from_secs(30);
     pub(crate) const RECORD: usize = 256 * 1024;
-    // Agents echo tool results, so a record can carry a base64 screenshot and a
-    // turn can carry many of them.
-    const STDOUT_RECORD: usize = 8 * 1024 * 1024;
-    pub(crate) const STDOUT: usize = 128 * 1024 * 1024;
+    pub(crate) const STANDARD: Self = Self {
+        stdout_record: Self::RECORD,
+        stdout: 8 * 1024 * 1024,
+    };
+    // NDJSON agents can echo base64 screenshots in tool results. Keep the
+    // existing ACP replay and plain-text budgets independent of those echoes.
+    pub(crate) const NDJSON: Self = Self {
+        stdout_record: 8 * 1024 * 1024,
+        stdout: 128 * 1024 * 1024,
+    };
     pub(crate) const REPLY: usize = 32 * 1024;
     const DIAGNOSTIC: usize = 4096;
     const QUEUE: usize = 16;
@@ -50,6 +59,7 @@ pub(crate) struct ShellPipes {
     unread: Range<usize>,
     record: Vec<u8>,
     total: usize,
+    limits: ShellLimits,
 }
 
 impl ShellPipes {
@@ -58,13 +68,14 @@ impl ShellPipes {
         args: Vec<OsString>,
         env: Vec<(OsString, OsString)>,
         cwd: &Path,
+        limits: ShellLimits,
         cancel: CancellationToken,
     ) -> Result<Self, HelperError> {
         let mut config = HelperConfig::new(
             HelperKind::AgentShell,
             program,
             ShellLimits::RECORD,
-            ShellLimits::STDOUT,
+            limits.stdout,
         );
         config.args = args;
         let mut command = config.command();
@@ -99,6 +110,7 @@ impl ShellPipes {
             unread: 0..0,
             record: Vec::new(),
             total: 0,
+            limits,
         })
     }
 
@@ -151,7 +163,7 @@ impl ShellPipes {
     }
 
     pub(crate) fn stdout_exceeded(&self) -> bool {
-        self.total > ShellLimits::STDOUT
+        self.total > self.limits.stdout
     }
 
     pub(crate) fn read(&mut self) -> Result<ShellEvent, HelperError> {
@@ -187,7 +199,7 @@ impl ShellPipes {
         let bytes = &self.block[self.unread.clone()];
         let end = bytes.iter().position(|b| *b == b'\n');
         let n = end.unwrap_or(bytes.len());
-        if self.record.len() + n > ShellLimits::STDOUT_RECORD {
+        if self.record.len() + n > self.limits.stdout_record {
             return Err(HelperError::LimitExceeded);
         }
         // Preserve line endings for text. JSON permits trailing whitespace.

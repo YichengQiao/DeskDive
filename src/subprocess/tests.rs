@@ -81,8 +81,15 @@ fn shell_output_accepts_a_record_carrying_a_screenshot() {
     let (program, args) = ("/bin/cat".into(), [].as_slice());
     let mut args: Vec<std::ffi::OsString> = args.iter().map(|arg: &&str| arg.into()).collect();
     args.push(path.into());
-    let mut pipes =
-        ShellPipes::spawn(program, args, vec![], dir.path(), CancellationToken::new()).unwrap();
+    let mut pipes = ShellPipes::spawn(
+        program,
+        args,
+        vec![],
+        dir.path(),
+        ShellLimits::NDJSON,
+        CancellationToken::new(),
+    )
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         assert!(Instant::now() < deadline);
@@ -121,6 +128,7 @@ mod unix {
             vec!["-c".into(), body.into()],
             vec![],
             &std::env::current_dir().unwrap(),
+            ShellLimits::STANDARD,
             CancellationToken::new(),
         )
         .unwrap()

@@ -3,7 +3,7 @@
 use super::{
     Driver, ShellDriver, ShellEffect,
     ShellFailure::{self, *},
-    ShellPhase, ShellProfile, ShellReply, ShellRun, WireInput, login_required,
+    ShellPhase, ShellProfile, ShellReply, ShellRun, ShellTransport, WireInput, login_required,
 };
 use crate::subprocess::{HelperError, ShellEvent, ShellLimits, ShellPipes, supervise_shell};
 use std::{thread, time::Duration};
@@ -34,12 +34,23 @@ pub(crate) async fn run(
         if Instant::now() >= setup {
             return Err(ShellTimeout);
         }
-        let pipes = ShellPipes::spawn(spec.program, spec.args, spec.env, &spec.cwd, cancel.clone())
-            .map_err(|e| match e {
-                HelperError::Cancelled => ShellInterrupted,
-                HelperError::SpawnFailed => ShellNotFound,
-                _ => ShellExited,
-            })?;
+        let limits = match spec.transport {
+            ShellTransport::Ndjson => ShellLimits::NDJSON,
+            ShellTransport::AcpStdio | ShellTransport::Text => ShellLimits::STANDARD,
+        };
+        let pipes = ShellPipes::spawn(
+            spec.program,
+            spec.args,
+            spec.env,
+            &spec.cwd,
+            limits,
+            cancel.clone(),
+        )
+        .map_err(|e| match e {
+            HelperError::Cancelled => ShellInterrupted,
+            HelperError::SpawnFailed => ShellNotFound,
+            _ => ShellExited,
+        })?;
         let mut pump = Pump {
             pipes,
             deadline,
