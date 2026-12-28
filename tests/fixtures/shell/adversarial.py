@@ -85,6 +85,49 @@ def replay(setup):
     os.write(1, batch.encode())
 
 
+def claude():
+    import time
+
+    def request(method, params):
+        packet = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+        peer.stdin.write(json.dumps(packet) + "\n")
+        peer.stdin.flush()
+        result = json.loads(peer.stdout.readline())["result"]
+        assert not result.get("isError"), method
+        return result
+
+    def answer():
+        print(json.dumps({"type": "result", "subtype": "success", "session_id": session,
+                          "result": "only final"}), flush=True)
+
+    def wait_for(name):
+        while not (home / name).exists():
+            time.sleep(0.005)
+
+    home = Path(case["home"])
+    assert json.loads(sys.stdin.readline())["message"]["content"] == "observe"
+    config = Path(sys.argv[sys.argv.index("--mcp-config") + 1])
+    server = json.loads(config.read_text())["mcpServers"]["deskdive"]
+    assert server["args"] == ["mcp", "--attach-only"]
+    peer = subprocess.Popen([case["binary"], *server["args"]],
+                            env={**os.environ, **server["env"], "HOME": str(home)},
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                           "clientInfo": {"name": "fixture", "version": "1"}})
+    observation = request("tools/call", {"name": "desktop_observe", "arguments": {}})
+    assert observation["content"][1]["mimeType"] == "image/jpeg"
+    (home / "observed").touch()
+    if case["answer_first"]:
+        answer()
+    wait_for("close")
+    peer.stdin.close()
+    assert peer.wait(timeout=4) == 0
+    if not case["answer_first"]:
+        wait_for("answer")
+        answer()
+    wait_for("exit")
+
+
 def codex():
     keys = ["DESKDIVE_IPC_ENDPOINT", "DESKDIVE_IPC_INSTANCE",
             "DESKDIVE_SHELL_RUN_ID", "DESKDIVE_SHELL_SESSION_ID"]
@@ -115,6 +158,8 @@ def codex():
 
 def run():
     assert Path.cwd() == root
+    if agent == "claude":
+        return claude()
     if agent == "codex":
         return codex()
     if agent == "cline":

@@ -897,6 +897,91 @@ async fn failed_turn_keeps_landed_receipt_and_no_replay() {
     }
 }
 
+// Use the Owner's phase and attachment as barriers. Closing the callback
+// must not publish a reply before the foreground process exits successfully.
+async fn claude_callback_order(test: &str, answer_first: bool) {
+    let Some(_) = isolated(test) else {
+        return;
+    };
+    let f = Fixture::agent("claude", "required", json!({})).await;
+    scenario(json!({
+        "home": f.dir.path(), "binary": env!("CARGO_BIN_EXE_deskdive"),
+        "answer_first": answer_first,
+    }));
+    let id = f.start("observe").await;
+    f.wait_file("observed").await;
+    let gate = |name: &str| fs::write(f.dir.path().join(name), "").unwrap();
+    let wait = |phase: &'static str, attachment: &'static str| {
+        let f = &f;
+        async move {
+            timeout(Duration::from_secs(4), async {
+                loop {
+                    f.check_peer();
+                    let status = f.shell_status().await;
+                    if status.phase == "idle"
+                        || (status.phase == phase && status.attachment == attachment)
+                    {
+                        return status;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let phase = if answer_first {
+        "settling"
+    } else {
+        "prompting"
+    };
+    assert_eq!(wait(phase, "bound").await.phase, phase);
+    gate("close");
+    if !answer_first {
+        wait("prompting", "retired").await;
+        gate("answer");
+    }
+    let detached = wait("settling", "retired").await;
+    let pending = f.send(ShellRequest::Read { request_id: id }).await;
+    gate("exit");
+    let result = f.read(id).await;
+    assert!(f.io.applied.lock().unwrap().is_empty());
+    assert_eq!(f.owner().status().await.unwrap().pause_cause, None);
+    f.close().await;
+    assert_eq!(
+        result,
+        (CommandOutcome::Completed, Some("only final".into()), None)
+    );
+    assert_eq!(detached.phase, "settling");
+    assert_eq!(detached.attachment, "retired");
+    assert!(matches!(
+        pending,
+        IpcResponse::Shell {
+            outcome: None,
+            text: None,
+            error: None
+        }
+    ));
+}
+
+#[tokio::test]
+async fn claude_answer_before_callback_close_survives_until_exit() {
+    claude_callback_order(
+        "claude_answer_before_callback_close_survives_until_exit",
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn claude_callback_close_before_answer_survives_until_exit() {
+    claude_callback_order(
+        "claude_callback_close_before_answer_survives_until_exit",
+        false,
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn lost_controller_without_active_input_interrupts_without_a_takeover() {
     let f = Fixture::new("required", 10).await;
