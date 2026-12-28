@@ -24,6 +24,9 @@ const MAX_QUEUED_UPDATES: usize = 8;
 const MAX_TOTAL_QUEUED: usize = 32;
 const MAX_PENDING_FEEDBACK: usize = 64;
 const MAX_PENDING_AUDIO: usize = 64;
+// Limit extra read-ahead during a continuous hold to 128 KiB of reply data.
+const MAX_POINTING_REPLIES: usize = 16;
+const MAX_POINTING_REPLY_BYTES: usize = 8192;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct ToolCall {
@@ -218,6 +221,7 @@ pub(super) struct Dialogue {
     pub(super) epoch: Option<PromptEpoch>,
     memory_reload: Option<Arc<crate::config::EpochSnapshot>>,
     events: stream::Peekable<stream::Fuse<Output<BrainEvent>>>,
+    pointing_replies: VecDeque<BrainEvent>,
     deferred: VecDeque<BrainStep>,
     pending_feedback: VecDeque<BrainInput>,
     unread_feedback: Arc<AtomicUsize>,
@@ -441,7 +445,12 @@ impl Dialogue {
                     self.tool_delta = None;
                     continue;
                 }
-                event = self.events.next(), if !self.eof => event,
+                event = async {
+                    match self.pointing_replies.pop_front() {
+                        Some(reply) => Some(Ok(reply)),
+                        None => self.events.next().await,
+                    }
+                }, if !self.eof => event,
                 // Drain the rejected attempt's text before reopening speech.
                 Some(ack) = self.correction_reset.recv(), if !self.eof && self.deferred.is_empty() => {
                     return Ok(BrainStep::CorrectionReset(ack));
@@ -637,18 +646,33 @@ impl Dialogue {
         self.flush_input();
     }
 
-    // The adapter reads feedback while its output stream is polled. Continuous
-    // motion can keep winning the input select, so give the transport one poll
-    // per repaint. Leave commands and other events for normal priority handling.
+    // The adapter reads feedback while its output stream is polled. Give it
+    // one poll per repaint. A peeked reply would pin every subsequent poll,
+    // so keep small reply chunks in stream order for next_event. Never read
+    // past a command, turn boundary, error or oversized reply.
     pub(super) fn poll_pointing_receipt(&mut self) -> Option<BrainStep> {
+        let room = self.pointing_replies.len() < MAX_POINTING_REPLIES;
         let event = std::pin::Pin::new(&mut self.events)
-            .next_if(|event| {
-                matches!(event, Ok(BrainEvent::FrameReceipt { delivery, .. })
-                    if delivery.view == crate::models::FrameView::Decorated)
+            .next_if(|event| match event {
+                Ok(BrainEvent::FrameReceipt { delivery, .. }) => {
+                    delivery.view == crate::models::FrameView::Decorated
+                }
+                Ok(BrainEvent::TextDelta(text)) => {
+                    room && text.capacity() <= MAX_POINTING_REPLY_BYTES
+                }
+                Ok(BrainEvent::Audio(pcm)) => {
+                    room && pcm.capacity() <= MAX_POINTING_REPLY_BYTES / size_of::<i16>()
+                }
+                _ => false,
             })
             .now_or_never()??
             .ok()?;
-        Some(BrainStep::Event(event, self.origin()))
+        if matches!(event, BrainEvent::FrameReceipt { .. }) {
+            Some(BrainStep::Event(event, self.origin()))
+        } else {
+            self.pointing_replies.push_back(event);
+            None
+        }
     }
 
     fn feedback_consumed(&self) -> bool {
@@ -656,7 +680,8 @@ impl Dialogue {
     }
 
     fn idle(&self) -> bool {
-        self.deferred.is_empty()
+        self.pointing_replies.is_empty()
+            && self.deferred.is_empty()
             && (!self.connected() || self.pending_feedback.is_empty())
             && self.feedback_consumed()
     }

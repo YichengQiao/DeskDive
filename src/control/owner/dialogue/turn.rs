@@ -459,6 +459,7 @@ impl Owner {
             baseline: None,
             input,
             events: events.fuse().peekable(),
+            pointing_replies: VecDeque::new(),
             pending_feedback: VecDeque::new(),
             unread_feedback,
             feedback_drained,

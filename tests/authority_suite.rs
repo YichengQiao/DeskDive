@@ -1752,6 +1752,15 @@ mod pointer_hints {
 
     #[tokio::test]
     async fn f8_motion_reaches_the_adapter_before_queued_escape_retires_the_turn() {
+        motion_before_escape(false).await;
+    }
+
+    #[tokio::test]
+    async fn f8_motion_keeps_flowing_during_text_and_audio_before_escape() {
+        motion_before_escape(true).await;
+    }
+
+    async fn motion_before_escape(replying: bool) {
         let c = Conversation::start().await;
         let key = |name: &str| InputKind::Key {
             key: name.into(),
@@ -1760,10 +1769,21 @@ mod pointer_hints {
         c.desktop.inject_physical(key("F8"));
         assert_eq!(c.wait_points(1).await, [Some(c.physical_point)]);
 
+        if replying {
+            let tx = c.io.brains.lock().unwrap()[0].1.clone();
+            tx.unbounded_send(BrainEvent::TextDelta("in flight".into()))
+                .unwrap();
+            tx.unbounded_send(BrainEvent::Audio(vec![42])).unwrap();
+        }
+
         // Keep the input branch ready until Escape retires the dialogue.
         let dx = if c.physical_point.x < 0.5 { 1. } else { -1. };
         for _ in 0..8 {
             c.desktop.inject_physical(InputKind::Motion { dx, dy: 0. });
+            if replying {
+                // Key repeats keep the repaints separate even with motion batching.
+                c.desktop.inject_physical(key("F8"));
+            }
         }
         c.desktop.inject_physical(key("Escape"));
         let status = wait_for(SessionState::Paused, &c.owner).await;
@@ -1788,16 +1808,23 @@ mod pointer_hints {
         c.wait_points(1).await;
         let mut events = c.owner.events().await.unwrap();
         let tx = c.io.brains.lock().unwrap()[0].1.clone();
-        tx.unbounded_send(BrainEvent::TextDelta("still here".into()))
-            .unwrap();
-        c.desktop
-            .inject_physical(InputKind::Motion { dx: 1., dy: 0. });
+        // Cross the read-ahead limit. The queued prefix and unread tail
+        // must still form one ordered stream after release.
+        for i in 0..20 {
+            tx.unbounded_send(BrainEvent::TextDelta(i.to_string()))
+                .unwrap();
+            c.desktop
+                .inject_physical(InputKind::Motion { dx: 1., dy: 0. });
+            c.desktop.inject_physical(f8(true));
+        }
         c.desktop.inject_physical(f8(false));
         timeout(Duration::from_secs(2), async {
-            loop {
-                if let SessionEvent::Text(text) = events.recv().await.unwrap() {
-                    assert_eq!(text, "still here");
-                    break;
+            for expected in 0..20 {
+                loop {
+                    if let SessionEvent::Text(text) = events.recv().await.unwrap() {
+                        assert_eq!(text, expected.to_string());
+                        break;
+                    }
                 }
             }
         })
