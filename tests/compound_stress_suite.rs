@@ -1198,6 +1198,7 @@ mod compound {
         assert_eq!(*hud.state.lock().unwrap(), FrameTapState::Sharing);
         let host = rig.host.clone();
         let head = support::envelope(&host.status().await.unwrap());
+        let started = Wall::now();
         let job = tokio::spawn(async move {
             host.submit(
                 Some(deskdive::control::GrantOwner::Mcp),
@@ -1208,13 +1209,22 @@ mod compound {
             )
             .await
         });
+        let mut entered = false;
         until(|| {
-            adapter::entries(dir.path())
+            entered = adapter::entries(dir.path())
                 .iter()
-                .any(|e| e.event == "helper_entered")
+                .any(|e| e.event == "helper_entered");
+            entered || job.is_finished()
         })
         .await;
-        assert!(!job.is_finished());
+        if job.is_finished() {
+            panic!(
+                "capture/Tap {tier:?} {load:?}: submission finished before exclusion \
+                 after {:?} (helper_entered={entered}): {:?}",
+                started.elapsed(),
+                job.await
+            );
+        }
         desktop.set_windows(Some(vec![FocusCandidate {
             id: "private".into(),
             title: "Hidden".into(),
