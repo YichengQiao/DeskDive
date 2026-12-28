@@ -87,6 +87,24 @@ pub(crate) fn reject_link(path: &Path) -> io::Result<Option<fs::Metadata>> {
     Ok(Some(meta))
 }
 
+/// Replacing a shared file by rename would silently detach this name from its aliases.
+pub(crate) fn reject_linked_file(path: &Path) -> io::Result<()> {
+    let Some(meta) = reject_link(path)? else {
+        return Ok(());
+    };
+    if !meta.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    #[cfg(unix)]
+    let links = meta.nlink();
+    #[cfg(windows)]
+    let links = windows::disk_info(&open_no_follow(path, false)?)?.nNumberOfLinks;
+    if links > 1 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn require_owner(meta: &fs::Metadata) -> io::Result<()> {
     // SAFETY: geteuid has no preconditions.

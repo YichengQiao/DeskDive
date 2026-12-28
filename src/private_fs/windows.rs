@@ -139,7 +139,7 @@ fn create_file(path: &Path, descriptor: &Local) -> io::Result<File> {
     }
 }
 
-fn disk_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+pub(super) fn disk_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: file keeps the handle live and info is writable for the call.
     unsafe {

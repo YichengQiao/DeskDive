@@ -151,6 +151,32 @@ fn host_edits_preserve_config_symlinks_and_allow_explicit_targets() {
 }
 
 #[test]
+fn host_edits_preserve_hard_links_and_allow_noops() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("config.json");
+    let alias = dir.path().join("shared.json");
+    let host = HostKind::ClaudeCode;
+    let exe = env::current_exe()?;
+    fs::write(&path, "{}")?;
+    fs::hard_link(&path, &alias)?;
+    assert_eq!(disconnect(host, Some(&path))?, AlreadyDisconnected);
+    let err = connect(host, &exe, Some(&path)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(fs::read(&path)?, b"{}");
+    fs::remove_file(&alias)?;
+    assert_eq!(connect(host, &exe, Some(&path))?, Added);
+    fs::hard_link(&path, &alias)?;
+    let registered = fs::read(&path)?;
+    assert_eq!(connect(host, &exe, Some(&alias))?, AlreadyConnected);
+    let err = disconnect(host, Some(&alias)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(fs::read(&alias)?, registered);
+    fs::write(&path, "{}")?;
+    assert_eq!(fs::read(&alias)?, b"{}");
+    Ok(())
+}
+
+#[test]
 fn malformed_json_after_bom_reports_the_syntax_error_without_writing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");

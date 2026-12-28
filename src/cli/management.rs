@@ -221,7 +221,7 @@ fn host_config_error(error: io::Error) -> ManagementError {
     if error.kind() != io::ErrorKind::PermissionDenied {
         return ExitStatusCode::Config.into();
     }
-    let detail = "Cannot edit the host config. Check file and directory permissions. For a symbolic link, pass the target file with --host-config.";
+    let detail = "Cannot edit the host config. Check file and directory permissions. For a symbolic link, pass the target file with --host-config. For hard links, edit the shared file manually.";
     ManagementError {
         code: ExitStatusCode::Config,
         json: Some(json!({"ok": false, "error": "config", "detail": detail})),
