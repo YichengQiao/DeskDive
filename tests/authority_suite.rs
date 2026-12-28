@@ -1751,6 +1751,64 @@ mod pointer_hints {
     }
 
     #[tokio::test]
+    async fn f8_motion_reaches_the_adapter_before_queued_escape_retires_the_turn() {
+        let c = Conversation::start().await;
+        let key = |name: &str| InputKind::Key {
+            key: name.into(),
+            pressed: true,
+        };
+        c.desktop.inject_physical(key("F8"));
+        assert_eq!(c.wait_points(1).await, [Some(c.physical_point)]);
+
+        // Keep the input branch ready until Escape retires the dialogue.
+        let dx = if c.physical_point.x < 0.5 { 1. } else { -1. };
+        for _ in 0..8 {
+            c.desktop.inject_physical(InputKind::Motion { dx, dy: 0. });
+        }
+        c.desktop.inject_physical(key("Escape"));
+        let status = wait_for(SessionState::Paused, &c.owner).await;
+        assert_eq!(status.pause_cause, Some(PauseCause::PhysicalTakeover));
+        let points = c.points();
+        let last = points.iter().flatten().next_back().unwrap();
+        let expected = c.physical_point.x + 8. * dx / f64::from(c.hint.bounds.width - 1);
+        assert!((last.x - expected).abs() < 1e-10, "{points:?}");
+        assert!(c.io.pointing_cue.lock().unwrap().is_none());
+        assert!(c.desktop.recorded().is_empty());
+        c.owner.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn f8_motion_leaves_pending_brain_output_for_the_owner() {
+        let c = Conversation::start().await;
+        let f8 = |pressed| InputKind::Key {
+            key: "F8".into(),
+            pressed,
+        };
+        c.desktop.inject_physical(f8(true));
+        c.wait_points(1).await;
+        let mut events = c.owner.events().await.unwrap();
+        let tx = c.io.brains.lock().unwrap()[0].1.clone();
+        tx.unbounded_send(BrainEvent::TextDelta("still here".into()))
+            .unwrap();
+        c.desktop
+            .inject_physical(InputKind::Motion { dx: 1., dy: 0. });
+        c.desktop.inject_physical(f8(false));
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if let SessionEvent::Text(text) = events.recv().await.unwrap() {
+                    assert_eq!(text, "still here");
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(c.owner.status().await.unwrap().state, SessionState::Running);
+        assert!(c.io.pointing_cue.lock().unwrap().is_none());
+        c.owner.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn physical_f8_without_pointer_clears_hint_and_recovers_clean_frame() {
         let c = Conversation::with_pointer(false).await;
         assert!(c.desktop.observations().last().unwrap().pointer.is_none());

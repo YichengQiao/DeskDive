@@ -408,6 +408,14 @@ impl Owner {
             let _ = self.paint_pointing().await;
         } else {
             self.cue(cue);
+            if matches!(event.kind, InputKind::Motion { .. })
+                && let Some(receipt) = self
+                    .dialogue
+                    .as_mut()
+                    .and_then(Dialogue::poll_pointing_receipt)
+            {
+                self.brain_event(Ok(receipt)).await;
+            }
         }
         true
     }

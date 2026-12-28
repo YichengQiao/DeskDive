@@ -637,6 +637,20 @@ impl Dialogue {
         self.flush_input();
     }
 
+    // The adapter reads feedback while its output stream is polled. Continuous
+    // motion can keep winning the input select, so give the transport one poll
+    // per repaint. Leave commands and other events for normal priority handling.
+    pub(super) fn poll_pointing_receipt(&mut self) -> Option<BrainStep> {
+        let event = std::pin::Pin::new(&mut self.events)
+            .next_if(|event| {
+                matches!(event, Ok(BrainEvent::FrameReceipt { delivery, .. })
+                    if delivery.view == crate::models::FrameView::Decorated)
+            })
+            .now_or_never()??
+            .ok()?;
+        Some(BrainStep::Event(event, self.origin()))
+    }
+
     fn feedback_consumed(&self) -> bool {
         !self.connected() || self.unread_feedback.load(Ordering::Acquire) == 0
     }
