@@ -461,6 +461,19 @@ impl Canvas {
         }
     }
 
+    fn restore_shadows(&mut self, damage: &mut Vec<Rect>) {
+        let stride = self.base.width() as usize;
+        // Each saved patch is already clipped to the canvas. Restore its exact
+        // pixels in reverse paint order where the Pill and panel overlap.
+        for (rect, patch) in self.clean.drain(..).rev() {
+            for (y, row) in patch.pixels().chunks_exact(rect.width as usize).enumerate() {
+                let start = (rect.y as usize + y) * stride + rect.x as usize;
+                self.base.pixels_mut()[start..start + row.len()].copy_from_slice(row);
+            }
+            damage.push(rect);
+        }
+    }
+
     pub(super) fn update(
         &mut self,
         renderer: &mut Renderer,
@@ -491,21 +504,7 @@ impl Canvas {
         }
         let mut damage = std::mem::take(&mut self.previous);
         if self.shadows != shadows {
-            for (rect, patch) in self.clean.drain(..).rev() {
-                let style = tiny_skia::PixmapPaint {
-                    blend_mode: tiny_skia::BlendMode::Source,
-                    ..Default::default()
-                };
-                self.base.draw_pixmap(
-                    rect.x,
-                    rect.y,
-                    patch.as_ref(),
-                    &style,
-                    tiny_skia::Transform::identity(),
-                    None,
-                );
-                damage.push(rect);
-            }
+            self.restore_shadows(&mut damage);
             for (bounds, radius) in shadows.into_iter().flatten() {
                 if let Some((rect, patch)) =
                     shadow(&mut self.base, bounds, radius, layout.scale, workspace)
@@ -543,6 +542,45 @@ impl Canvas {
         }
         damage
     }
+}
+
+#[test]
+fn overlapping_shadows_restore_clipped_annotation_pixels() {
+    let workspace = Rect {
+        x: -120,
+        y: 33,
+        width: 93,
+        height: 71,
+    };
+    let mut base = Pixmap::new(workspace.width, workspace.height).unwrap();
+    for pixel in base.pixels_mut().iter_mut().step_by(7) {
+        *pixel = tiny_skia::PremultipliedColorU8::from_rgba(32, 4, 8, 64).unwrap();
+    }
+    let mut canvas = Canvas::new(base.clone());
+    for bounds in [
+        Rect {
+            x: -119,
+            y: 37,
+            width: 50,
+            height: 34,
+        },
+        Rect {
+            x: -73,
+            y: 63,
+            width: 42,
+            height: 34,
+        },
+    ] {
+        let patch = shadow(&mut canvas.base, bounds, 10, 1., workspace).unwrap();
+        canvas.clean.push(patch);
+    }
+    let expected = [canvas.clean[1].0, canvas.clean[0].0];
+    assert_ne!(canvas.base.data(), base.data());
+    let mut damage = Vec::new();
+    canvas.restore_shadows(&mut damage);
+    assert_eq!(damage, expected);
+    assert!(canvas.clean.is_empty());
+    assert_eq!(canvas.base.data(), base.data());
 }
 
 #[test]
