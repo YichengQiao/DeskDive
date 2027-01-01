@@ -399,6 +399,12 @@ impl Owner {
             && self.motion.drag.is_some()
         {
             if painted != latest {
+                // The cursor can move again during every paint. Deliver the
+                // point actually shown while the next paint catches up. The
+                // press was sent immediately, and regions must stay current.
+                if !down && painted.point.is_some() && latest.point.is_some() {
+                    self.cue(painted);
+                }
                 self.queue_pointing(latest, false);
             } else if !down {
                 self.cue(painted);
@@ -856,6 +862,58 @@ mod tests {
             assert!(rx.try_recv().is_err(), "{cause}");
             assert!(desktop.recorded().is_empty());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn continuous_f8_motion_delivers_painted_points_before_release() {
+        let (mut owner, desktop, mut rx) = pointing_session().await;
+        owner.input(key("F8", true)).await;
+        rx.try_recv().unwrap();
+        paint(&mut owner).await;
+        let step = || physical(InputKind::Motion { dx: -1., dy: 0. });
+        owner.input(step()).await;
+        for _ in 0..3 {
+            let InputUse::Pointing(painted) = owner.input_use else {
+                panic!()
+            };
+            // Another motion arrives before each paint completes.
+            owner.input(step()).await;
+            assert_ne!(owner.input_use, InputUse::Pointing(painted));
+            paint(&mut owner).await;
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(BrainInput::Pointing { cue, .. }) if cue == painted
+            ));
+        }
+        owner.input(key("F8", false)).await;
+        paint(&mut owner).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BrainInput::Pointing { cue, .. }) if cue.point.is_none() && cue.region.is_none()
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(desktop.recorded().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn f8_region_transitions_skip_superseded_paints() {
+        let (mut owner, _, mut rx) = pointing_session().await;
+        owner.input(key("F8", true)).await;
+        rx.try_recv().unwrap();
+        paint(&mut owner).await;
+        for (dx, dy) in [(-15., 0.), (0., -15.), (0., 15.)] {
+            owner.input(physical(InputKind::Motion { dx, dy })).await;
+            if dy != 0. {
+                paint(&mut owner).await;
+                assert!(rx.try_recv().is_err());
+            }
+        }
+        paint(&mut owner).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BrainInput::Pointing { cue, .. }) if cue.point.is_some()
+        ));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
