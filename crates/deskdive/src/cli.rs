@@ -213,7 +213,7 @@ pub struct ConnectArgs {
 
 #[derive(Clone, Debug, Args)]
 pub struct DoctorArgs {
-    /// Probe configured provider endpoints & credentials (never prints secret values).
+    /// Check configured credentials locally without contacting providers or printing secret values.
     #[arg(long)]
     pub auth: bool,
 }

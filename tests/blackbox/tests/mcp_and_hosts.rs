@@ -534,6 +534,60 @@ fn cli_connect_opencode_respects_xdg_config_home() {
 }
 
 #[test]
+fn doctor_reports_local_checks_without_contacting_providers() {
+    let sb = TempSandbox::new("doctor_local");
+    let server = FakeHttpServer::start(|_, _| FakeResponse::json_error(401, "{}"));
+    let cfg = sb.write(
+        "doctor.toml",
+        &format!(
+            r#"
+version = 3
+[providers.test]
+kind = "openai-compat"
+endpoint = "{}/v1"
+model = "test"
+api_key_env = "DOCTOR_TEST_KEY"
+[routing]
+topology = "brain_only"
+brain = {{ provider = "test" }}
+"#,
+            server.base_url()
+        ),
+    );
+
+    for auth in [false, true] {
+        let mut cmd = sb.command();
+        cmd.env("DOCTOR_TEST_KEY", "local-test-value")
+            .arg("--config")
+            .arg(&cfg)
+            .args(["--json", "doctor"]);
+        if auth {
+            cmd.arg("--auth");
+        }
+        let out = run_cmd(cmd);
+        assert!(out.status.success());
+        assert!(server.requests().is_empty());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains("local-test-value"));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("local-test-value"));
+        let doc = JsonVal::parse(&stdout).expect("doctor JSON");
+        assert_eq!(
+            doc.get("auth_checked").and_then(JsonVal::as_bool),
+            Some(auth)
+        );
+        assert_eq!(
+            doc.get("credentials_ok").and_then(JsonVal::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            doc.get("provider_endpoints_probed")
+                .and_then(JsonVal::as_bool),
+            Some(false)
+        );
+    }
+}
+
+#[test]
 fn cli_doctor_self_check_stop_and_record() {
     let sb = TempSandbox::new("cli_diag_record");
 

@@ -2623,6 +2623,7 @@ async fn run_doctor_cmd(cli: &Cli, doc_args: &DoctorArgs) -> Result<(), String> 
             "detail": config_detail,
         },
         "auth_checked": doc_args.auth,
+        "provider_endpoints_probed": false,
         "credentials_ok": secrets_ok,
         "display": {
             "graphical": graphical,
@@ -2646,6 +2647,7 @@ async fn run_doctor_cmd(cli: &Cli, doc_args: &DoctorArgs) -> Result<(), String> 
             "credentials_ok: {secrets_ok} (auth_checked={})",
             doc_args.auth
         );
+        println!("provider_endpoints_probed: false");
         println!(
             "display: graphical={graphical} native_wayland={native_wayland} capture_ready={capture_probe}"
         );

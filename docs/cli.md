@@ -26,8 +26,14 @@ DeskDive exposes 11 subcommands from a single native Rust binary.
 | `deskdive connect <HOST>` | Register DeskDive stdio MCP in a host config (`claude-code`, `codex`, `gemini-cli`, `opencode`, `cursor`, `antigravity`, `github-copilot`; `--host-config <PATH>`). |
 | `deskdive disconnect <HOST>` | Remove DeskDive's managed stdio MCP entry from a host config. |
 | `deskdive stop` | Stop an active session over local IPC and release held inputs. |
-| `deskdive doctor [--auth]` | Inspect config, credentials, display, audio, accessibility, and system `ffmpeg` (`--auth` probes configured endpoints). |
+| `deskdive doctor [--auth]` | Inspect config, credentials, display, audio, accessibility, and system `ffmpeg` (`--auth` checks credentials locally). |
 | `deskdive self-check` | Run offline local capture, overlay, and input-release self-check. |
 | `deskdive record` | Record desktop frames to MP4 via system `ffmpeg` (`-o`, `--duration-secs`, `--fps`, `--observation-json`). |
 
 Run `deskdive <subcommand> --help` for full flags.
+
+## Doctor credential checks
+
+`doctor` resolves any `api_key_env` entries when loading the configuration. A missing value can therefore fail the config check even without `--auth`.
+
+In `doctor --json`, `auth_checked` indicates whether you supplied `--auth`. With that flag, `credentials_ok` reports whether the local credential check passed. It can be true even when no keys are configured. Both modes report `provider_endpoints_probed: false`. A successful check leaves endpoint reachability and provider acceptance of the key unverified.

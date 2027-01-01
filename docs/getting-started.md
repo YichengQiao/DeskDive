@@ -31,7 +31,7 @@ deskdive self-check
 deskdive doctor --json
 ```
 
-`self-check` performs local checks without contacting any network host. `doctor --json` inspects display, audio, accessibility, `ffmpeg`, and any configured model endpoints.
+`self-check` performs local checks without contacting any network host. `doctor --json` inspects the local configuration, display, audio, accessibility, and `ffmpeg`. Add `--auth` to check configured credentials locally. Neither mode contacts model providers.
 
 ## 3. Connect your coding agent (recommended)
 
