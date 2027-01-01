@@ -16,7 +16,7 @@ Windows (PowerShell):
 irm https://deskdive.dev/install.ps1 | iex
 ```
 
-From source (Rust 1.95+):
+From source (Rust 1.101+):
 
 ```sh
 cargo install --locked --git https://github.com/lymvista/DeskDive

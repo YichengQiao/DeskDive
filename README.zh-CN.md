@@ -89,7 +89,7 @@ deskdive connect claude-code
 - 官方下载仅限 GitHub Releases 与 `deskdive.dev`。签名现状： [SECURITY.md](SECURITY.md#current-signing-and-audit-status)
 
 ```sh
-# 从源码编译（Rust 1.95+）
+# 从源码编译（Rust 1.101+）
 cargo install --locked --git https://github.com/lymvista/DeskDive
 ```
 

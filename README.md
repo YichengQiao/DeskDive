@@ -89,7 +89,7 @@ Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SK
 - Official downloads live only on GitHub Releases and `deskdive.dev`. Signing status: [SECURITY.md](SECURITY.md#current-signing-and-audit-status)
 
 ```sh
-# Build from source (Rust 1.95+)
+# Build from source (Rust 1.101+)
 cargo install --locked --git https://github.com/lymvista/DeskDive
 ```
 

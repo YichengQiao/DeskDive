@@ -97,7 +97,7 @@ Autonomous unreviewed agent PRs, bulk-scanning issues or comment floods, unteste
 
 ## Architecture
 
-DeskDive uses a four-crate Rust workspace (Edition 2024, MSRV `1.95`):
+DeskDive uses a four-crate Rust workspace (Edition 2024, MSRV `1.101`):
 
 - `crates/deskdive-core`: pure domain core (`Owner`, `SessionClock`, `OmniTimeline`, `Topology`, `UserBoundaries`, and port traits). Keep it free of OS windowing, HTTP, WebSocket, and subprocess code.
 - `crates/deskdive-platform`: native OS audio, capture, input, takeover monitors, DSP, and HUD rasterization across Linux (X11 and Wayland in a single binary), macOS, and Windows.
@@ -115,7 +115,7 @@ Keep platform code in target-specific modules under `crates/deskdive-platform/sr
 
 ## Verification
 
-Use Rust `1.95` or newer (CI uses `1.101.0`). Run the exact checks used by `.github/workflows/ci.yml`:
+Use Rust `1.101` or newer (CI uses `1.101.0`). Earlier Cargo versions cannot parse `trim-paths` in the release profile, even for debug builds. Run the exact checks used by `.github/workflows/ci.yml`:
 
 ```sh
 cargo fmt --all --check
