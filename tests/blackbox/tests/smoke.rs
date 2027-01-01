@@ -287,6 +287,67 @@ brain = {{ provider = "local_vlm" }}
 }
 
 #[test]
+fn wire_chat_completions_preserves_endpoint_query() {
+    let sb = TempSandbox::new("chat_query");
+    let obs = sb.write("obs.json", &sample_observation_json("null", true));
+    let server = FakeHttpServer::start(|_, _| {
+        FakeResponse::sse(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+    });
+
+    for (index, (endpoint, params, expected)) in [
+        ("/proxy?dir=x/", "", "/proxy/v1/chat/completions?dir=x/"),
+        ("/proxy/v1#client", "", "/proxy/v1/chat/completions"),
+        (
+            "/proxy/v1/?keep=a%2Fb&zone=old#client",
+            r#"query_params = { zone = "new value" }"#,
+            "/proxy/v1/chat/completions?keep=a%2Fb&zone=new%20value",
+        ),
+        (
+            "/proxy/v1/chat/completions?zone=local",
+            "",
+            "/proxy/v1/chat/completions?zone=local",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cfg = sb.write(
+            "deskdive.toml",
+            &format!(
+                r#"
+version = 3
+[providers.local]
+kind = "openai-compat"
+endpoint = "{}{endpoint}"
+model = "fixture"
+{params}
+[routing]
+topology = "brain_only"
+brain = {{ provider = "local" }}
+"#,
+                server.base_url()
+            ),
+        );
+        let mut cmd = sb.command();
+        cmd.arg("--config")
+            .arg(&cfg)
+            .args(["run", "hello", "--observation-json"])
+            .arg(&obs);
+        let out = run_cmd(cmd);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len(), index + 1);
+        assert_eq!(requests[index].target, expected, "endpoint {endpoint}");
+    }
+}
+
+#[test]
 fn wire_genai_explicit_routing_and_trailing_slash() {
     let server = FakeHttpServer::start(|_idx, req| {
         if req.target == "/v1/messages" {

@@ -161,14 +161,17 @@ impl TurnClient for ChatCompletionsAdapter {
 }
 
 pub fn normalize_chat_completions_url(endpoint: &str) -> String {
-    let trimmed = endpoint.trim().trim_end_matches('/');
-    if trimmed.ends_with("/chat/completions") {
-        trimmed.to_string()
-    } else if trimmed.ends_with("/v1") {
-        format!("{trimmed}/chat/completions")
+    let endpoint = endpoint.trim();
+    let (base, suffix) = endpoint.split_at(endpoint.find(['?', '#']).unwrap_or(endpoint.len()));
+    let base = base.trim_end_matches('/');
+    let path = if base.ends_with("/chat/completions") {
+        ""
+    } else if base.ends_with("/v1") {
+        "/chat/completions"
     } else {
-        format!("{trimmed}/v1/chat/completions")
-    }
+        "/v1/chat/completions"
+    };
+    format!("{base}{path}{suffix}")
 }
 
 #[derive(Clone, Debug, Default)]
