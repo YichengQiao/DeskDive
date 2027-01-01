@@ -96,14 +96,34 @@ def codex():
     if case["mode"] == "deprecated":
         print("deprecated MCP override rejected", file=sys.stderr)
         sys.exit(2)
-    # Simulate an agent dropping one forwarded variable. A successful
-    # NDJSON result cannot compensate for an unacknowledged callback.
     env = os.environ.copy()
-    del env["DESKDIVE_SHELL_RUN_ID"]
     env["HOME"] = case["home"]
     init = dict(jsonrpc="2.0", method="initialize", id=0, params={
         "protocolVersion": "2025-06-18", "capabilities": {},
         "clientInfo": {"name": "fixture", "version": "1"}})
+    if case["mode"] == "settle":
+        import time
+
+        home = Path(case["home"])
+        with subprocess.Popen([case["binary"], "mcp", "--attach-only"], env=env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as peer:
+            peer.stdin.write(json.dumps(init) + "\n")
+            peer.stdin.flush()
+            assert "result" in json.loads(peer.stdout.readline())
+            print(json.dumps({"type": "thread.started", "thread_id": session}))
+            print(json.dumps({"type": "item.completed",
+                              "item": {"type": "agent_message", "text": "ready"}}))
+            print(json.dumps({"type": "turn.completed"}), flush=True)
+            while not (home / "close").exists():
+                time.sleep(0.005)
+            peer.stdin.close()
+            assert peer.wait(timeout=4) == 0
+        while not (home / "exit").exists():
+            time.sleep(0.005)
+        sys.exit(case["exit"])
+    # Simulate an agent dropping one forwarded variable. A successful
+    # NDJSON result cannot compensate for an unacknowledged callback.
+    del env["DESKDIVE_SHELL_RUN_ID"]
     result = subprocess.run([case["binary"], "mcp", "--attach-only"],
                             input=json.dumps(init) + "\n", text=True, capture_output=True,
                             env=env, timeout=4)

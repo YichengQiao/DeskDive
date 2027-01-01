@@ -945,6 +945,55 @@ async fn failed_turn_keeps_landed_receipt_and_no_replay() {
 }
 
 #[tokio::test]
+async fn codex_completed_text_waits_for_exit_after_callback_close() {
+    let Some(_) = isolated("codex_completed_text_waits_for_exit_after_callback_close") else {
+        return;
+    };
+    for exit in [0, 9] {
+        let f = Fixture::agent("codex", "required", json!({})).await;
+        scenario(json!({
+            "mode": "settle", "exit": exit, "home": f.dir.path(),
+            "binary": env!("CARGO_BIN_EXE_deskdive"),
+        }));
+        let id = f.start("reply without tools").await;
+        // Hold the foreground process open across both transitions. The
+        // callback can retire after the terminal record without ending Read.
+        for (attachment, gate) in [("bound", "close"), ("retired", "exit")] {
+            timeout(Duration::from_secs(4), async {
+                loop {
+                    f.check_peer();
+                    let status = f.shell_status().await;
+                    assert_ne!(status.phase, "idle");
+                    if status.phase == "settling" && status.attachment == attachment {
+                        break;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                f.send(ShellRequest::Read { request_id: id }).await,
+                IpcResponse::Shell {
+                    outcome: None,
+                    text: None,
+                    error: None
+                }
+            ));
+            fs::write(f.dir.path().join(gate), "").unwrap();
+        }
+        let result = f.read(id).await;
+        f.close().await;
+        let expected = if exit == 0 {
+            (CommandOutcome::Completed, Some("ready".into()), None)
+        } else {
+            (CommandOutcome::Failed, None, Some("shell_exited".into()))
+        };
+        assert_eq!(result, expected);
+    }
+}
+
+#[tokio::test]
 async fn lost_controller_without_active_input_interrupts_without_a_takeover() {
     let f = Fixture::new("required", 10).await;
     let id = f.start("lost").await;
