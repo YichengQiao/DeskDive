@@ -516,21 +516,27 @@ fn cli_connect_opencode_respects_xdg_config_home() {
         Some("removed")
     );
 
-    let mut c_rel = sb.command();
-    c_rel
-        .env("XDG_CONFIG_HOME", "relative/xdg")
-        .arg("connect")
-        .arg("opencode");
-    let o_rel = run_cmd(c_rel);
-    assert!(
-        !o_rel.status.success(),
-        "relative XDG_CONFIG_HOME must be rejected"
-    );
-    assert!(
-        String::from_utf8_lossy(&o_rel.stderr).contains("XDG_CONFIG_HOME"),
-        "expected XDG_CONFIG_HOME diagnostic, got: {}",
-        String::from_utf8_lossy(&o_rel.stderr)
-    );
+    for root in ["relative/xdg", "  "] {
+        for verb in ["connect", "disconnect"] {
+            let mut cmd = sb.command();
+            cmd.env("XDG_CONFIG_HOME", root)
+                .env("HOME", &fake_home)
+                .env("USERPROFILE", &fake_home)
+                .current_dir(&fake_home)
+                .args([verb, "opencode"]);
+            let out = run_cmd(cmd);
+            assert!(
+                !out.status.success(),
+                "{verb} must reject XDG_CONFIG_HOME={root:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("XDG_CONFIG_HOME"),
+                "expected XDG_CONFIG_HOME diagnostic, got: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!fake_home.join(".config/opencode/opencode.json").exists());
+        }
+    }
 }
 
 #[test]

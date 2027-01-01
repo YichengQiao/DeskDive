@@ -106,7 +106,11 @@ pub fn resolve_host_config_path(host: HostKind, host_config: Option<&Path>) -> i
     let desc = descriptor(host);
     if let Some((var, segments)) = desc.env_override
         && let Some(dir) = std::env::var_os(var)
-        && dir.to_str().is_none_or(|s| !s.trim().is_empty())
+        && match host {
+            // OpenCode treats whitespace as a relative XDG path. Only an empty value falls back.
+            HostKind::OpenCode => !dir.is_empty(),
+            _ => dir.to_str().is_none_or(|s| !s.trim().is_empty()),
+        }
     {
         let mut p = PathBuf::from(dir);
         if !p.is_absolute() {
