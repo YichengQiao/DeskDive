@@ -34,6 +34,58 @@ fn harness_layout_is_isolated_from_production_crates() {
 }
 
 #[test]
+fn wire_chat_completions_requires_a_terminal_signal() {
+    let text =
+        r#"data: {"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}"#;
+    let stop = r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
+    let blank = r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":" "}]}"#;
+    let sb = TempSandbox::new("chat_terminal");
+    let obs = sb.write("obs.json", &sample_observation_json("null", true));
+    for (body, complete) in [
+        (format!("{text}\n\n"), false),
+        (String::new(), false),
+        (format!("{text}\n\n{blank}\n\n"), false),
+        (format!("{text}\n\n{stop}\n\n"), true),
+        (format!("{text}\n\ndata: [DONE]\n\n"), true),
+    ] {
+        let server = FakeHttpServer::start(move |_, _| FakeResponse::sse(body.clone()));
+        let cfg = sb.write(
+            "deskdive.toml",
+            &format!(
+                r#"
+version = 3
+[providers.local]
+kind = "openai-compat"
+endpoint = "{}/v1"
+model = "fixture"
+[routing]
+topology = "brain_only"
+brain = {{ provider = "local" }}
+"#,
+                server.base_url()
+            ),
+        );
+        let mut cmd = sb.command();
+        cmd.arg("--config")
+            .arg(&cfg)
+            .args(["run", "hello", "--observation-json"])
+            .arg(&obs);
+        let out = run_cmd(cmd);
+        assert_eq!(server.requests().len(), 1);
+        if !complete {
+            assert!(!out.status.success(), "accepted incomplete stream");
+            assert!(out.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("before [DONE] or finish_reason")
+            );
+        } else {
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
+        }
+    }
+}
+
+#[test]
 fn wire_chat_completions_multimodal_and_cache_hit() {
     let server = FakeHttpServer::start(|turn_idx, _req| match turn_idx {
         0 => {

@@ -270,7 +270,6 @@ async fn run_chat_completions_stream(
     let mut sse = Box::pin(resp.bytes_stream().eventsource());
     let mut tool_accs: BTreeMap<usize, StreamedToolAcc> = BTreeMap::new();
     let mut finish_reason: Option<String> = None;
-    let mut finished_emitted = false;
 
     loop {
         let next_ev = tokio::select! {
@@ -288,8 +287,6 @@ async fn run_chat_completions_stream(
                     continue;
                 }
                 if data == "[DONE]" {
-                    flush_tool_calls_and_finish(&mut tool_accs, finish_reason.take(), &tx).await;
-                    finished_emitted = true;
                     break;
                 }
                 let parsed: Value = match serde_json::from_str(data) {
@@ -316,7 +313,9 @@ async fn run_chat_completions_stream(
 
                 if let Some(choices) = parsed.get("choices").and_then(Value::as_array) {
                     for choice in choices {
-                        if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+                        if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str)
+                            && !fr.trim().is_empty()
+                        {
                             finish_reason = Some(fr.to_string());
                         }
                         if let Some(delta) = choice.get("delta") {
@@ -411,13 +410,20 @@ async fn run_chat_completions_stream(
                 let _ = tx.send(Err(ModelError::Connection(msg))).await;
                 return;
             }
-            None => break,
+            // Some compatible providers close after a finish reason without sending [DONE].
+            None if finish_reason.is_some() => break,
+            None => {
+                let _ = tx
+                    .send(Err(ModelError::Protocol(
+                        "chat completion stream ended before [DONE] or finish_reason".to_string(),
+                    )))
+                    .await;
+                return;
+            }
         }
     }
 
-    if !finished_emitted {
-        flush_tool_calls_and_finish(&mut tool_accs, finish_reason, &tx).await;
-    }
+    flush_tool_calls_and_finish(&mut tool_accs, finish_reason, &tx).await;
 }
 
 async fn flush_tool_calls_and_finish(
